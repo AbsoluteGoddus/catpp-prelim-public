@@ -1,3 +1,4 @@
+![Catpp Logo](xpp.svg)
 # Catpp
 
 Catpp is the X++ compiler and interpreter for v0.
