@@ -1,0 +1,187 @@
+// Extension demo: requirements, provided defaults, overrides, defined methods,
+// parameters, multiple extensions, namespaces, classes and duplicates.
+
+struct Counter {
+    u32 value;
+    u32 step;
+
+    u32 get() {
+        return this->value;
+    };
+
+    // Overrides the provided default from CounterOps.
+    u32 label() {
+        return 100;
+    };
+};
+
+// Only uses the required `get()` method, so it works on any type with `get()`.
+extension CounterOps {
+    require: {
+        u32 get();
+    };
+    provide: {
+        // Default used because Counter does not define `twice`.
+        u32 twice() {
+            using this;
+            return get() * 2;
+        };
+        // Default overridden by Counter::label.
+        u32 label() {
+            return 1;
+        };
+    };
+    define: {
+        u32 plus(u32 amount) {
+            return this->get() + amount;
+        };
+    };
+};
+
+// Uses the fields of Counter, so it is applied only to Counter.
+extension CounterState {
+    require: {
+        u32 get();
+    };
+    define: {
+        void bump() {
+            using this;
+            value += step;
+        };
+        u32 bump_and_get(u32 times) {
+            using this;
+            bump();
+            return get() + times;
+        };
+    };
+};
+
+extension CounterExtras {
+    require: {
+        u32 get();
+    };
+    define: {
+        // Uses methods from other extensions through `using this;`.
+        u32 tripled() {
+            using this;
+            return twice() + get();
+        };
+        // Uses a method from another extension through `this->`.
+        u32 doubled_plus(u32 amount) {
+            return this->twice() + amount;
+        };
+    };
+};
+
+extend Counter by CounterOps, CounterState, CounterExtras;
+// Applying the same extension twice is allowed and has no extra effect.
+extend Counter by CounterOps;
+
+// A second type reuses the CounterOps extension through its own `get()`.
+struct Pair {
+    u32 left;
+    u32 right;
+
+    u32 get() {
+        return this->left + this->right;
+    };
+};
+
+extend Pair by CounterOps;
+
+// Extension declared in a namespace, applied to a type in the same namespace.
+namespace geometry {
+    struct Box {
+        u32 width;
+        u32 height;
+    };
+
+    extension BoxArea {
+        define: {
+            u32 area() {
+                return this->width * this->height;
+            };
+            u32 perimeter() {
+                return (this->width + this->height) * 2;
+            };
+        };
+    };
+
+    extend Box by BoxArea;
+};
+
+// A class target with a constructor, a method and an extension method.
+class Accumulator {
+public:
+    u32 total;
+
+    Accumulator(u32 start) {
+        this->total = start;
+    };
+
+    u32 current() {
+        return this->total;
+    };
+};
+
+extension Accumulate {
+    require: {
+        u32 current();
+    };
+    define: {
+        u32 add_twice(u32 amount) {
+            using this;
+            this->total += amount;
+            this->total += amount;
+            return current();
+        };
+    };
+};
+
+extend Accumulator by Accumulate;
+
+i32 main() {
+    Counter c = Counter { .value = 3, .step = 4 };
+
+    // Overridden provided default.
+    if c.label() != 100 { return 1; };
+
+    // Defined extension method with a parameter.
+    if c.plus(5) != 8 { return 2; };
+
+    // Extension method changes state.
+    c.bump();
+    if c.get() != 7 { return 3; };
+
+    // Provided default.
+    if c.twice() != 14 { return 4; };
+
+    // Extension method that calls another extension method.
+    if c.bump_and_get(1) != 12 { return 5; };
+
+    // Methods from a third extension, calling other extensions.
+    if c.tripled() != 33 { return 6; };
+    if c.doubled_plus(2) != 24 { return 7; };
+
+    // Extension methods on a pointer receiver.
+    Counter* p = &c;
+    p->bump();
+    if p->get() != 15 { return 8; };
+
+    // The same extension works on a second type.
+    Pair pair = Pair { .left = 10, .right = 20 };
+    if pair.twice() != 60 { return 9; };
+    if pair.plus(5) != 35 { return 10; };
+
+    // Namespaced extension.
+    geometry::Box box = geometry::Box { .width = 3, .height = 4 };
+    if box.area() != 12 { return 11; };
+    if box.perimeter() != 14 { return 12; };
+
+    // Class target with constructor and required method.
+    Accumulator acc = Accumulator(5);
+    if acc.add_twice(3) != 11 { return 13; };
+    if acc.current() != 11 { return 14; };
+
+    return 0;
+};

@@ -1,0 +1,301 @@
+// libAether::HTML - small HTML builder and owned byte String.
+// Escaping is correct by default; Builder.raw is the explicit escape hatch.
+pub module libAether {
+    @static_root: true;
+
+    pub extern("C") {
+        void* malloc(usize size);
+        void* realloc(void* ptr, usize size);
+        void free(void* ptr);
+        usize strlen(c8* s);
+    };
+
+    // Small owned byte string. Caller releases it with destroy().
+    pub struct String {
+        private:
+        u8* data;
+        usize len;
+        usize cap;
+
+        private:
+        bool reserve(usize need) {
+            using this;
+            if need <= this->cap { return true; };
+            usize next = this->cap;
+            if next == 0 { next = 64; };
+            while next < need { next = next * 2; };
+            u8* grown = (u8*)realloc((void*)this->data, next);
+            if grown == null { return false; };
+            this->data = grown;
+            this->cap = next;
+            return true;
+        };
+
+        bool append_bytes(c8* text, usize count) {
+            using this;
+            if text == null { return false; };
+            if count == 0 { return true; };
+            if !this->reserve(this->len + count + 1) { return false; };
+            usize i = 0;
+            while i < count {
+                this->data[this->len + i] = u8(text[i]);
+                i = i + 1;
+            };
+            this->len = this->len + count;
+            this->data[this->len] = 0;
+            return true;
+        };
+
+        public:
+        usize length() {
+            using this;
+            return this->len;
+        };
+
+        bool is_empty() {
+            using this;
+            return this->len == 0;
+        };
+
+        // Returns the byte at index, or 0 when index is out of range.
+        u8 byte_at(usize index) {
+            using this;
+            if index >= this->len { return 0; };
+            return this->data[index];
+        };
+
+        bool reserve_capacity(usize need) {
+            using this;
+            return this->reserve(need);
+        };
+
+        bool append_byte(u8 value) {
+            using this;
+            if !this->reserve(this->len + 2) { return false; };
+            this->data[this->len] = value;
+            this->len = this->len + 1;
+            this->data[this->len] = 0;
+            return true;
+        };
+
+        bool append_cstr(c8* text) {
+            using this;
+            if text == null { return false; };
+            return this->append_bytes(text, strlen(text));
+        };
+
+        bool append_range_bytes(c8* text, usize count) {
+            using this;
+            return this->append_bytes(text, count);
+        };
+
+        bool append_string(String& other) {
+            using this;
+            if other.len == 0 { return true; };
+            return this->append_bytes((c8*)other.data, other.len);
+        };
+
+        // Appends the decimal form of value.
+        bool append_uint(u64 value) {
+            using this;
+            if value == 0 { return this->append_byte(48); };
+            u64 div = 1;
+            while div <= value / 10 {
+                div = div * 10;
+            };
+            while div > 0 {
+                u64 digit = (value / div) % 10;
+                if !this->append_byte(u8(48 + digit)) { return false; };
+                div = div / 10;
+            };
+            return true;
+        };
+
+        bool append_range(String& source, usize start, usize stop) {
+            using this;
+            if stop > source.length() { stop = source.length(); };
+            if start > stop { return true; };
+            usize i = start;
+            while i < stop {
+                if !this->append_byte(source.byte_at(i)) { return false; };
+                i = i + 1;
+            };
+            return true;
+        };
+
+        bool equals(String& other) {
+            using this;
+            if this->len != other.len { return false; };
+            usize i = 0;
+            while i < this->len {
+                if this->data[i] != other.data[i] { return false; };
+                i = i + 1;
+            };
+            return true;
+        };
+
+        bool equals_cstr(c8* text) {
+            using this;
+            if text == null { return false; };
+            usize n = strlen(text);
+            if n != this->len { return false; };
+            usize i = 0;
+            while i < n {
+                if this->data[i] != u8(text[i]) { return false; };
+                i = i + 1;
+            };
+            return true;
+        };
+
+        // Returns the first byte index of text, or -1 when not found.
+        i64 find_cstr(c8* text) {
+            using this;
+            if text == null { return -1; };
+            usize n = strlen(text);
+            if n == 0 { return 0; };
+            if n > this->len { return -1; };
+            usize i = 0;
+            while i + n <= this->len {
+                let match = true;
+                usize k = 0;
+                while k < n {
+                    if this->data[i + k] != u8(text[k]) {
+                        match = false;
+                        break;
+                    };
+                    k = k + 1;
+                };
+                if match { return i64(i); };
+                i = i + 1;
+            };
+            return -1;
+        };
+
+        void clear() {
+            using this;
+            this->len = 0;
+            if this->data != null { this->data[0] = 0; };
+        };
+
+        // NUL-terminated view of the bytes. Empty strings return "".
+        c8* cstr() {
+            using this;
+            if this->data == null { return ""; };
+            return (c8*)this->data;
+        };
+
+        void destroy() {
+            using this;
+            if this->data != null { free((void*)this->data); };
+            this->data = null;
+            this->len = 0;
+            this->cap = 0;
+        };
+    };
+
+    pub module HTML {
+        pub struct Builder {
+            private:
+            String out;
+
+            bool append_escaped(c8* text) {
+                using this;
+                if text == null { return false; };
+                usize i = 0;
+                while text[i] != 0 {
+                    c8 c = text[i];
+                    if c == '&' {
+                        if !this->out.append_cstr("&amp;") { return false; };
+                    } else if c == '<' {
+                        if !this->out.append_cstr("&lt;") { return false; };
+                    } else if c == '>' {
+                        if !this->out.append_cstr("&gt;") { return false; };
+                    } else if c == '"' {
+                        if !this->out.append_cstr("&quot;") { return false; };
+                    } else if c == '\'' {
+                        if !this->out.append_cstr("&#39;") { return false; };
+                    } else {
+                        if !this->out.append_byte(u8(c)) { return false; };
+                    };
+                    i = i + 1;
+                };
+                return true;
+            };
+
+            public:
+            // Appends escaped text.
+            bool text(c8* text) {
+                using this;
+                return this->append_escaped(text);
+            };
+
+            // Appends raw bytes without escaping.
+            bool raw(c8* text) {
+                using this;
+                return this->out.append_cstr(text);
+            };
+
+            // Opens a tag with attributes: begin(tag), attr(name, value)*, end_begin().
+            bool begin(c8* tag) {
+                using this;
+                if !this->out.append_cstr("<") { return false; };
+                return this->out.append_cstr(tag);
+            };
+
+            bool attr(c8* name, c8* value) {
+                using this;
+                if !this->out.append_cstr(" ") { return false; };
+                if !this->out.append_cstr(name) { return false; };
+                if !this->out.append_cstr("=\"") { return false; };
+                if !this->append_escaped(value) { return false; };
+                return this->out.append_cstr("\"");
+            };
+
+            bool end_begin() {
+                using this;
+                return this->out.append_cstr(">");
+            };
+
+            // Convenience: appends <tag>.
+            bool open(c8* tag) {
+                using this;
+                if !this->begin(tag) { return false; };
+                return this->end_begin();
+            };
+
+            // Convenience: appends <tag name="escaped value">.
+            bool open_attr(c8* tag, c8* name, c8* value) {
+                using this;
+                if !this->begin(tag) { return false; };
+                if !this->attr(name, value) { return false; };
+                return this->end_begin();
+            };
+
+            // Appends </tag>.
+            bool close(c8* tag) {
+                using this;
+                if !this->out.append_cstr("</") { return false; };
+                if !this->out.append_cstr(tag) { return false; };
+                return this->out.append_cstr(">");
+            };
+
+            // Finishes the document and transfers ownership to the caller.
+            String build() {
+                using this;
+                String result = this->out;
+                this->out = String { .data = null, .len = 0, .cap = 0 };
+                return result;
+            };
+
+            void reset() {
+                using this;
+                this->out.clear();
+            };
+
+            void destroy() {
+                using this;
+                this->out.destroy();
+            };
+        };
+    };
+};

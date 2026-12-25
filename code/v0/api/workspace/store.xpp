@@ -1,0 +1,330 @@
+// Catpp v0 workspace split: store.
+pub module workspace {
+    @static_root: true;
+
+// ------------------------------------------------------------------ document store
+
+pub i64 find_doc(Workspace& s, libAether::v0::str::StrView uri) {
+    for (usize i = 0; i < s.docs.len; i = i + 1) {
+        if (seq(s.docs.data[i].uri, uri)) { return i64(i); };
+    };
+    return -1;
+};
+
+query::Doc read_doc(libAether::v0::str::StrView uri, c8* path) {
+    libAether::v0::io::FileText ft = libAether::v0::io::read_file(path);
+    libAether::v0::str::StrView text = esv();
+    if ft.ok {
+        text = libAether::v0::str::StrView { .data = (c8*)ft.data, .length = ft.len };
+    };
+    query::Doc d;
+    query::analyze_into(d, uri, path, text);
+    if ft.ok && ft.data != null { libAether::v0::alloc::catpp_free((void*)ft.data); };
+    return d;
+};
+
+pub void ws_add_path(Workspace& s, c8* path) {
+    let sv = libAether::v0::str::from_cstr(path);
+    s.ws_paths.push(s.meta, query::dup_sv(s.meta, sv));
+};
+
+pub c8* ws_copy_path(Workspace& s, c8* path) {
+    let sv = libAether::v0::str::from_cstr(path);
+    return (c8*)query::dup_sv(s.meta, sv).data;
+};
+
+pub void ws_remove_path(Workspace& s, c8* path) {
+    libAether::v0::vec::Vec<libAether::v0::str::StrView> keep;
+    keep.init();
+    for (usize wi = 0; wi < s.ws_paths.len; wi = wi + 1) {
+        if !seqc(s.ws_paths.data[wi], path) { keep.push(s.meta, s.ws_paths.data[wi]); };
+    };
+    s.ws_paths = keep;
+};
+
+pub void forget_root(Workspace& s, libAether::v0::alloc::Arena& a, c8* root_path) {
+    if root_path == null { return; };
+    let n = libAether::v0::str::cstr_len(root_path);
+    libAether::v0::str::StrView ru = path_to_uri(a, root_path, n);
+    libAether::v0::vec::Vec<query::Doc> keep;
+    keep.init();
+    for (usize i = 0; i < s.docs.len; i = i + 1) {
+        query::Doc d = s.docs.data[i];
+        let drop = false;
+        if !d.open && d.uri.length >= ru.length && seq(libAether::v0::str::slice(d.uri, 0, ru.length), ru) {
+            if d.uri.length == ru.length || d.uri.data[ru.length] == '/' { drop = true; };
+        };
+        if drop { query::doc_free(s.docs.data[i]); } else { keep.push(s.meta, d); };
+    };
+    s.docs = keep;
+};
+
+pub void forget_uri(Workspace& s, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView uri) {
+    libAether::v0::vec::Vec<query::Doc> keep;
+    keep.init();
+    for (usize i = 0; i < s.docs.len; i = i + 1) {
+        query::Doc d = s.docs.data[i];
+        if d.open || !seq(d.uri, uri) { keep.push(s.meta, d); } else { query::doc_free(s.docs.data[i]); };
+    };
+    s.docs = keep;
+};
+
+pub void drop_watched_deleted(Workspace& s, libAether::v0::alloc::Arena& a, json::JVal params) {
+    json::JVal ch = json::jget(params, "changes");
+    if ch.kind != json::JKind::Arr { return; };
+    for (usize i = 0; i < ch.len; i = i + 1) {
+        json::JVal c = ch.items[i];
+        if json::jint(json::jget(c, "type"), 0) == 3 { forget_uri(s, a, json::jstr(json::jget(c, "uri"))); };
+    };
+};
+
+pub void close_doc(Workspace& s, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView uri) {
+    i64 idx = find_doc(s, uri);
+    if idx < 0 { return; };
+    c8* p = uri_to_path(a, uri);
+    libAether::v0::io::FileText ft = libAether::v0::io::read_file(p);
+    s.docs.data[usize(idx)].open = false;
+    if !ft.ok { forget_uri(s, a, uri); return; };
+    query::doc_free(s.docs.data[usize(idx)]);
+    s.docs.data[usize(idx)] = read_doc(uri, p);
+};
+
+pub void put_doc(Workspace& s, libAether::v0::alloc::Arena& a, query::Doc d) {
+    let idx = find_doc(s, d.uri);
+    if idx < 0 {
+        for (usize i = 0; i < s.docs.len; i = i + 1) {
+            if path_eq(s.docs.data[i].path, d.path) { idx = i64(i); break; };
+        };
+    };
+    if idx >= 0 {
+        query::doc_free(s.docs.data[usize(idx)]);
+        s.docs.data[usize(idx)] = d;
+    } else {
+        s.docs.push(s.meta, d);
+    };
+};
+
+void scan_one_root(Workspace& s, libAether::v0::alloc::Arena& a, c8* root_path) {
+    if root_path == null || root_path[0] == 0 { return; };
+    u64 count = 0u64;
+    c8** list = lsp_scan_xpp(root_path, &count);
+    if list == null { return; };
+    for (u64 k = 0; k < count; k = k + 1) {
+        c8* p = list[usize(k)];
+        let n = libAether::v0::str::cstr_len(p);
+        libAether::v0::str::StrView uri = path_to_uri(a, p, n);
+        i64 ex = find_doc(s, uri);
+        if ex < 0 {
+            query::Doc d = read_doc(uri, p);
+            s.docs.push(s.meta, d);
+        } else if !s.docs.data[usize(ex)].open {
+            query::doc_free(s.docs.data[usize(ex)]);
+            s.docs.data[usize(ex)] = read_doc(uri, p);
+        };
+    };
+    lsp_free_scan(list, count);
+};
+
+pub void ensure_workspace(Workspace& s, libAether::v0::alloc::Arena& a) {
+    if s.scanned { return; };
+    s.scanned = true;
+    for (usize ri = 0; ri < s.ws_paths.len; ri = ri + 1) {
+        libAether::v0::str::StrView rp = s.ws_paths.data[ri];
+        if rp.length == 0 { continue; };
+        c8* rpz = (c8*)libAether::v0::alloc::arena_alloc_bytes(a, rp.length + 1, 1);
+        if rpz == null { continue; };
+        for (usize q = 0; q < rp.length; q = q + 1) { rpz[q] = rp.data[q]; };
+        rpz[rp.length] = 0;
+        scan_one_root(s, a, rpz);
+    };
+    if s.ws_paths.len == 0 { scan_one_root(s, a, s.root_path); };
+};
+
+pub query::Doc* doc_at(Workspace& s, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView uri) {
+    i64 idx = find_doc(s, uri);
+    if idx < 0 {
+        c8* p = uri_to_path(a, uri);
+        let pv = libAether::v0::str::from_cstr(p);
+        for (usize i = 0; i < s.docs.len; i = i + 1) {
+            if path_eq(s.docs.data[i].path, pv) { idx = i64(i); break; };
+        };
+        if idx < 0 {
+            query::Doc d = read_doc(uri, p);
+            s.docs.push(s.meta, d);
+            idx = i64(s.docs.len - 1);
+        };
+    };
+    return &s.docs.data[usize(idx)];
+};
+
+// ------------------------------------------------------------------ diagnostics
+
+pub void write_diag_obj(libAether::v0::alloc::Arena& a, text::TextBuf& b, query::Doc& d, diag::Diagnostic one) {
+    o_str(a, b, "{\"range\":");
+    text::tb_view_add(a, b, range_json(a, d, one.span.start, one.span.end));
+    o_str(a, b, ",\"severity\":");
+    if one.severity == 2 { o_num(a, b, 2); } else { o_num(a, b, 1); };
+    o_str(a, b, ",\"code\":");
+    o_sv(a, b, diag::diag_code_str(one.code));
+    o_str(a, b, ",\"source\":\"X++\",\"message\":");
+    o_sv(a, b, one.message);
+    o_str(a, b, "}");
+};
+
+void write_diag_items(libAether::v0::alloc::Arena& a, text::TextBuf& b, query::Doc& d) {
+    let first = true;
+    for (usize i = 0; i < d.diags.len; i = i + 1) {
+        if !first { text::tb_putc(a, b, ','); };
+        first = false;
+        write_diag_obj(a, b, d, d.diags.items[i]);
+    };
+};
+
+pub libAether::v0::str::StrView diagnostics_json(libAether::v0::alloc::Arena& a, query::Doc& d) {
+    text::TextBuf b;
+    text::tb_init(b);
+    o_str(a, b, "{\"uri\":");
+    o_sv(a, b, d.uri);
+    o_str(a, b, ",\"diagnostics\":[");
+    write_diag_items(a, b, d);
+    o_str(a, b, "]}");
+    return text::tb_view(b);
+};
+
+pub libAether::v0::str::StrView diagnostic_report_json(Workspace& s, libAether::v0::alloc::Arena& a, json::JVal params) {
+    libAether::v0::str::StrView uri = json::jstr(json::jget(json::jget(params, "textDocument"), "uri"));
+    query::Doc* dp = doc_at(s, a, uri);
+    query::Doc& d = *dp;
+    text::TextBuf b;
+    text::tb_init(b);
+    o_str(a, b, "{\"kind\":\"full\",\"items\":[");
+    write_diag_items(a, b, d);
+    o_str(a, b, "]}");
+    return text::tb_view(b);
+};
+
+pub libAether::v0::str::StrView workspace_diagnostic_json(Workspace& s, libAether::v0::alloc::Arena& a, json::JVal params) {
+    ensure_workspace(s, a);
+    text::TextBuf b;
+    text::tb_init(b);
+    o_str(a, b, "{\"items\":[");
+    let first = true;
+    for (usize i = 0; i < s.docs.len; i = i + 1) {
+        query::Doc& d = s.docs.data[i];
+        if d.diags.len == 0 { continue; };
+        if !first { text::tb_putc(a, b, ','); };
+        first = false;
+        o_str(a, b, "{\"uri\":");
+        o_sv(a, b, d.uri);
+        o_str(a, b, ",\"kind\":\"full\",\"items\":[");
+        write_diag_items(a, b, d);
+        o_str(a, b, "]}");
+    };
+    o_str(a, b, "]}");
+    return text::tb_view(b);
+};
+
+// ------------------------------------------------------------------ snippets and args
+
+void append_ident_chars(libAether::v0::alloc::Arena& a, text::TextBuf& b, libAether::v0::str::StrView s, bool last) {
+    libAether::v0::str::StrView found = esv();
+    usize i = 0;
+    while i < s.length {
+        let c = u8(s.data[i]);
+        let is_s = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+        if is_s {
+            let st = i;
+            let j = i + 1;
+            while j < s.length {
+                let d = u8(s.data[j]);
+                if (d >= 65 && d <= 90) || (d >= 97 && d <= 122) || (d >= 48 && d <= 57) || d == 95 { j = j + 1; }
+                else { break; };
+            };
+            libAether::v0::str::StrView id = libAether::v0::str::slice(s, st, j);
+            if !text::sv_eq_cstr(id, "const") && !text::sv_eq_cstr(id, "type") && !text::sv_eq_cstr(id, "comptime") {
+                found = id;
+                if !last { i = j; continue; };
+            };
+            i = j;
+        } else { i = i + 1; };
+    };
+    if found.length > 0 { text::tb_view_add(a, b, found); };
+};
+
+void append_snippet(libAether::v0::alloc::Arena& a, text::TextBuf& b, query::Symbol& s) {
+    text::tb_view_add(a, b, s.name);
+    if s.tparams.length > 0 {
+        text::tb_putc(a, b, '<');
+        let index = 1;
+        let start = 0;
+        for (usize i = 0; i <= s.tparams.length; i = i + 1) {
+            let at_end = i == s.tparams.length;
+            if !at_end && s.tparams.data[i] != ',' { continue; };
+            let part = libAether::v0::str::slice(s.tparams, start, i);
+            start = i + 1;
+            if i == 0 { continue; };
+            if index > 1 { o_str(a, b, ", "); };
+            o_str(a, b, "${");
+            o_num(a, b, index);
+            o_str(a, b, ":");
+            append_ident_chars(a, b, part, false);
+            o_str(a, b, "}");
+            index = index + 1;
+            if at_end { break; };
+        };
+        text::tb_putc(a, b, '>');
+    };
+    text::tb_putc(a, b, '(');
+    let index = 1;
+    if s.tparams.length > 0 {
+        // Count type parameter placeholders so argument slots continue after them.
+        for (usize i = 0; i < s.tparams.length; i = i + 1) {
+            if s.tparams.data[i] == ',' { index = index + 1; };
+        };
+        if s.tparams.length > 0 { index = index + 1; };
+    };
+    let start = 0;
+    let slot = index;
+    let depth = 0;
+    let first = true;
+    for (usize i = 0; i <= s.args.length; i = i + 1) {
+        let at_end = i == s.args.length;
+        if !at_end {
+            u8 c = s.args.data[i];
+            if c == '(' || c == '[' || c == '<' { depth = depth + 1; continue; };
+            if c == ')' || c == ']' || c == '>' { if depth > 0 { depth = depth - 1; }; continue; };
+            if c != ',' || depth != 0 { continue; };
+        };
+        let part = libAether::v0::str::slice(s.args, start, i);
+        start = i + 1;
+        let trimmed = libAether::v0::str::slice(part, 0, part.length);
+        let any = false;
+        for (usize k = 0; k < trimmed.length; k = k + 1) {
+            if trimmed.data[k] != 32 && trimmed.data[k] != 9 { any = true; break; };
+        };
+        if !any {
+            if at_end { break; };
+            continue;
+        };
+        if !first { o_str(a, b, ", "); };
+        first = false;
+        o_str(a, b, "${");
+        o_num(a, b, slot);
+        o_str(a, b, ":");
+        append_ident_chars(a, b, trimmed, true);
+        o_str(a, b, "}");
+        slot = slot + 1;
+        if at_end { break; };
+    };
+    o_str(a, b, ")$0");
+};
+
+libAether::v0::str::StrView snippet_text(libAether::v0::alloc::Arena& a, query::Symbol& s) {
+    text::TextBuf b;
+    text::tb_init(b);
+    append_snippet(a, b, s);
+    return text::tb_view(b);
+};
+
+
+};

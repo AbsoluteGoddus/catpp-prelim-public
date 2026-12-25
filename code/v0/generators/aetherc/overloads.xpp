@@ -1,0 +1,3715 @@
+// Catpp v0 aetherc split: overloads.
+pub module aetherc {
+    @static_root: true;
+
+// ------------------------------------------------- overload selection helpers
+
+bool targ_is_value(libAether::v0::str::StrView p) {
+    libAether::v0::str::StrView t = trimv(p);
+    if t.length == 0 { return false; };
+    i64 v = 0;
+    if parse_int_sv(t, v) { return true; };
+    if eqc(t, "true") || eqc(t, "false") { return true; };
+    if u8(t.data[0]) == 39 { return true; };
+    if u8(t.data[0]) >= 48 && u8(t.data[0]) <= 57 { return true; };
+    for (usize i = 0; i < t.length; i = i + 1) {
+        u8 c = u8(t.data[i]);
+        if c == 43 || c == 45 || c == 42 || c == 47 || c == 37 || c == 33 || c == 40 || c == 41 { return true; };
+    };
+    return false;
+};
+
+// Symbol-aware kind of a generic argument: a value argument when the text is
+// not a primitive or declared type (enum variant `Color::Red`, member access
+// `origin.x` or a conversion `u32(4)` are values).
+bool targ_is_value_g(Generator* g, libAether::v0::str::StrView p) {
+    libAether::v0::str::StrView t = trimv(p);
+    if t.length == 0 { return false; };
+    if t.length >= 7 && libAether::v0::str::starts_with(t, libAether::v0::str::from_cstr("typeof(")) { return false; };
+    // A pointer/reference spelling (`c8*`, `Conf<T>*`) is a type argument even
+    // though `*` is also a value-expression operator.
+    libAether::v0::str::StrView pb = t;
+    while pb.length > 0 {
+        u8 pc = u8(pb.data[pb.length - 1]);
+        if pc == 42 || pc == 38 || pc == 32 { pb = libAether::v0::str::slice(pb, 0, pb.length - 1); } else { break; };
+    };
+    if map_builtin(pb).length > 0 { return false; };
+    if targ_is_value(p) { return true; };
+    if eqc(t, "true") || eqc(t, "false") { return true; };
+    libAether::v0::str::StrView b = t;
+    while b.length > 0 {
+        u8 c = u8(b.data[b.length - 1]);
+        if c == 42 || c == 38 || c == 32 { b = libAether::v0::str::slice(b, 0, b.length - 1); } else { break; };
+    };
+    if b.length > 6 && eqc(libAether::v0::str::slice(b, 0, 6), "const ") { b = trimv(libAether::v0::str::slice(b, 6, b.length)); };
+    for (usize i = 0; i < b.length; i = i + 1) {
+        if u8(b.data[i]) == 60 { b = trimv(libAether::v0::str::slice(b, 0, i)); break; };
+    };
+    libAether::v0::str::StrView last = b;
+    for (usize i = 0; i + 1 < b.length; i = i + 1) {
+        if u8(b.data[i]) == 58 && u8(b.data[i + 1]) == 58 { last = libAether::v0::str::slice(b, i + 2, b.length); };
+    };
+    if map_builtin(last).length > 0 { return false; };
+    if g->idx_tables != null && !g->idx_disabled {
+        idx_sync(g);
+        if !g->idx_disabled {
+            if idx_type_named(g, last) { return false; };
+            if idx_type_qualified(g, b) { return false; };
+            return true;
+        };
+    };
+    for (usize i = 0; i < g->sym_len; i = i + 1) {
+        Sym* s = &g->syms[i];
+        if s->kind == SymKind::StructT || s->kind == SymKind::EnumT || s->kind == SymKind::EnumStructT || s->kind == SymKind::AliasT {
+            if libAether::v0::str::eq(s->name, last) || libAether::v0::str::eq(s->qual, b) { return false; };
+        };
+    };
+    return true;
+};
+
+usize collect_targs(Generator* g, u32 first_after_callee, libAether::v0::str::StrView* out, usize cap) {
+    usize n = 0;
+    u32 ch = first_after_callee;
+    while ch != 0 {
+        ast::AstNode* a = ast::ast_get(*g->unit, ch);
+        if a == null { break; };
+        if a->kind != ast::NodeKind::TypeArg { break; };
+        if n < cap { out[n] = trimv(a->text); };
+        n = n + 1;
+        ch = a->next_sibling;
+    };
+    return n;
+};
+
+u32 count_runtime_args(Generator* g, u32 first_after_callee) {
+    u32 ch = first_after_callee;
+    while ch != 0 {
+        ast::AstNode* a = ast::ast_get(*g->unit, ch);
+        if a == null { break; };
+        if a->kind != ast::NodeKind::TypeArg { break; };
+        ch = a->next_sibling;
+    };
+    u32 n = 0;
+    while ch != 0 {
+        ast::AstNode* a = ast::ast_get(*g->unit, ch);
+        if a == null { break; };
+        n = n + 1;
+        ch = a->next_sibling;
+    };
+    return n;
+};
+
+u32 fn_param_total(Generator* g, u32 fn_node) {
+    ast::AstNode* fn = ast::ast_get(*g->unit, fn_node);
+    if fn == null { return 0; };
+    u32 n = 0;
+    u32 ch = fn->first_child;
+    while ch != 0 {
+        ast::AstNode* c = ast::ast_get(*g->unit, ch);
+        if c == null { break; };
+        if c->kind == ast::NodeKind::Param && !is_param_ellipsis(c->text2) { n = n + 1; };
+        ch = c->next_sibling;
+    };
+    return n;
+};
+
+bool fn_variadic(Generator* g, u32 fn_node) {
+    ast::AstNode* fn = ast::ast_get(*g->unit, fn_node);
+    if fn == null { return false; };
+    u32 ch = fn->first_child;
+    while ch != 0 {
+        ast::AstNode* c = ast::ast_get(*g->unit, ch);
+        if c == null { break; };
+        if c->kind == ast::NodeKind::Param && is_param_ellipsis(c->text2) { return true; };
+        ch = c->next_sibling;
+    };
+    return false;
+};
+
+// Replaces type parameter names in a parameter type text with explicit type
+// arguments. Generic value parameters are not type names, so skip them.
+libAether::v0::str::StrView subst_generic_text(Generator* g, libAether::v0::str::StrView ptype, libAether::v0::str::StrView* names, bool* isvals, bool* isarr, usize np, libAether::v0::str::StrView* targs, usize nt) {
+    text::TextBuf ob = new_tb();
+    usize i = 0;
+    while i < ptype.length {
+        u8 c = u8(ptype.data[i]);
+        if ident_start(c) {
+            usize st = i;
+            i = i + 1;
+            while i < ptype.length && ident_char(u8(ptype.data[i])) { i = i + 1; };
+            libAether::v0::str::StrView id = libAether::v0::str::slice(ptype, st, i);
+            let rep = false;
+            for (usize k = 0; k < np && k < 64; k = k + 1) {
+                if isvals[k] || !libAether::v0::str::eq(names[k], id) { continue; };
+                if isarr != null && isarr[k] {
+                    // Variadic type array: `Ts[i]` selects element i of the
+                    // remaining type arguments; bare `Ts` is their joined list.
+                    usize q = i;
+                    while q < ptype.length && (u8(ptype.data[q]) == 32 || u8(ptype.data[q]) == 9) { q = q + 1; };
+                    if q < ptype.length && u8(ptype.data[q]) == 91 {
+                        usize r = q + 1;
+                        u64 idx = 0;
+                        let any = false;
+                        while r < ptype.length && u8(ptype.data[r]) >= 48 && u8(ptype.data[r]) <= 57 {
+                            idx = idx * 10 + u64(u8(ptype.data[r]) - 48);
+                            any = true;
+                            r = r + 1;
+                        };
+                        if any && r < ptype.length && u8(ptype.data[r]) == 93 {
+                            if k + usize(idx) < nt { text::tb_view_add(*g->arena, ob, targs[k + usize(idx)]); };
+                            i = r + 1;
+                            rep = true;
+                            break;
+                        };
+                    };
+                    for (usize q2 = k; q2 < nt; q2 = q2 + 1) {
+                        if q2 > k { text::tb_putc(*g->arena, ob, ','); };
+                        text::tb_view_add(*g->arena, ob, targs[q2]);
+                    };
+                    rep = true;
+                    break;
+                };
+                if k < nt {
+                    text::tb_view_add(*g->arena, ob, targs[k]);
+                    rep = true;
+                };
+                break;
+            };
+            if !rep { text::tb_view_add(*g->arena, ob, id); };
+        } else {
+            text::tb_putc(*g->arena, ob, c);
+            i = i + 1;
+        };
+    };
+    libAether::v0::str::StrView out = text::tb_view(ob);
+    if out.length == 0 { return ptype; };
+    return out;
+};
+
+// Score one candidate for a call with explicit type arguments and runtime
+// argument count. -1 = cannot match; higher positive = better match.
+i32 score_fn_candidate(Generator* g, Env* e, u32 cand, libAether::v0::str::StrView* targs, usize nt, bool has_targs, u32 argc, u32 first_arg) {
+    if cand == 0 { return -1; };
+    Sym* s = sym_at(g, cand);
+    let is_templ = has_template_flag(s->flags) || has_type_param_child(g, s->node);
+    if !is_templ {
+        if has_targs { return -1; };
+        if argc != fn_param_total(g, s->node) { return -1; };
+        return 10;
+    };
+    libAether::v0::str::StrView* names = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(*g->arena, 64);
+    bool* isvals = libAether::v0::alloc::arena_alloc_type<bool>(*g->arena, 64);
+    bool* isarr = libAether::v0::alloc::arena_alloc_type<bool>(*g->arena, 64);
+    if names == null || isvals == null || isarr == null { return -1; };
+    usize np = collect_fn_params(g, s->node, names, isvals, isarr, 64);
+    let lenient = eqc(s->name, "make_symbol_available") || eqc(s->name, "add_symbol");
+    if !generic_targs_match(g, targs, nt, isvals, isarr, np, has_targs, lenient) { return -1; };
+    if argc != fn_param_total(g, s->node) { return -1; };
+    // Match runtime arguments against the substituted parameter types.
+    i32 total = 0;
+    u32 k = 0;
+    u32 ch = first_arg;
+    while ch != 0 {
+        ast::AstNode* a = ast::ast_get(*g->unit, ch);
+        if a == null { break; };
+        if a->kind == ast::NodeKind::TypeArg { ch = a->next_sibling; continue; };
+        u32 pnode = fn_param_node(g, s->node, k);
+        ast::AstNode* pn = ast::ast_get(*g->unit, pnode);
+        if pn == null { return -1; };
+        libAether::v0::str::StrView ptype = pn->text2;
+        if nt > 0 { ptype = subst_generic_text(g, ptype, names, isvals, isarr, np, targs, nt); };
+        // Only score primitive parameter types. Struct and generic parameter
+        // types are matched by arity and kind alone so name lookup in the
+        // callee module cannot reject a valid call.
+        if map_builtin(ptype).length > 0 {
+            i32 c = arg_match_cost(g, e, ch, ptype, e->scope, s->node);
+            if c < 0 { return -1; };
+            total = total + c;
+        };
+        k = k + 1;
+        ch = a->next_sibling;
+    };
+    return 100 - total;
+};
+
+usize collect_free_cands(Generator* g, libAether::v0::str::StrView path, libAether::v0::str::StrView scope, u32* out, usize cap) {
+    usize total = 0;
+    libAether::v0::str::StrView cs = scope;
+    while true {
+        libAether::v0::str::StrView cand = qual_join(g, cs, path);
+        let used_index = false;
+        if g->idx_tables != null && !g->idx_disabled {
+            idx_sync(g);
+            if !g->idx_disabled {
+                u32 e = idx_bucket_head(g, u8(SymIndexKind::QualIdx), 0, cand);
+                while e != 0 {
+                    SymIndexEntry en = g->idx_entries[usize(e - 1)];
+                    if en.key_owner == 0 && libAether::v0::str::eq(en.key, cand) {
+                        Sym* s = &g->syms[usize(en.sym - 1)];
+                        if s->qual.length > 0 && (kind_mask(s->kind) & mask_fn()) != 0 && libAether::v0::str::eq(s->qual, cand) {
+                            if total < cap { out[total] = en.sym; };
+                            total = total + 1;
+                        };
+                    };
+                    e = en.next;
+                };
+                if total <= cap {
+                    usize a = 0;
+                    usize z = total;
+                    while a + 1 < z {
+                        z = z - 1;
+                        u32 tv = out[a];
+                        out[a] = out[z];
+                        out[z] = tv;
+                        a = a + 1;
+                    };
+                    used_index = true;
+                } else {
+                    total = 0;
+                };
+            };
+        };
+        if !used_index {
+            for (usize i = 0; i < g->sym_len; i = i + 1) {
+                Sym* s = &g->syms[i];
+                if s->qual.length == 0 { continue; };
+                if (kind_mask(s->kind) & mask_fn()) != 0 {
+                    if libAether::v0::str::eq(s->qual, cand) {
+                        if total < cap { out[total] = u32(i + 1); };
+                        total = total + 1;
+                    };
+                };
+            };
+        };
+        if total > 0 { break; };
+        if cs.length == 0 { break; };
+        i32 last = -1;
+        for (usize k = 0; k + 1 < cs.length; k = k + 1) {
+            if u8(cs.data[k]) == 58 && u8(cs.data[k + 1]) == 58 { last = i32(k); };
+        };
+        if last < 0 { cs = emptyv(); }
+        else { cs = libAether::v0::str::slice(cs, 0, usize(last)); };
+    };
+    return total;
+};
+
+usize collect_method_cands(Generator* g, u32 struct_idx, libAether::v0::str::StrView name, u32* out, usize cap) {
+    usize total = 0;
+    if struct_idx == 0 { return 0; };
+    if g->idx_tables != null && !g->idx_disabled {
+        idx_sync(g);
+        if !g->idx_disabled {
+            u32 e = idx_bucket_head(g, u8(SymIndexKind::OwnedIdx), struct_idx, name);
+            while e != 0 {
+                SymIndexEntry en = g->idx_entries[usize(e - 1)];
+                if en.key_owner == struct_idx && libAether::v0::str::eq(en.key, name) {
+                    Sym* s = &g->syms[usize(en.sym - 1)];
+                    if s->kind == SymKind::Method && s->owner == struct_idx && !is_special_method(s->flags) && !s->flags.is_generic_instance && libAether::v0::str::eq(s->name, name) {
+                        if total < cap { out[total] = en.sym; };
+                        total = total + 1;
+                    };
+                };
+                e = en.next;
+            };
+            if total <= cap {
+                usize a = 0;
+                usize z = total;
+                while a + 1 < z {
+                    z = z - 1;
+                    u32 tv = out[a];
+                    out[a] = out[z];
+                    out[z] = tv;
+                    a = a + 1;
+                };
+                return total;
+            };
+            total = 0;
+        };
+    };
+    for (usize i = 0; i < g->sym_len; i = i + 1) {
+        Sym* s = &g->syms[i];
+        if s->kind == SymKind::Method && s->owner == struct_idx {
+            if is_special_method(s->flags) { continue; };
+            if s->flags.is_generic_instance { continue; };
+            if libAether::v0::str::eq(s->name, name) {
+                if total < cap { out[total] = u32(i + 1); };
+                total = total + 1;
+            };
+        };
+    };
+    return total;
+};
+
+usize collect_enum_method_cands(Generator* g, u32 enum_idx, libAether::v0::str::StrView name, u32* out, usize cap) {
+    usize total = 0;
+    if enum_idx == 0 { return 0; };
+    if g->idx_tables != null && !g->idx_disabled {
+        idx_sync(g);
+        if !g->idx_disabled {
+            u32 e = idx_bucket_head(g, u8(SymIndexKind::OwnedIdx), enum_idx, name);
+            while e != 0 {
+                SymIndexEntry en = g->idx_entries[usize(e - 1)];
+                if en.key_owner == enum_idx && libAether::v0::str::eq(en.key, name) {
+                    Sym* s = &g->syms[usize(en.sym - 1)];
+                    if s->kind == SymKind::Method && !is_special_method(s->flags) && !s->flags.is_generic_instance && libAether::v0::str::eq(s->name, name) {
+                        bool belongs = (s->owner == enum_idx);
+                        if s->flags.is_variant_method {
+                            Sym* vs = sym_at(g, s->owner);
+                            if vs != null && vs->kind == SymKind::Variant && vs->owner == enum_idx { belongs = true; };
+                        };
+                        if belongs {
+                            if total < cap { out[total] = en.sym; };
+                            total = total + 1;
+                        };
+                    };
+                };
+                e = en.next;
+            };
+            if total <= cap {
+                usize a = 0;
+                usize z = total;
+                while a + 1 < z {
+                    z = z - 1;
+                    u32 tv = out[a];
+                    out[a] = out[z];
+                    out[z] = tv;
+                    a = a + 1;
+                };
+                return total;
+            };
+            total = 0;
+        };
+    };
+    for (usize i = 0; i < g->sym_len; i = i + 1) {
+        Sym* s = &g->syms[i];
+        if s->kind == SymKind::Method && !is_special_method(s->flags) {
+            if s->flags.is_generic_instance { continue; };
+            bool belongs = (s->owner == enum_idx);
+            if s->flags.is_variant_method {
+                Sym* vs = sym_at(g, s->owner);
+                if vs != null && vs->kind == SymKind::Variant && vs->owner == enum_idx { belongs = true; };
+            };
+            if belongs && libAether::v0::str::eq(s->name, name) {
+                if total < cap { out[total] = u32(i + 1); };
+                total = total + 1;
+            };
+        };
+    };
+    return total;
+};
+
+bool c_int_info(libAether::v0::str::StrView c, i32& bits, bool& sign) {
+    if eqc(c, "uint8_t") { bits = 8; sign = false; return true; };
+    if eqc(c, "uint16_t") { bits = 16; sign = false; return true; };
+    if eqc(c, "uint32_t") { bits = 32; sign = false; return true; };
+    if eqc(c, "uint64_t") { bits = 64; sign = false; return true; };
+    if eqc(c, "int8_t") { bits = 8; sign = true; return true; };
+    if eqc(c, "int16_t") { bits = 16; sign = true; return true; };
+    if eqc(c, "int32_t") { bits = 32; sign = true; return true; };
+    if eqc(c, "int64_t") { bits = 64; sign = true; return true; };
+    if eqc(c, "size_t") { bits = 64; sign = false; return true; };
+    if eqc(c, "ptrdiff_t") { bits = 64; sign = true; return true; };
+    if eqc(c, "char") { bits = 8; sign = true; return true; };
+    return false;
+};
+
+bool c_float_info(libAether::v0::str::StrView c, i32& bits) {
+    if eqc(c, "float") { bits = 32; return true; };
+    if eqc(c, "double") { bits = 64; return true; };
+    return false;
+};
+
+bool c_has_star(libAether::v0::str::StrView c) {
+    for (usize i = 0; i < c.length; i = i + 1) {
+        if u8(c.data[i]) == 42 { return true; };
+    };
+    return false;
+};
+
+bool starts_with_const_c(libAether::v0::str::StrView c) {
+    libAether::v0::str::StrView t = trimv(c);
+    if t.length < 6 { return false; };
+    if u8(t.data[0]) == 99 && u8(t.data[1]) == 111 && u8(t.data[2]) == 110 && u8(t.data[3]) == 115 && u8(t.data[4]) == 116 && u8(t.data[5]) == 32 { return true; };
+    return false;
+};
+
+libAether::v0::str::StrView strip_const_c(libAether::v0::str::StrView c) {
+    libAether::v0::str::StrView t = trimv(c);
+    if t.length >= 6 {
+        if u8(t.data[0]) == 99 && u8(t.data[1]) == 111 && u8(t.data[2]) == 110 && u8(t.data[3]) == 115 && u8(t.data[4]) == 116 && u8(t.data[5]) == 32 {
+            return trimv(libAether::v0::str::slice(t, 6, t.length));
+        };
+    };
+    return t;
+};
+
+bool int_fits_lit(i64 v, i32 bits, bool sign) {
+    if sign {
+        if bits >= 64 { return true; };
+        i64 maxv = 1;
+        for (i32 i = 0; i < bits - 1; i = i + 1) { maxv = maxv * 2; };
+        i64 minv = 0 - maxv;
+        return v >= minv && v <= maxv - 1;
+    };
+    if v < 0 { return false; };
+    if bits >= 64 { return true; };
+    u64 lim = 1;
+    for (i32 i = 0; i < bits; i = i + 1) { lim = lim * 2; };
+    return u64(v) < lim;
+};
+
+i64 arg_int_literal(Generator* g, u32 id, bool& ok) {
+    ok = false;
+    ast::AstNode* a = ast::ast_get(*g->unit, id);
+    if a == null { return 0; };
+    if a->kind == ast::NodeKind::IntLit {
+        i64 v = 0;
+        if parse_int_sv(a->text, v) { ok = true; return v; };
+        return 0;
+    };
+    if a->kind == ast::NodeKind::Unary {
+        ast::AstNode* ch = ast::ast_get(*g->unit, a->first_child);
+        if ch != null && ch->kind == ast::NodeKind::IntLit {
+            i64 v = 0;
+            if parse_int_sv(ch->text, v) {
+                if eqc(trimv(a->text), "-") { v = 0 - v; };
+                ok = true;
+                return v;
+            };
+        };
+    };
+    return 0;
+};
+
+bool arg_float_literal(Generator* g, u32 id) {
+    ast::AstNode* a = ast::ast_get(*g->unit, id);
+    if a == null { return false; };
+    if a->kind == ast::NodeKind::FloatLit { return true; };
+    if a->kind == ast::NodeKind::Unary {
+        ast::AstNode* ch = ast::ast_get(*g->unit, a->first_child);
+        if ch != null && ch->kind == ast::NodeKind::FloatLit { return true; };
+    };
+    return false;
+};
+
+// C type name with `const ` prefixes and trailing `*`/`&` removed.
+libAether::v0::str::StrView ctype_base_name(libAether::v0::str::StrView t) {
+    libAether::v0::str::StrView pc = trimv(t);
+    if libAether::v0::str::starts_with(pc, sv("const ")) { pc = trimv(libAether::v0::str::slice(pc, 6, pc.length)); };
+    while pc.length > 0 && (u8(pc.data[pc.length - 1]) == 42 || u8(pc.data[pc.length - 1]) == 38) { pc = trimv(libAether::v0::str::slice(pc, 0, pc.length - 1)); };
+    if libAether::v0::str::starts_with(pc, sv("const ")) { pc = trimv(libAether::v0::str::slice(pc, 6, pc.length)); };
+    return pc;
+};
+
+i32 arg_match_cost(Generator* g, Env* e, u32 arg_id, libAether::v0::str::StrView ptype, libAether::v0::str::StrView fn_scope, u32 fn_node) {
+    ast::AstNode* a0 = ast::ast_get(*g->unit, arg_id);
+    if type_is_ref(g, ptype) {
+        // A reference parameter matches an argument of the same base type
+        // (a value argument is copied into a temporary at the call).
+        libAether::v0::str::StrView rb = ctype_base_name(ctype_of(g, ptype, fn_scope, fn_node));
+        let rl = false;
+        i64 riv = arg_int_literal(g, arg_id, rl);
+        if rl {
+            i32 rbits = 0;
+            bool rsign = false;
+            if c_int_info(rb, rbits, rsign) { if int_fits_lit(riv, rbits, rsign) { return 1; }; return -1; };
+            return -1;
+        };
+        if arg_float_literal(g, arg_id) {
+            i32 fbits = 0;
+            if c_float_info(rb, fbits) { if fbits == 64 { return 0; }; return 1; };
+            return -1;
+        };
+        libAether::v0::str::StrView ac = simple_expr_ctype(g, e, arg_id);
+        if ac.length == 0 && a0 != null && a0->kind == ast::NodeKind::StructInit { ac = infer_ctype(g, e, arg_id); };
+        if ac.length == 0 { return 0; };
+        if libAether::v0::str::eq(ctype_base_name(ac), rb) { return 0; };
+        return -1;
+    };
+    libAether::v0::str::StrView target_c = trimv(ctype_of(g, ptype, fn_scope, fn_node));
+    ast::AstNode* a = a0;
+    if a == null { return -1; };
+    if a->kind == ast::NodeKind::Unary {
+        if eqc(trimv(a->text), "&") {
+            if c_has_star(target_c) { return 1; };
+            if libAether::v0::str::starts_with(target_c, sv("__catpp_fn_")) { return 1; };
+            return -1;
+        };
+    };
+    let is_ilit = false;
+    i64 iv = arg_int_literal(g, arg_id, is_ilit);
+    if is_ilit {
+        i32 bits = 0;
+        bool sign = false;
+        if c_int_info(target_c, bits, sign) {
+            if int_fits_lit(iv, bits, sign) { return 1; };
+            return -1;
+        };
+        return -1;
+    };
+    if arg_float_literal(g, arg_id) {
+        i32 fbits = 0;
+        if c_float_info(target_c, fbits) {
+            if fbits == 64 { return 0; };
+            return 1;
+        };
+        return -1;
+    };
+    if a->kind == ast::NodeKind::NullLit {
+        if c_has_star(target_c) { return 1; };
+        if libAether::v0::str::starts_with(target_c, sv("__catpp_fn_")) { return 1; };
+        return -1;
+    };
+    if a->kind == ast::NodeKind::StringLit {
+        if c_has_star(target_c) { return 1; };
+        return -1;
+    };
+    if a->kind == ast::NodeKind::BoolLit {
+        if eqc(target_c, "bool") { return 0; };
+        return -1;
+    };
+    if a->kind == ast::NodeKind::CharLit {
+        if eqc(target_c, "char") { return 0; };
+        return -1;
+    };
+    libAether::v0::str::StrView arg_c = trimv(infer_ctype(g, e, arg_id));
+    if libAether::v0::str::eq(arg_c, target_c) { return 0; };
+    i32 tbits = 0;
+    bool tsign = false;
+    i32 abits = 0;
+    bool asign = false;
+    let ti = c_int_info(strip_const_c(target_c), tbits, tsign);
+    let ai = c_int_info(strip_const_c(arg_c), abits, asign);
+    if ti && ai {
+        if tsign != asign { return -1; };
+        if tbits > abits { return 2; };
+        return -1;
+    };
+    i32 tf = 0;
+    i32 af = 0;
+    let tif = c_float_info(target_c, tf);
+    let aif = c_float_info(arg_c, af);
+    if tif && aif {
+        if tf == af { return 0; };
+        if tf == 64 && af == 32 { return 2; };
+        return -1;
+    };
+    if c_has_star(target_c) && c_has_star(arg_c) {
+        if starts_with_const_c(arg_c) && !starts_with_const_c(target_c) { return -1; };
+        if eqc(strip_const_c(target_c), "void*") || eqc(strip_const_c(arg_c), "void*") { return 3; };
+        return 1;
+    };
+    return -1;
+};
+
+i32 cost_fn_args(Generator* g, Env* e, u32 fn_node, libAether::v0::str::StrView fn_scope, u32 first_arg) {
+    i32 total = 0;
+    u32 k = 0;
+    u32 ch = first_arg;
+    while ch != 0 {
+        ast::AstNode* a = ast::ast_get(*g->unit, ch);
+        if a == null { break; };
+        if a->kind != ast::NodeKind::TypeArg {
+            u32 pnode = fn_param_node(g, fn_node, k);
+            ast::AstNode* pn = ast::ast_get(*g->unit, pnode);
+            if pn == null { return -1; };
+            i32 c = arg_match_cost(g, e, ch, pn->text2, fn_scope, fn_node);
+            if c < 0 { return -1; };
+            total = total + c;
+            k = k + 1;
+        };
+        ch = a->next_sibling;
+    };
+    return total;
+};
+
+i32 score_with_args(Generator* g, Env* e, u32 cand, libAether::v0::str::StrView* targs, usize nt, bool has_targs, u32 argc, u32 first_arg) {
+    if cand == 0 { return -1; };
+    Sym* s = sym_at(g, cand);
+    let is_templ = has_template_flag(s->flags) || has_type_param_child(g, s->node);
+    if is_templ {
+        i32 sc = score_fn_candidate(g, e, cand, targs, nt, has_targs, argc, first_arg);
+        if sc < 0 { return -1; };
+        return sc;
+    };
+    if has_targs { return -1; };
+    if argc != fn_param_total(g, s->node) { return -1; };
+    i32 cost = cost_fn_args(g, e, s->node, s->scope, first_arg);
+    if cost < 0 { return -1; };
+    return 100 - cost;
+};
+
+// Picks the single best candidate; reports a diagnostic when none matches or
+// when several candidates tie. `what` is "function" or "method".
+u32 select_candidate(Generator* g, Env* e, u32* cands, usize nc, libAether::v0::str::StrView* targs, usize nt, bool has_targs, u32 argc, u32 first_arg, u32 span_node, c8* what) {
+    i32 best = -1;
+    u32 best_idx = 0;
+    let ties = false;
+    for (usize i = 0; i < nc; i = i + 1) {
+        i32 sc = score_with_args(g, e, cands[i], targs, nt, has_targs, argc, first_arg);
+        if sc < 0 { continue; };
+        if sc > best { best = sc; best_idx = cands[i]; ties = false; }
+        else if sc == best {
+            // Duplicate `extern("C")` declarations (same C name) are the same
+            // function, not an ambiguity. Two generic templates (which share a
+            // template C name before instantiation) still tie.
+            Sym* sb = sym_at(g, best_idx);
+            Sym* sn = sym_at(g, cands[i]);
+            if !(sb->kind == SymKind::ExternT && sn->kind == SymKind::ExternT) { ties = true; };
+        };
+    };
+    if best < 0 {
+        if eqc(sv(what), "method") { aerr(g, span_node, "no matching overload for method call in AetherC"); }
+        else { aerr(g, span_node, "no matching overload for function call in AetherC"); };
+        return 0;
+    };
+    if ties {
+        if eqc(sv(what), "method") { aerr(g, span_node, "ambiguous method call in AetherC"); }
+        else { aerr(g, span_node, "ambiguous function call in AetherC"); };
+        return 0;
+    };
+    return best_idx;
+};
+
+libAether::v0::str::StrView method_params_c(Generator* g, Sym* ms, u32& refflags) {
+    text::TextBuf ab = new_tb();
+    u32 n = 0;
+    u32 refbit = 1;
+    refflags = 0;
+    ast::AstNode* fn = ast::ast_get(*g->unit, ms->node);
+    if fn != null {
+        u32 ch = fn->first_child;
+        while ch != 0 {
+            ast::AstNode* c = ast::ast_get(*g->unit, ch);
+            if c == null { break; };
+            if c->kind == ast::NodeKind::Param && c->text.length > 0 && !is_param_ellipsis(c->text2) {
+                if n > 0 { text::tb_str(*g->arena, ab, ", "); };
+                text::tb_view_add(*g->arena, ab, ctype_of(g, c->text2, ms->scope, ch));
+                if type_is_ref(g, c->text2) { refflags = refflags + refbit; };
+                n = n + 1;
+                refbit = refbit * 2;
+            };
+            ch = c->next_sibling;
+        };
+    };
+    libAether::v0::str::StrView args_c = text::tb_view(ab);
+    if n == 0 { args_c = sv("void"); };
+    return args_c;
+};
+
+libAether::v0::str::StrView ms_mptr_ctype(Generator* g, Sym* ms, bool bound, libAether::v0::str::StrView target_c) {
+    u32 refl = 0;
+    libAether::v0::str::StrView args_c = method_params_c(g, ms, refl);
+    libAether::v0::str::StrView ret_c = ctype_of(g, ms->ty, ms->scope, ms->node);
+    return mptr_type(g, bound, target_c, ret_c, args_c, refl);
+};
+
+libAether::v0::str::StrView simple_expr_ctype(Generator* g, Env* e, u32 id) {
+    ast::AstNode* a = ast::ast_get(*g->unit, id);
+    if a == null { return emptyv(); };
+    if a->kind == ast::NodeKind::Ident {
+        i32 li = find_local(e, a->text);
+        if li >= 0 { return e->locals[usize(li)].ctype; };
+    };
+    if a->kind == ast::NodeKind::Member {
+        u32 bs = expr_value_type_sym(g, e, a->first_child);
+        if bs != 0 && sym_at(g, bs)->kind == SymKind::StructT {
+            u32 f = find_field(g, bs, a->text);
+            if f != 0 { return ctype_of(g, sym_at(g, f)->ty, sym_at(g, f)->scope, sym_at(g, f)->node); };
+        };
+    };
+    return emptyv();
+};
+
+// Quiet C type of an expression for emission decisions. It never reports a
+// diagnostic, so it is safe to call while emitting any expression (unlike
+// `infer_ctype`, which is for untyped `let` and reports errors).
+libAether::v0::str::StrView ae_expr_ctype_quiet(Generator* g, Env* e, u32 id) {
+    ast::AstNode* n = ast::ast_get(*g->unit, id);
+    if n == null { return emptyv(); };
+    if n->kind == ast::NodeKind::IntLit {
+        if n->text2.length > 0 {
+            libAether::v0::str::StrView mb = map_builtin(n->text2);
+            if mb.length > 0 { return mb; };
+        };
+        return emptyv();
+    };
+    if n->kind == ast::NodeKind::Cast {
+        ast::AstNode* ty = ast::ast_get(*g->unit, n->first_child);
+        if ty == null { return emptyv(); };
+        libAether::v0::str::StrView mb = map_builtin(ty->text);
+        if mb.length > 0 { return mb; };
+        return trimv(ctype_of(g, ty->text, e->scope, id));
+    };
+    if n->kind == ast::NodeKind::Ident {
+        i32 li = find_local(e, n->text);
+        if li >= 0 { return trimv(e->locals[usize(li)].ctype); };
+        if e->cur_struct != 0 {
+            u32 f = find_field(g, e->cur_struct, n->text);
+            if f == 0 { f = find_es_field(g, e->cur_struct, n->text); };
+            if f != 0 {
+                Sym* fs = sym_at(g, f);
+                return trimv(ctype_of(g, fs->ty, fs->scope, fs->node));
+            };
+        };
+        u32 gs = find_qualified(g, n->text, e->scope, mask_global());
+        if gs != 0 {
+            Sym* s = sym_at(g, gs);
+            return trimv(ctype_of(g, s->ty, s->scope, id));
+        };
+        return emptyv();
+    };
+    if n->kind == ast::NodeKind::Member {
+        u32 base = expr_value_type_sym(g, e, n->first_child);
+        if base != 0 {
+            Sym* bs = sym_at(g, base);
+            u32 f = 0;
+            if bs->kind == SymKind::StructT { f = find_field(g, base, n->text); };
+            if bs->kind == SymKind::EnumStructT { f = find_es_field(g, base, n->text); };
+            if f != 0 {
+                Sym* fs = sym_at(g, f);
+                return trimv(ctype_of(g, fs->ty, fs->scope, fs->node));
+            };
+        };
+        return emptyv();
+    };
+    if n->kind == ast::NodeKind::This {
+        if e->cur_struct != 0 { return trimv(sym_at(g, e->cur_struct)->cname); };
+        return emptyv();
+    };
+    if n->kind == ast::NodeKind::Unary {
+        libAether::v0::str::StrView op = trimv(n->text);
+        if eqc(op, "!") { return sv("bool"); };
+        libAether::v0::str::StrView it = ae_expr_ctype_quiet(g, e, n->first_child);
+        if it.length == 0 { return emptyv(); };
+        if eqc(op, "&") {
+            text::TextBuf b = new_tb();
+            text::tb_view_add(*g->arena, b, it);
+            text::tb_putc(*g->arena, b, '*');
+            return text::tb_view(b);
+        };
+        if eqc(op, "*") {
+            if it.length > 0 && u8(it.data[it.length - 1]) == 42 { it.length = it.length - 1; };
+            return trimv(it);
+        };
+        return it;
+    };
+    if n->kind == ast::NodeKind::Binary {
+        libAether::v0::str::StrView op = trimv(n->text);
+        if eqc(op, "==") || eqc(op, "!=") || eqc(op, "<") || eqc(op, "<=") || eqc(op, ">") || eqc(op, ">=") || eqc(op, "&&") || eqc(op, "||") { return sv("bool"); };
+        ast::AstNode* l = ast::ast_get(*g->unit, n->first_child);
+        if l == null { return emptyv(); };
+        u32 lid = n->first_child;
+        u32 rid = l->next_sibling;
+        bool ll = ae_untyped_int_expr(g, lid);
+        bool rl = ae_untyped_int_expr(g, rid);
+        if ll && rl { return emptyv(); };
+        if ll {
+            libAether::v0::str::StrView rt0 = ae_expr_ctype_quiet(g, e, rid);
+            if rt0.length == 0 || ae_lit_fits_ctype(g, lid, rt0) { return rt0; };
+            libAether::v0::str::StrView lct = ae_lit_smallest_ctype(g, lid);
+            if ae_ctype_rank(lct) > ae_ctype_rank(rt0) { return lct; }
+            return rt0;
+        };
+        if rl {
+            libAether::v0::str::StrView lt0 = ae_expr_ctype_quiet(g, e, lid);
+            if lt0.length == 0 || ae_lit_fits_ctype(g, rid, lt0) { return lt0; };
+            libAether::v0::str::StrView rct = ae_lit_smallest_ctype(g, rid);
+            if ae_ctype_rank(rct) > ae_ctype_rank(lt0) { return rct; }
+            return lt0;
+        };
+        libAether::v0::str::StrView lt = ae_expr_ctype_quiet(g, e, lid);
+        libAether::v0::str::StrView rt = ae_expr_ctype_quiet(g, e, rid);
+        if eqc(op, "<<") || eqc(op, ">>") { return lt; };
+        if ae_ctype_rank(rt) > ae_ctype_rank(lt) { return rt; };
+        return lt;
+    };
+    if n->kind == ast::NodeKind::Call {
+        ast::AstNode* callee = ast::ast_get(*g->unit, n->first_child);
+        if callee == null { return emptyv(); };
+        if callee->kind == ast::NodeKind::Ident || callee->kind == ast::NodeKind::Path {
+            u32 fi = free_call_fn_sym(g, e, callee);
+            if fi != 0 {
+                Sym* fs = sym_at(g, fi);
+                libAether::v0::str::StrView ft = trimv(fs->ty);
+                if has_template_flag(fs->flags) || ft.length == 0 || eqc(ft, "let") || eqc(ft, "auto") { return emptyv(); };
+                return trimv(ctype_of(g, fs->ty, fs->scope, id));
+            };
+        };
+        if callee->kind == ast::NodeKind::Member {
+            libAether::v0::str::StrView pc = ae_prim_call_ctype(g, e, id);
+            if pc.length > 0 { return pc; };
+            u32 base = expr_value_type_sym(g, e, callee->first_child);
+            if base != 0 {
+                u32 m = 0;
+                if sym_at(g, base)->kind == SymKind::StructT { m = find_method(g, base, callee->text); };
+                if sym_at(g, base)->kind == SymKind::EnumStructT { m = find_enum_method(g, base, callee->text); };
+                if m != 0 {
+                    Sym* ms = sym_at(g, m);
+                    libAether::v0::str::StrView mt = trimv(ms->ty);
+                    if has_template_flag(ms->flags) || mt.length == 0 || eqc(mt, "let") || eqc(mt, "auto") { return emptyv(); };
+                    return trimv(ctype_of(g, ms->ty, ms->scope, id));
+                };
+            };
+        };
+        return emptyv();
+    };
+    if n->kind == ast::NodeKind::Index {
+        libAether::v0::str::StrView bt = ae_expr_ctype_quiet(g, e, n->first_child);
+        if bt.length > 0 && u8(bt.data[bt.length - 1]) == 42 {
+            bt.length = bt.length - 1;
+            return trimv(bt);
+        };
+        return emptyv();
+    };
+    return emptyv();
+};
+
+// Result C type of a binary arithmetic expression after untyped integer
+// literals adopt the other operand's type. Empty when both sides are untyped.
+libAether::v0::str::StrView ae_binary_result_ctype(Generator* g, Env* e, u32 lid, u32 rid, libAether::v0::str::StrView op) {
+    if lid == 0 || rid == 0 { return emptyv(); };
+    bool ll = ae_untyped_int_expr(g, lid);
+    bool rl = ae_untyped_int_expr(g, rid);
+    if ll && rl { return emptyv(); };
+    if ll {
+        libAether::v0::str::StrView rt0 = ae_expr_ctype_quiet(g, e, rid);
+        if rt0.length == 0 || ae_lit_fits_ctype(g, lid, rt0) { return rt0; };
+        libAether::v0::str::StrView lct = ae_lit_smallest_ctype(g, lid);
+        if ae_ctype_rank(lct) > ae_ctype_rank(rt0) { return lct; }
+        return rt0;
+    };
+    if rl {
+        libAether::v0::str::StrView lt0 = ae_expr_ctype_quiet(g, e, lid);
+        if lt0.length == 0 || ae_lit_fits_ctype(g, rid, lt0) { return lt0; };
+        libAether::v0::str::StrView rct = ae_lit_smallest_ctype(g, rid);
+        if ae_ctype_rank(rct) > ae_ctype_rank(lt0) { return rct; }
+        return lt0;
+    };
+    libAether::v0::str::StrView lt = ae_expr_ctype_quiet(g, e, lid);
+    libAether::v0::str::StrView rt = ae_expr_ctype_quiet(g, e, rid);
+    if eqc(trimv(op), "<<") || eqc(trimv(op), ">>") { return lt; };
+    if ae_ctype_rank(rt) > ae_ctype_rank(lt) { return rt; };
+    return lt;
+};
+
+bool ae_prim_method_kind(libAether::v0::str::StrView m, i32& kind, bool& is_add) {
+    kind = 0;
+    is_add = false;
+    if eqc(m, "add") { kind = 1; is_add = true; return true; };
+    if eqc(m, "sub") { kind = 1; is_add = false; return true; };
+    if eqc(m, "wrapping_add") { kind = 2; is_add = true; return true; };
+    if eqc(m, "wrapping_sub") { kind = 2; is_add = false; return true; };
+    if eqc(m, "saturating_add") { kind = 3; is_add = true; return true; };
+    if eqc(m, "saturating_sub") { kind = 3; is_add = false; return true; };
+    return false;
+};
+
+bool ae_prim_int_info(libAether::v0::str::StrView c, libAether::v0::str::StrView& cap, libAether::v0::str::StrView& hct, libAether::v0::str::StrView& hsfx) {
+    i32 bits = 0;
+    let sg = false;
+    if !c_int_info(strip_const_c(c), bits, sg) { return false; };
+    cap = emptyv(); hct = emptyv(); hsfx = emptyv();
+    if bits == 8 { if sg { cap = sv("i8"); hct = sv("int8_t"); hsfx = sv("i8"); } else { cap = sv("u8"); hct = sv("uint8_t"); hsfx = sv("u8"); }; return true; };
+    if bits == 16 { if sg { cap = sv("i16"); hct = sv("int16_t"); hsfx = sv("i16"); } else { cap = sv("u16"); hct = sv("uint16_t"); hsfx = sv("u16"); }; return true; };
+    if bits == 32 { if sg { cap = sv("i32"); hct = sv("int32_t"); hsfx = sv("i32"); } else { cap = sv("u32"); hct = sv("uint32_t"); hsfx = sv("u32"); }; return true; };
+    if bits == 64 { if sg { cap = sv("i64"); hct = sv("int64_t"); hsfx = sv("i64"); } else { cap = sv("u64"); hct = sv("uint64_t"); hsfx = sv("u64"); }; return true; };
+    return false;
+};
+
+u32 ae_prim_result_sym(Generator* g, Env* e, u32 base_id, libAether::v0::str::StrView base_c, u32 span, bool& ok) {
+    ok = false;
+    libAether::v0::str::StrView cap = emptyv(); libAether::v0::str::StrView hct = emptyv(); libAether::v0::str::StrView hsfx = emptyv();
+    if !ae_prim_int_info(base_c, cap, hct, hsfx) { return 0; };
+    libAether::v0::str::StrView args = cat_c(g, cap, ", u32", emptyv());
+    if ae_expr_safe(g, e, base_id, 0) {
+        libAether::v0::str::StrView scap = cat_c(g, sv("safe "), "", cap);
+        args = cat_c(g, scap, ", u32", emptyv());
+    };
+    u32 rs = generic_type_sym(g, sv("Result"), args, e->scope, span);
+    if rs != 0 && sym_at(g, rs) != null { ok = true; };
+    return rs;
+};
+
+u32 ae_prim_call_result_sym(Generator* g, Env* e, u32 call_id) {
+    ast::AstNode* n = ast::ast_get(*g->unit, call_id);
+    if n == null || n->kind != ast::NodeKind::Call { return 0; };
+    ast::AstNode* callee = ast::ast_get(*g->unit, n->first_child);
+    if callee == null || callee->kind != ast::NodeKind::Member || callee->payload != 0 { return 0; };
+    i32 kind = 0; let is_add = false;
+    if !ae_prim_method_kind(callee->text, kind, is_add) || kind != 1 { return 0; };
+    libAether::v0::str::StrView bc = ae_expr_ctype_quiet(g, e, callee->first_child);
+    if bc.length == 0 { return 0; };
+    let ok = false;
+    u32 rs = ae_prim_result_sym(g, e, callee->first_child, bc, call_id, ok);
+    if !ok { return 0; };
+    return rs;
+};
+
+libAether::v0::str::StrView ae_prim_call_ctype(Generator* g, Env* e, u32 call_id) {
+    ast::AstNode* n = ast::ast_get(*g->unit, call_id);
+    if n == null || n->kind != ast::NodeKind::Call { return emptyv(); };
+    ast::AstNode* callee = ast::ast_get(*g->unit, n->first_child);
+    if callee == null || callee->kind != ast::NodeKind::Member || callee->payload != 0 { return emptyv(); };
+    i32 kind = 0; let is_add = false;
+    if !ae_prim_method_kind(callee->text, kind, is_add) { return emptyv(); };
+    libAether::v0::str::StrView bc = ae_expr_ctype_quiet(g, e, callee->first_child);
+    if bc.length == 0 { return emptyv(); };
+    libAether::v0::str::StrView cap = emptyv(); libAether::v0::str::StrView hct = emptyv(); libAether::v0::str::StrView hsfx = emptyv();
+    if !ae_prim_int_info(bc, cap, hct, hsfx) { return emptyv(); };
+    if kind == 1 {
+        u32 rs = ae_prim_call_result_sym(g, e, call_id);
+        if rs == 0 { return emptyv(); };
+        return sym_at(g, rs)->cname;
+    };
+    return bc;
+};
+
+bool ae_type_safe(libAether::v0::str::StrView t) {
+    return typetext::tt_has_safe(t);
+};
+
+// True when `id` is inside a `safe` function/class/module or safe block.
+// `hard` is true only inside an explicit `safe { ... }` block.
+bool ae_node_safe(Generator* g, u32 id, bool& hard) {
+    hard = false;
+    bool safe = false;
+    u32 cur = id;
+    u32 guard = 0;
+    while cur != 0 && guard < 64 {
+        ast::AstNode* n = ast::ast_get(*g->unit, cur);
+        if n == null { break; };
+        if n->kind == ast::NodeKind::Block && n->flags.is_safe { hard = true; safe = true; }
+        else if n->flags.is_safe { safe = true; };
+        cur = n->parent;
+        guard = guard + 1;
+    };
+    return safe;
+};
+
+bool ae_expr_safe(Generator* g, Env* e, u32 id, u32 depth) {
+    if id == 0 || depth > 24 { return false; };
+    ast::AstNode* n = ast::ast_get(*g->unit, id);
+    if n == null { return false; };
+    if n->kind == ast::NodeKind::Ident {
+        i32 li = find_local(e, n->text);
+        if li >= 0 { return e->locals[usize(li)].is_safe; };
+        if e->cur_struct != 0 {
+            u32 f = find_field(g, e->cur_struct, n->text);
+            if f == 0 { f = find_es_field(g, e->cur_struct, n->text); };
+            if f != 0 { return ae_type_safe(sym_at(g, f)->ty); };
+        };
+        u32 gs = find_qualified(g, n->text, e->scope, mask_global());
+        if gs != 0 { return ae_type_safe(sym_at(g, gs)->ty); };
+        return false;
+    };
+    if n->kind == ast::NodeKind::Member {
+        u32 base = expr_value_type_sym(g, e, n->first_child);
+        if base == 0 && e->cur_struct != 0 {
+            ast::AstNode* bn = ast::ast_get(*g->unit, n->first_child);
+            if bn != null && bn->kind == ast::NodeKind::This { base = e->cur_struct; };
+        };
+        if base != 0 {
+            Sym* bs = sym_at(g, base);
+            u32 f = 0;
+            if bs->kind == SymKind::StructT { f = find_field(g, base, n->text); };
+            if bs->kind == SymKind::EnumStructT { f = find_es_field(g, base, n->text); };
+            if f != 0 { return ae_type_safe(sym_at(g, f)->ty); };
+        };
+        return false;
+    };
+    if n->kind == ast::NodeKind::Cast {
+        ast::AstNode* ty = ast::ast_get(*g->unit, n->first_child);
+        if ty != null { return ae_type_safe(ty->text); };
+        return false;
+    };
+    if n->kind == ast::NodeKind::Unary {
+        libAether::v0::str::StrView op = trimv(n->text);
+        if eqc(op, "!") || eqc(op, "&") || eqc(op, "*") { return false; };
+        return ae_expr_safe(g, e, n->first_child, depth + 1);
+    };
+    if n->kind == ast::NodeKind::Binary {
+        libAether::v0::str::StrView op = trimv(n->text);
+        if eqc(op, "==") || eqc(op, "!=") || eqc(op, "<") || eqc(op, "<=") || eqc(op, ">") || eqc(op, ">=") || eqc(op, "&&") || eqc(op, "||") { return false; };
+        ast::AstNode* l = ast::ast_get(*g->unit, n->first_child);
+        u32 r = 0;
+        if l != null { r = l->next_sibling; };
+        return ae_expr_safe(g, e, n->first_child, depth + 1) || ae_expr_safe(g, e, r, depth + 1);
+    };
+    if n->kind == ast::NodeKind::Call {
+        ast::AstNode* callee = ast::ast_get(*g->unit, n->first_child);
+        if callee == null { return false; };
+        if callee->kind == ast::NodeKind::Ident || callee->kind == ast::NodeKind::Path {
+            u32 fi = free_call_fn_sym(g, e, callee);
+            if fi != 0 { return ae_type_safe(sym_at(g, fi)->ty); };
+            return false;
+        };
+        if callee->kind == ast::NodeKind::Member {
+            if eqc(callee->text, "wrapping_add") || eqc(callee->text, "wrapping_sub") || eqc(callee->text, "saturating_add") || eqc(callee->text, "saturating_sub") {
+                return ae_expr_safe(g, e, callee->first_child, depth + 1);
+            };
+            u32 base = expr_value_type_sym(g, e, callee->first_child);
+            if base != 0 {
+                u32 m = 0;
+                if sym_at(g, base)->kind == SymKind::StructT { m = find_method(g, base, callee->text); };
+                if sym_at(g, base)->kind == SymKind::EnumStructT { m = find_enum_method(g, base, callee->text); };
+                if m != 0 { return ae_type_safe(sym_at(g, m)->ty); };
+            };
+        };
+        return false;
+    };
+    return false;
+};
+
+void emit_safe_helpers(Generator* g) {
+    text::TextBuf saved_out = g->out;
+    g->out = g->head;
+    oc(g, "static void (*catpp_overflow_callback)(char*, char*) = NULL;\n");
+    oc(g, "static void catpp_set_overflow_callback(void (*cb)(char*, char*)) { catpp_overflow_callback = cb; }\n");
+    oc(g, "static int catpp_hard_safe_depth = 0;\n");
+    oc(g, "static void catpp_safe_trap(const char* fn, const char* reason) {\n");
+    oc(g, "  if (catpp_overflow_callback != NULL) { catpp_overflow_callback((char*)fn, (char*)reason); }\n");
+    oc(g, "  fprintf(stderr, \"trap: %s in function `%s`\\n\", reason, fn);\n");
+    oc(g, "  exit(1);\n}\n");
+    oc(g, "static inline uint8_t catpp_safe_add_u8(uint8_t a, uint8_t b, const char* fn) { uint8_t r = (uint8_t)(a + b); if (r < a) catpp_safe_trap(fn, \"overflow\"); return r; }\n");
+    oc(g, "static inline uint16_t catpp_safe_add_u16(uint16_t a, uint16_t b, const char* fn) { uint16_t r = (uint16_t)(a + b); if (r < a) catpp_safe_trap(fn, \"overflow\"); return r; }\n");
+    oc(g, "static inline uint32_t catpp_safe_add_u32(uint32_t a, uint32_t b, const char* fn) { uint32_t r = a + b; if (r < a) catpp_safe_trap(fn, \"overflow\"); return r; }\n");
+    oc(g, "static inline uint64_t catpp_safe_add_u64(uint64_t a, uint64_t b, const char* fn) { uint64_t r = a + b; if (r < a) catpp_safe_trap(fn, \"overflow\"); return r; }\n");
+    oc(g, "static inline uint8_t catpp_safe_sub_u8(uint8_t a, uint8_t b, const char* fn) { if (a < b) catpp_safe_trap(fn, \"underflow\"); return (uint8_t)(a - b); }\n");
+    oc(g, "static inline uint16_t catpp_safe_sub_u16(uint16_t a, uint16_t b, const char* fn) { if (a < b) catpp_safe_trap(fn, \"underflow\"); return (uint16_t)(a - b); }\n");
+    oc(g, "static inline uint32_t catpp_safe_sub_u32(uint32_t a, uint32_t b, const char* fn) { if (a < b) catpp_safe_trap(fn, \"underflow\"); return a - b; }\n");
+    oc(g, "static inline uint64_t catpp_safe_sub_u64(uint64_t a, uint64_t b, const char* fn) { if (a < b) catpp_safe_trap(fn, \"underflow\"); return a - b; }\n");
+    oc(g, "static inline int8_t catpp_safe_add_i8(int8_t a, int8_t b, const char* fn) { uint8_t ua=(uint8_t)a, ub=(uint8_t)b, ur=(uint8_t)(ua+ub); if (((ua^ub)&0x80u)==0 && ((ur^ua)&0x80u)!=0) catpp_safe_trap(fn, \"overflow\"); return (int8_t)ur; }\n");
+    oc(g, "static inline int16_t catpp_safe_add_i16(int16_t a, int16_t b, const char* fn) { uint16_t ua=(uint16_t)a, ub=(uint16_t)b, ur=(uint16_t)(ua+ub); if (((ua^ub)&0x8000u)==0 && ((ur^ua)&0x8000u)!=0) catpp_safe_trap(fn, \"overflow\"); return (int16_t)ur; }\n");
+    oc(g, "static inline int32_t catpp_safe_add_i32(int32_t a, int32_t b, const char* fn) { uint32_t ua=(uint32_t)a, ub=(uint32_t)b, ur=ua+ub; if (((ua^ub)&0x80000000u)==0 && ((ur^ua)&0x80000000u)!=0) catpp_safe_trap(fn, \"overflow\"); return (int32_t)ur; }\n");
+    oc(g, "static inline int64_t catpp_safe_add_i64(int64_t a, int64_t b, const char* fn) { uint64_t ua=(uint64_t)a, ub=(uint64_t)b, ur=ua+ub; if (((ua^ub)&0x8000000000000000ull)==0 && ((ur^ua)&0x8000000000000000ull)!=0) catpp_safe_trap(fn, \"overflow\"); return (int64_t)ur; }\n");
+    oc(g, "static inline int8_t catpp_safe_sub_i8(int8_t a, int8_t b, const char* fn) { uint8_t ua=(uint8_t)a, ub=(uint8_t)b, ur=(uint8_t)(ua-ub); if (((ua^ub)&0x80u)!=0 && ((ur^ua)&0x80u)!=0) catpp_safe_trap(fn, \"underflow\"); return (int8_t)ur; }\n");
+    oc(g, "static inline int16_t catpp_safe_sub_i16(int16_t a, int16_t b, const char* fn) { uint16_t ua=(uint16_t)a, ub=(uint16_t)b, ur=(uint16_t)(ua-ub); if (((ua^ub)&0x8000u)!=0 && ((ur^ua)&0x8000u)!=0) catpp_safe_trap(fn, \"underflow\"); return (int16_t)ur; }\n");
+    oc(g, "static inline int32_t catpp_safe_sub_i32(int32_t a, int32_t b, const char* fn) { uint32_t ua=(uint32_t)a, ub=(uint32_t)b, ur=ua-ub; if (((ua^ub)&0x80000000u)!=0 && ((ur^ua)&0x80000000u)!=0) catpp_safe_trap(fn, \"underflow\"); return (int32_t)ur; }\n");
+    oc(g, "static inline int64_t catpp_safe_sub_i64(int64_t a, int64_t b, const char* fn) { uint64_t ua=(uint64_t)a, ub=(uint64_t)b, ur=ua-ub; if (((ua^ub)&0x8000000000000000ull)!=0 && ((ur^ua)&0x8000000000000000ull)!=0) catpp_safe_trap(fn, \"underflow\"); return (int64_t)ur; }\n");
+    if g->prim_checked {
+        oc(g, "static inline uint8_t catpp_pwrap_add_u8(uint8_t a, uint8_t b) { return (uint8_t)(a + b); }\n");
+        oc(g, "static inline uint8_t catpp_pwrap_sub_u8(uint8_t a, uint8_t b) { return (uint8_t)(a - b); }\n");
+        oc(g, "static inline int catpp_pov_add_u8(uint8_t a, uint8_t b) { uint8_t r=(uint8_t)(a+b); return r < a; }\n");
+        oc(g, "static inline int catpp_pov_sub_u8(uint8_t a, uint8_t b) { return a < b; }\n");
+        oc(g, "static inline uint8_t catpp_psat_add_u8(uint8_t a, uint8_t b) { uint8_t r=(uint8_t)(a+b); return r < a ? UINT8_MAX : r; }\n");
+        oc(g, "static inline uint8_t catpp_psat_sub_u8(uint8_t a, uint8_t b) { return a < b ? 0 : (uint8_t)(a-b); }\n");
+        oc(g, "static inline uint16_t catpp_pwrap_add_u16(uint16_t a, uint16_t b) { return (uint16_t)(a + b); }\n");
+        oc(g, "static inline uint16_t catpp_pwrap_sub_u16(uint16_t a, uint16_t b) { return (uint16_t)(a - b); }\n");
+        oc(g, "static inline int catpp_pov_add_u16(uint16_t a, uint16_t b) { uint16_t r=(uint16_t)(a+b); return r < a; }\n");
+        oc(g, "static inline int catpp_pov_sub_u16(uint16_t a, uint16_t b) { return a < b; }\n");
+        oc(g, "static inline uint16_t catpp_psat_add_u16(uint16_t a, uint16_t b) { uint16_t r=(uint16_t)(a+b); return r < a ? UINT16_MAX : r; }\n");
+        oc(g, "static inline uint16_t catpp_psat_sub_u16(uint16_t a, uint16_t b) { return a < b ? 0 : (uint16_t)(a-b); }\n");
+        oc(g, "static inline uint32_t catpp_pwrap_add_u32(uint32_t a, uint32_t b) { return a + b; }\n");
+        oc(g, "static inline uint32_t catpp_pwrap_sub_u32(uint32_t a, uint32_t b) { return a - b; }\n");
+        oc(g, "static inline int catpp_pov_add_u32(uint32_t a, uint32_t b) { uint32_t r=a+b; return r < a; }\n");
+        oc(g, "static inline int catpp_pov_sub_u32(uint32_t a, uint32_t b) { return a < b; }\n");
+        oc(g, "static inline uint32_t catpp_psat_add_u32(uint32_t a, uint32_t b) { uint32_t r=a+b; return r < a ? UINT32_MAX : r; }\n");
+        oc(g, "static inline uint32_t catpp_psat_sub_u32(uint32_t a, uint32_t b) { return a < b ? 0 : a-b; }\n");
+        oc(g, "static inline uint64_t catpp_pwrap_add_u64(uint64_t a, uint64_t b) { return a + b; }\n");
+        oc(g, "static inline uint64_t catpp_pwrap_sub_u64(uint64_t a, uint64_t b) { return a - b; }\n");
+        oc(g, "static inline int catpp_pov_add_u64(uint64_t a, uint64_t b) { uint64_t r=a+b; return r < a; }\n");
+        oc(g, "static inline int catpp_pov_sub_u64(uint64_t a, uint64_t b) { return a < b; }\n");
+        oc(g, "static inline uint64_t catpp_psat_add_u64(uint64_t a, uint64_t b) { uint64_t r=a+b; return r < a ? UINT64_MAX : r; }\n");
+        oc(g, "static inline uint64_t catpp_psat_sub_u64(uint64_t a, uint64_t b) { return a < b ? 0 : a-b; }\n");
+        oc(g, "static inline int8_t catpp_pwrap_add_i8(int8_t a, int8_t b) { return (int8_t)((uint8_t)a + (uint8_t)b); }\n");
+        oc(g, "static inline int8_t catpp_pwrap_sub_i8(int8_t a, int8_t b) { return (int8_t)((uint8_t)a - (uint8_t)b); }\n");
+        oc(g, "static inline int catpp_pov_add_i8(int8_t a, int8_t b) { uint8_t ua=(uint8_t)a, ub=(uint8_t)b, ur=(uint8_t)(ua+ub); return ((ua^ub)&0x80u)==0 && ((ur^ua)&0x80u)!=0; }\n");
+        oc(g, "static inline int catpp_pov_sub_i8(int8_t a, int8_t b) { uint8_t ua=(uint8_t)a, ub=(uint8_t)b, ur=(uint8_t)(ua-ub); return ((ua^ub)&0x80u)!=0 && ((ur^ua)&0x80u)!=0; }\n");
+        oc(g, "static inline int8_t catpp_psat_add_i8(int8_t a, int8_t b) { if (catpp_pov_add_i8(a,b)) return b > 0 ? INT8_MAX : INT8_MIN; return (int8_t)((uint8_t)a + (uint8_t)b); }\n");
+        oc(g, "static inline int8_t catpp_psat_sub_i8(int8_t a, int8_t b) { if (catpp_pov_sub_i8(a,b)) return b < 0 ? INT8_MAX : INT8_MIN; return (int8_t)((uint8_t)a - (uint8_t)b); }\n");
+        oc(g, "static inline int16_t catpp_pwrap_add_i16(int16_t a, int16_t b) { return (int16_t)((uint16_t)a + (uint16_t)b); }\n");
+        oc(g, "static inline int16_t catpp_pwrap_sub_i16(int16_t a, int16_t b) { return (int16_t)((uint16_t)a - (uint16_t)b); }\n");
+        oc(g, "static inline int catpp_pov_add_i16(int16_t a, int16_t b) { uint16_t ua=(uint16_t)a, ub=(uint16_t)b, ur=(uint16_t)(ua+ub); return ((ua^ub)&0x8000u)==0 && ((ur^ua)&0x8000u)!=0; }\n");
+        oc(g, "static inline int catpp_pov_sub_i16(int16_t a, int16_t b) { uint16_t ua=(uint16_t)a, ub=(uint16_t)b, ur=(uint16_t)(ua-ub); return ((ua^ub)&0x8000u)!=0 && ((ur^ua)&0x8000u)!=0; }\n");
+        oc(g, "static inline int16_t catpp_psat_add_i16(int16_t a, int16_t b) { if (catpp_pov_add_i16(a,b)) return b > 0 ? INT16_MAX : INT16_MIN; return (int16_t)((uint16_t)a + (uint16_t)b); }\n");
+        oc(g, "static inline int16_t catpp_psat_sub_i16(int16_t a, int16_t b) { if (catpp_pov_sub_i16(a,b)) return b < 0 ? INT16_MAX : INT16_MIN; return (int16_t)((uint16_t)a - (uint16_t)b); }\n");
+        oc(g, "static inline int32_t catpp_pwrap_add_i32(int32_t a, int32_t b) { return (int32_t)((uint32_t)a + (uint32_t)b); }\n");
+        oc(g, "static inline int32_t catpp_pwrap_sub_i32(int32_t a, int32_t b) { return (int32_t)((uint32_t)a - (uint32_t)b); }\n");
+        oc(g, "static inline int catpp_pov_add_i32(int32_t a, int32_t b) { uint32_t ua=(uint32_t)a, ub=(uint32_t)b, ur=ua+ub; return ((ua^ub)&0x80000000u)==0 && ((ur^ua)&0x80000000u)!=0; }\n");
+        oc(g, "static inline int catpp_pov_sub_i32(int32_t a, int32_t b) { uint32_t ua=(uint32_t)a, ub=(uint32_t)b, ur=ua-ub; return ((ua^ub)&0x80000000u)!=0 && ((ur^ua)&0x80000000u)!=0; }\n");
+        oc(g, "static inline int32_t catpp_psat_add_i32(int32_t a, int32_t b) { if (catpp_pov_add_i32(a,b)) return b > 0 ? INT32_MAX : INT32_MIN; return (int32_t)((uint32_t)a + (uint32_t)b); }\n");
+        oc(g, "static inline int32_t catpp_psat_sub_i32(int32_t a, int32_t b) { if (catpp_pov_sub_i32(a,b)) return b < 0 ? INT32_MAX : INT32_MIN; return (int32_t)((uint32_t)a - (uint32_t)b); }\n");
+        oc(g, "static inline int64_t catpp_pwrap_add_i64(int64_t a, int64_t b) { return (int64_t)((uint64_t)a + (uint64_t)b); }\n");
+        oc(g, "static inline int64_t catpp_pwrap_sub_i64(int64_t a, int64_t b) { return (int64_t)((uint64_t)a - (uint64_t)b); }\n");
+        oc(g, "static inline int catpp_pov_add_i64(int64_t a, int64_t b) { uint64_t ua=(uint64_t)a, ub=(uint64_t)b, ur=ua+ub; return ((ua^ub)&0x8000000000000000ull)==0 && ((ur^ua)&0x8000000000000000ull)!=0; }\n");
+        oc(g, "static inline int catpp_pov_sub_i64(int64_t a, int64_t b) { uint64_t ua=(uint64_t)a, ub=(uint64_t)b, ur=ua-ub; return ((ua^ub)&0x8000000000000000ull)!=0 && ((ur^ua)&0x8000000000000000ull)!=0; }\n");
+        oc(g, "static inline int64_t catpp_psat_add_i64(int64_t a, int64_t b) { if (catpp_pov_add_i64(a,b)) return b > 0 ? INT64_MAX : INT64_MIN; return (int64_t)((uint64_t)a + (uint64_t)b); }\n");
+        oc(g, "static inline int64_t catpp_psat_sub_i64(int64_t a, int64_t b) { if (catpp_pov_sub_i64(a,b)) return b < 0 ? INT64_MAX : INT64_MIN; return (int64_t)((uint64_t)a - (uint64_t)b); }\n");
+    };
+    g->head = g->out;
+    g->out = saved_out;
+};
+
+bool ae_expr_has_ptr_operand(Generator* g, Env* e, u32 id, i32 depth) {
+    if id == 0 || depth > 16 { return false; };
+    ast::AstNode* n = ast::ast_get(*g->unit, id);
+    if n == null { return false; };
+    if ends_star(trimv(ae_expr_ctype_quiet(g, e, id))) { return true; };
+    if n->kind == ast::NodeKind::Binary || n->kind == ast::NodeKind::Unary || n->kind == ast::NodeKind::Cast || n->kind == ast::NodeKind::Index {
+        u32 ch = n->first_child;
+        while ch != 0 {
+            if ae_expr_has_ptr_operand(g, e, ch, depth + 1) { return true; };
+            ast::AstNode* cn = ast::ast_get(*g->unit, ch);
+            if cn == null { break; };
+            ch = cn->next_sibling;
+        };
+    };
+    return false;
+};
+
+bool ae_emit_checked_binary(Generator* g, Env* e, ast::AstNode* n, libAether::v0::str::StrView bop, libAether::v0::str::StrView res_t) {
+    if !eqc(bop, "+") && !eqc(bop, "-") { return false; };
+    bool hard = false;
+    u32 parent_id = n->parent;
+    bool safe_ctx = ae_node_safe(g, parent_id, hard);
+    ast::AstNode* l = ast::ast_get(*g->unit, n->first_child);
+    u32 rid = 0;
+    if l != null { rid = l->next_sibling; };
+    if ae_expr_safe(g, e, n->first_child, 0) || ae_expr_safe(g, e, rid, 0) { safe_ctx = true; };
+    let dynamic_ctx = false;
+    if !safe_ctx {
+        if !g->has_hard_ctx { return false; };
+        if ae_expr_has_ptr_operand(g, e, n->first_child, 0) || ae_expr_has_ptr_operand(g, e, rid, 0) { return false; };
+        dynamic_ctx = true;
+    } else if g->release && !hard { return false; };
+    if res_t.length == 0 { return false; };
+    i32 bits = 0;
+    let sg = false;
+    if !c_int_info(strip_const_c(res_t), bits, sg) { return false; };
+    if bits != 8 && bits != 16 && bits != 32 && bits != 64 { return false; };
+    if !g->safe_real { g->safe_used = true; };
+    libAether::v0::str::StrView rt = trimv(res_t);
+    if dynamic_ctx {
+        oc(g, "(catpp_hard_safe_depth != 0 ? catpp_safe_");
+        if eqc(bop, "+") { oc(g, "add_"); } else { oc(g, "sub_"); };
+        if sg { oc(g, "i"); } else { oc(g, "u"); };
+        ou(g, u64(bits));
+        oc(g, "((");
+        ov(g, rt);
+        oc(g, ")(");
+        emit_expr(g, e, n->first_child);
+        oc(g, "), (");
+        ov(g, rt);
+        oc(g, ")(");
+        emit_expr(g, e, rid);
+        oc(g, "), ");
+        if g->cur_fn_name.length > 0 { emit_c_string(g, g->cur_fn_name); } else { emit_c_string(g, sv("main")); };
+        oc(g, ") : ((");
+        ov(g, rt);
+        oc(g, ")(((");
+        ov(g, rt);
+        oc(g, ")(");
+        emit_expr(g, e, n->first_child);
+        oc(g, ")) ");
+        ov(g, bop);
+        oc(g, " ((");
+        ov(g, rt);
+        oc(g, ")(");
+        emit_expr(g, e, rid);
+        oc(g, "))))");
+        oc(g, ")");
+        return true;
+    };
+    if eqc(bop, "+") { oc(g, "catpp_safe_add_"); } else { oc(g, "catpp_safe_sub_"); };
+    if sg { oc(g, "i"); } else { oc(g, "u"); };
+    ou(g, u64(bits));
+    oc(g, "((");
+    ov(g, rt);
+    oc(g, ")(");
+    emit_expr(g, e, n->first_child);
+    oc(g, "), (");
+    ov(g, rt);
+    oc(g, ")(");
+    emit_expr(g, e, rid);
+    oc(g, "), ");
+    if g->cur_fn_name.length > 0 { emit_c_string(g, g->cur_fn_name); } else { emit_c_string(g, sv("main")); };
+    oc(g, ")");
+    return true;
+};
+
+void emit_bound_call_tail(Generator* g, Env* e, libAether::v0::str::StrView ctype, libAether::v0::str::StrView tmp, u32 first_arg) {
+    oc(g, "; if (");
+    ov(g, tmp);
+    oc(g, ".fn == NULL || ");
+    ov(g, tmp);
+    oc(g, ".obj == NULL) __catpp_null_function_call(); ");
+    ov(g, tmp);
+    oc(g, ".fn(");
+    ov(g, tmp);
+    oc(g, ".obj");
+    u32 rfl = mptr_ref_flags_for_ctype(g, ctype);
+    if rfl != 0 { emit_args_flags(g, e, rfl, first_arg, true); }
+    else { emit_args(g, e, 0, first_arg, true); };
+    oc(g, "); })");
+};
+
+// Picks a generic method template for `&obj.method<T>` or `&Type::method<T>`.
+// The declared member pointer type in `expected` breaks ties by parameter type.
+u32 select_generic_mptr_candidate(Generator* g, Env* e, u32 struct_idx, libAether::v0::str::StrView mname, libAether::v0::str::StrView* targs, usize nt, libAether::v0::str::StrView expected, u32 span_node) {
+    u32* cands = libAether::v0::alloc::arena_alloc_type<u32>(*g->arena, 64);
+    if cands == null { return 0; };
+    usize total = collect_method_cands(g, struct_idx, mname, cands, 64);
+    if total == 0 { return 0; };
+    libAether::v0::str::StrView* exp_c = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(*g->arena, 64);
+    if exp_c == null { return 0; };
+    usize nexp = 0;
+    let has_expected = false;
+    libAether::v0::str::StrView exp = trimv(expected);
+    if starts_word_method(exp) {
+        has_expected = true;
+        typetext::TypeText tt;
+        if typetext::parse(g->prog->type_pattern, *g->arena, exp, tt) && tt.is_callable {
+            usize pi = 0;
+            while pi < tt.call_params.len {
+                libAether::v0::str::StrView pt = tt.call_params.items[pi];
+                if pt.length > 0 && nexp < 64 { exp_c[nexp] = trimv(ctype_of(g, pt, e->scope, span_node)); nexp = nexp + 1; };
+                pi = pi + 1;
+            };
+        };
+    };
+    i32 best = -1;
+    u32 best_idx = 0;
+    let ties = false;
+    for (usize ci = 0; ci < total; ci = ci + 1) {
+        u32 cand = cands[ci];
+        Sym* s = sym_at(g, cand);
+        if s == null { continue; };
+        if !(has_template_flag(s->flags) || has_type_param_child(g, s->node)) { continue; };
+        libAether::v0::str::StrView* names = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(*g->arena, 64);
+        bool* isvals = libAether::v0::alloc::arena_alloc_type<bool>(*g->arena, 64);
+        bool* isarr = libAether::v0::alloc::arena_alloc_type<bool>(*g->arena, 64);
+        if names == null || isvals == null || isarr == null { continue; };
+        usize np = collect_fn_params(g, s->node, names, isvals, isarr, 64);
+        let lenient = eqc(s->name, "make_symbol_available") || eqc(s->name, "add_symbol");
+        if !generic_targs_match(g, targs, nt, isvals, isarr, np, nt > 0, lenient) { continue; };
+        if has_expected && usize(fn_param_total(g, s->node)) != nexp { continue; };
+        i32 cost = 0;
+        u32 pk = 0;
+        while pk < fn_param_total(g, s->node) {
+            u32 pnode = fn_param_node(g, s->node, pk);
+            ast::AstNode* pn = ast::ast_get(*g->unit, pnode);
+            if pn == null { cost = cost + 20; break; };
+            libAether::v0::str::StrView ptype = pn->text2;
+            if nt > 0 { ptype = subst_generic_text(g, ptype, names, isvals, isarr, np, targs, nt); };
+            if map_builtin(ptype).length > 0 {
+                libAether::v0::str::StrView pc = trimv(ctype_of(g, ptype, e->scope, s->node));
+                if has_expected && pk < nexp {
+                    if !libAether::v0::str::eq(pc, exp_c[pk]) { cost = cost + 10; };
+                };
+            };
+            pk = pk + 1;
+        };
+        i32 sc = 100 - cost;
+        if sc > best { best = sc; best_idx = cand; ties = false; } else if sc == best { ties = true; };
+    };
+    if best_idx == 0 { return 0; };
+    if ties { aerr(g, span_node, "ambiguous generic member pointer in AetherC"); return 0; };
+    return best_idx;
+};
+
+void emit_arrow_call(Generator* g, Env* e, u32 id) {
+    ast::AstNode* n = ast::ast_get(*g->unit, id);
+    if n == null { oc(g, "0"); return; };
+    u32 callee_id = n->first_child;
+    ast::AstNode* callee = ast::ast_get(*g->unit, callee_id);
+    if callee == null { aerr(g, id, "bad member pointer call"); oc(g, "0"); return; };
+    u32 recv_id = callee->next_sibling;
+    ast::AstNode* recvn = ast::ast_get(*g->unit, recv_id);
+    u32 after_recv = 0;
+    if recvn != null { after_recv = recvn->next_sibling; };
+    libAether::v0::str::StrView cty = emptyv();
+    if callee->kind == ast::NodeKind::Ident {
+        i32 li = find_local(e, callee->text);
+        if li >= 0 { cty = e->locals[usize(li)].ctype; }
+        else {
+            u32 gi = find_qualified(g, callee->text, e->scope, mask_global());
+            if gi != 0 { cty = ctype_of(g, sym_at(g, gi)->ty, sym_at(g, gi)->scope, callee_id); };
+        };
+    } else if callee->kind == ast::NodeKind::Member {
+        u32 bs = expr_value_type_sym(g, e, callee->first_child);
+        if bs != 0 && sym_at(g, bs)->kind == SymKind::StructT {
+            u32 f = find_field(g, bs, callee->text);
+            if f != 0 { cty = ctype_of(g, sym_at(g, f)->ty, sym_at(g, f)->scope, sym_at(g, f)->node); };
+        };
+    };
+    if cty.length == 0 {
+        aerr(g, id, "unknown member pointer in AetherC");
+        oc(g, "0");
+        return;
+    };
+    oc(g, "({ ");
+    ov(g, cty);
+    oc(g, " __catpp_uc = ");
+    if callee->kind == ast::NodeKind::Member { emit_member(g, e, callee); }
+    else { emit_expr(g, e, callee_id); };
+    oc(g, "; if (__catpp_uc == NULL) __catpp_null_function_call(); __catpp_uc(");
+    emit_receiver(g, e, recv_id, false);
+    u32 rfl = mptr_ref_flags_for_ctype(g, cty);
+    if rfl != 0 { emit_args_flags(g, e, rfl, after_recv, true); }
+    else { emit_args(g, e, 0, after_recv, true); };
+    oc(g, "); })");
+};
+
+void thread_entry_lambda_check(Generator* g, Env* e, u32 node) {
+    ast::AstNode* an = ast::ast_get(*g->unit, node);
+    if an == null { return; };
+    if an->kind == ast::NodeKind::Lambda {
+        LambdaInfo* li = lambda_info(g, e, node);
+        if li != null && li->has_caps {
+            lambda_aerr(g, node, "capturing lambda cannot be passed where a plain function pointer is expected; use a captureless lambda");
+        };
+    } else if an->kind == ast::NodeKind::Ident {
+        i32 cli = find_local(e, an->text);
+        if cli >= 0 {
+            Local cl0 = e->locals[usize(cli)];
+            if is_closure_ctype(cl0.ctype) {
+                lambda_aerr(g, node, "capturing lambda cannot be passed where a plain function pointer is expected; use a captureless lambda");
+            };
+        };
+    };
+};
+
+void emit_thread_create_call(Generator* g, Env* e, u32 id, u32 first_arg) {
+    ast::AstNode* calln = ast::ast_get(*g->unit, id);
+    if calln == null { oc(g, "0"); return; };
+    ast::AstNode* callee = ast::ast_get(*g->unit, calln->first_child);
+    libAether::v0::str::StrView sig = emptyv();
+    if callee != null {
+        libAether::v0::str::StrView* ta = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(*g->arena, 16);
+        u32 nt = 0;
+        u32 tch = callee->next_sibling;
+        while tch != 0 {
+            ast::AstNode* a = ast::ast_get(*g->unit, tch);
+            if a == null { break; };
+            if a->kind != ast::NodeKind::TypeArg { break; };
+            if nt < 16 { ta[nt] = trimv(a->text); nt = nt + 1; };
+            tch = a->next_sibling;
+        };
+        if nt > 0 && ta != null {
+            text::TextBuf sb = new_tb();
+            text::tb_view_add(*g->arena, sb, ta[0]);
+            text::tb_putc(*g->arena, sb, '(');
+            for (u32 i = 1; i < nt; i = i + 1) {
+                if i > 1 { text::tb_putc(*g->arena, sb, ','); };
+                text::tb_view_add(*g->arena, sb, ta[i]);
+            };
+            text::tb_putc(*g->arena, sb, ')');
+            sig = text::tb_view(sb);
+        };
+    };
+    if sig.length == 0 { aerr(g, id, "thread_create needs explicit type arguments in AetherC"); oc(g, "0"); return; };
+    u32 idx = thread_sig_ensure(g, sig, e->scope, id);
+    if idx == 0 { oc(g, "0"); return; };
+    ThreadSig ts = g->thread_sigs[idx - 1];
+    u32* anodes = libAether::v0::alloc::arena_alloc_type<u32>(*g->arena, 16);
+    if anodes == null { aerr(g, id, "out of memory"); oc(g, "0"); return; };
+    u32 narg = 0;
+    u32 ach = first_arg;
+    while ach != 0 {
+        ast::AstNode* a = ast::ast_get(*g->unit, ach);
+        if a == null { break; };
+        if a->kind != ast::NodeKind::TypeArg {
+            if narg >= 16 { aerr(g, id, "too many thread_create arguments in AetherC"); oc(g, "0"); return; };
+            anodes[narg] = ach;
+            narg = narg + 1;
+        };
+        ach = a->next_sibling;
+    };
+    libAether::v0::str::StrView* parts = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(*g->arena, 16);
+    if parts == null { aerr(g, id, "out of memory"); oc(g, "0"); return; };
+    u32 cnt = thread_split_sig(g, ts.sig, parts, 16);
+    if cnt == 0 { aerr(g, id, "malformed thread entry signature in AetherC"); oc(g, "0"); return; };
+    u32 narr = cnt - 1;
+    if narg != narr + 1 { aerr(g, id, "wrong number of arguments to thread_create in AetherC"); oc(g, "0"); return; };
+    thread_entry_lambda_check(g, e, anodes[0]);
+    text::TextBuf tcb = new_tb();
+    text::tb_str(*g->arena, tcb, "libAether::async::Thread<");
+    text::tb_view_add(*g->arena, tcb, ts.sig);
+    text::tb_putc(*g->arena, tcb, '>');
+    libAether::v0::str::StrView thread_c = ctype_of(g, text::tb_view(tcb), e->scope, id);
+    libAether::v0::str::StrView entry_c = ctype_of(g, ts.sig, ts.scope, id);
+    oc(g, "({ ");
+    ov(g, ts.ctx_cname);
+    oc(g, "* __c = (");
+    ov(g, ts.ctx_cname);
+    oc(g, "*)calloc(1, sizeof(");
+    ov(g, ts.ctx_cname);
+    oc(g, "));\n  __c->entry = (");
+    ov(g, entry_c);
+    oc(g, ")(");
+    emit_expr(g, e, anodes[0]);
+    oc(g, ");\n");
+    for (u32 ai = 0; ai < narr; ai = ai + 1) {
+        oc(g, "  __c->a");
+        text::tb_u32(*g->arena, g->out, ai);
+        oc(g, " = ");
+        emit_expr(g, e, anodes[ai + 1]);
+        oc(g, ";\n");
+    };
+    oc(g, "  void* __s = _ZN9libAether5async16async_thread_newEPFPvPvEPv(&");
+    ov(g, ts.tramp_cname);
+    oc(g, ", (void*)__c);\n  ");
+    ov(g, thread_c);
+    oc(g, " __t = { .state = __s };\n  __t; })");
+};
+
+bool ae_emit_prim_call(Generator* g, Env* e, u32 call_id, u32 callee_id) {
+    ast::AstNode* callee = ast::ast_get(*g->unit, callee_id);
+    if callee == null || callee->kind != ast::NodeKind::Member || callee->payload != 0 { return false; };
+    i32 kind = 0; let is_add = false;
+    if !ae_prim_method_kind(callee->text, kind, is_add) { return false; };
+    u32 base_id = callee->first_child;
+    libAether::v0::str::StrView bc = ae_expr_ctype_quiet(g, e, base_id);
+    if bc.length == 0 { return false; };
+    libAether::v0::str::StrView cap = emptyv(); libAether::v0::str::StrView hct = emptyv(); libAether::v0::str::StrView hsfx = emptyv();
+    if !ae_prim_int_info(bc, cap, hct, hsfx) { return false; };
+    u32 na = 0;
+    u32 aid = 0;
+    u32 ach = callee->next_sibling;
+    while ach != 0 {
+        ast::AstNode* an = ast::ast_get(*g->unit, ach);
+        if an == null { break; };
+        if an->kind != ast::NodeKind::TypeArg { na = na + 1; if aid == 0 { aid = ach; }; };
+        ach = an->next_sibling;
+    };
+    if na != 1 {
+        aerr(g, call_id, "primitive method needs exactly one integer argument in AetherC");
+        oc(g, "0");
+        return true;
+    };
+    g->prim_checked = true;
+    if kind == 2 {
+        oc(g, "((");
+        ov(g, trimv(bc));
+        oc(g, ")catpp_pwrap_");
+        if is_add { oc(g, "add_"); } else { oc(g, "sub_"); };
+        ov(g, hsfx);
+        oc(g, "((");
+        ov(g, hct);
+        oc(g, ")(");
+        emit_expr(g, e, base_id);
+        oc(g, "), (");
+        ov(g, hct);
+        oc(g, ")(");
+        emit_expr(g, e, aid);
+        oc(g, ")))");
+        return true;
+    };
+    if kind == 3 {
+        oc(g, "((");
+        ov(g, trimv(bc));
+        oc(g, ")catpp_psat_");
+        if is_add { oc(g, "add_"); } else { oc(g, "sub_"); };
+        ov(g, hsfx);
+        oc(g, "((");
+        ov(g, hct);
+        oc(g, ")(");
+        emit_expr(g, e, base_id);
+        oc(g, "), (");
+        ov(g, hct);
+        oc(g, ")(");
+        emit_expr(g, e, aid);
+        oc(g, ")))");
+        return true;
+    };
+    let ok = false;
+    u32 rs = ae_prim_result_sym(g, e, base_id, bc, call_id, ok);
+    if !ok || sym_at(g, rs) == null {
+        aerr(g, call_id, "Result type for primitive method is not available in AetherC");
+        oc(g, "0");
+        return true;
+    };
+    Sym* rss = sym_at(g, rs);
+    libAether::v0::str::StrView rct = rss->cname;
+    libAether::v0::str::StrView sval = ink_enum_tag_value_cname(g, rss, sv("Success"));
+    libAether::v0::str::StrView evtag = ink_enum_tag_value_cname(g, rss, sv("Error"));
+    oc(g, "({ ");
+    ov(g, rct);
+    oc(g, " __r = {0}; ");
+    ov(g, hct);
+    oc(g, " __a = (");
+    ov(g, hct);
+    oc(g, ")(");
+    emit_expr(g, e, base_id);
+    oc(g, "); ");
+    ov(g, hct);
+    oc(g, " __b = (");
+    ov(g, hct);
+    oc(g, ")(");
+    emit_expr(g, e, aid);
+    oc(g, "); if (catpp_pov_");
+    if is_add { oc(g, "add_"); } else { oc(g, "sub_"); };
+    ov(g, hsfx);
+    oc(g, "(__a, __b)) { __r.tag = ");
+    ov(g, evtag);
+    oc(g, "; __r.err = ");
+    if is_add { ou(g, 1); } else { ou(g, 2); };
+    oc(g, "; } else { __r.tag = ");
+    ov(g, sval);
+    oc(g, "; __r.val = catpp_pwrap_");
+    if is_add { oc(g, "add_"); } else { oc(g, "sub_"); };
+    ov(g, hsfx);
+    oc(g, "(__a, __b); } __r; })");
+    return true;
+};
+
+void emit_call(Generator* g, Env* e, u32 id, u32 callee_id) {
+    ast::AstNode* callee = ast::ast_get(*g->unit, callee_id);
+    if callee == null { aerr(g, id, "bad call"); oc(g, "0"); return; };
+    u32 first_arg = callee->next_sibling;
+    // Collect explicit type arguments text (`f<u32, i64>(...)`).
+    let has_targs = false;
+    text::TextBuf tbuf = new_tb();
+    u32 tch = first_arg;
+    while tch != 0 {
+        ast::AstNode* ta = ast::ast_get(*g->unit, tch);
+        if ta == null { break; };
+        if ta->kind != ast::NodeKind::TypeArg { break; };
+        if has_targs { text::tb_str(*g->arena, tbuf, ", "); };
+        text::tb_view_add(*g->arena, tbuf, ta->text);
+        has_targs = true;
+        tch = ta->next_sibling;
+    };
+    libAether::v0::str::StrView targ_text = text::tb_view(tbuf);
+    libAether::v0::str::StrView* targs = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(*g->arena, 64);
+    usize nt = 0;
+    if targs != null { nt = collect_targs(g, first_arg, targs, 64); };
+    u32 argc_rt = count_runtime_args(g, first_arg);
+    if callee->kind == ast::NodeKind::Ident || callee->kind == ast::NodeKind::Path {
+        libAether::v0::str::StrView nm = callee->text;
+        if callee->kind == ast::NodeKind::Path {
+            i32 vsep = last_sep(trimv(nm));
+            if vsep >= 0 {
+                libAether::v0::str::StrView vpref = trimv(libAether::v0::str::slice(trimv(nm), 0, usize(vsep)));
+                libAether::v0::str::StrView vname = trimv(libAether::v0::str::slice(trimv(nm), usize(vsep) + 2, trimv(nm).length));
+                u32 vts = resolve_type_text(g, vpref, e->scope, id);
+                if vts != 0 && sym_at(g, vts) != null && sym_at(g, vts)->kind == SymKind::EnumStructT {
+                    u32 vv = find_variant(g, vts, vname);
+                    if vv != 0 {
+                        Sym* vss = sym_at(g, vts);
+                        oc(g, "((");
+                        ov(g, vss->cname);
+                        oc(g, "){ .tag = ");
+                        ov(g, ink_enum_tag_value_cname(g, vss, vname));
+                        Sym* vsym = sym_at(g, vv);
+                        ast::AstNode* vnode = null;
+                        if vsym != null && vsym->node != 0 { vnode = ast::ast_get(*g->unit, vsym->node); };
+                        u32 vach = first_arg;
+                        u32 vfch = 0;
+                        if vnode != null { vfch = vnode->first_child; };
+                        while vach != 0 && vfch != 0 {
+                            ast::AstNode* van = ast::ast_get(*g->unit, vach);
+                            if van == null { break; };
+                            if van->kind == ast::NodeKind::TypeArg { vach = van->next_sibling; continue; };
+                            ast::AstNode* vfn = ast::ast_get(*g->unit, vfch);
+                            if vfn == null { break; };
+                            if vfn->kind == ast::NodeKind::Field {
+                                oc(g, ", .");
+                                ov(g, vfn->text);
+                                oc(g, " = ");
+                                emit_expr(g, e, vach);
+                                vach = van->next_sibling;
+                            };
+                            vfch = vfn->next_sibling;
+                        };
+                        oc(g, " })");
+                        return;
+                    };
+                };
+            };
+        };
+        // Var::table() / SendableVar::table()
+        // (checked before free function lookup).
+        {
+            libAether::v0::str::StrView ln = nm;
+            libAether::v0::str::StrView pn = emptyv();
+            for (usize pi = 0; pi + 1 < nm.length; pi = pi + 1) {
+                if u8(nm.data[pi]) == 58 && u8(nm.data[pi + 1]) == 58 {
+                    pn = libAether::v0::str::slice(nm, pi + 2, nm.length);
+                    ln = libAether::v0::str::slice(nm, 0, pi);
+                };
+            };
+            if (eqc(pn, "table") && (last_seg_is(ln, sv("Var")) || last_seg_is(ln, sv("SendableVar")))) {
+                let vc = mangle(g, ln);
+                if last_seg_is(ln, sv("SendableVar")) { vc = mangle(g, sv("libAether::TL::SendableVar")); }
+                else { vc = mangle(g, sv("libAether::TL::Var")); };
+                oc(g, "((");
+                ov(g, vc);
+                oc(g, "){ .id = catpp_var_new_table() })");
+                return;
+            };
+        };
+        // copy(Var) / copy(SendableVar): deep copy via the Var runtime.
+        {
+            let lseg = nm;
+            for (usize pi = 0; pi + 1 < nm.length; pi = pi + 1) {
+                if u8(nm.data[pi]) == 58 && u8(nm.data[pi + 1]) == 58 { lseg = libAether::v0::str::slice(nm, pi + 2, nm.length); };
+            };
+            if eqc(lseg, "copy") {
+                u32 a0 = 0;
+                u32 ac = callee->next_sibling;
+                while ac != 0 {
+                    ast::AstNode* an = ast::ast_get(*g->unit, ac);
+                    if an == null { break; };
+                    if an->kind != ast::NodeKind::TypeArg { a0 = ac; break; };
+                    ac = an->next_sibling;
+                };
+                if a0 != 0 && expr_is_var(g, e, a0) {
+                    u32 vsym = expr_value_type_sym(g, e, a0);
+                    if vsym != 0 && sym_is_var(g, vsym) {
+                        oc(g, "((");
+                        ov(g, sym_at(g, vsym)->cname);
+                        oc(g, "){ .id = catpp_var_copy_id((");
+                        emit_expr(g, e, a0);
+                        oc(g, ").id) })");
+                        return;
+                    };
+                };
+            };
+        };
+        // type_name<T>(): C string literal with the source TypeArg text.
+        if eqc(nm, "type_name") {
+            if nt == 0 { aerr(g, id, "type_name needs a type argument"); oc(g, "NULL"); return; };
+            emit_string_literal(g, targ_text);
+            return;
+        };
+        // sizeof(Type) / alignof(Type)
+        if eqc(nm, "sizeof") || eqc(nm, "alignof") {
+            ast::AstNode* a0 = ast::ast_get(*g->unit, first_arg);
+            if a0 != null && a0->kind == ast::NodeKind::TypeRef {
+                if eqc(nm, "sizeof") { oc(g, "sizeof("); } else { oc(g, "_Alignof("); };
+                ov(g, ctype_of(g, a0->text, e->scope, first_arg));
+                oc(g, ")");
+                return;
+            };
+        };
+        libAether::v0::str::StrView mapped = map_builtin(nm);
+        if mapped.length > 0 && first_arg != 0 {
+            ast::AstNode* a1 = ast::ast_get(*g->unit, first_arg);
+            let single = false;
+            if a1 != null && a1->next_sibling == 0 { single = true; };
+            if single {
+                oc(g, "((");
+                ov(g, mapped);
+                oc(g, ")(");
+                emit_expr(g, e, first_arg);
+                oc(g, "))");
+                return;
+            };
+        };
+        // Local function pointer variable?
+        i32 li = find_local(e, nm);
+        if li >= 0 && nm.length > 0 {
+            Local l = e->locals[usize(li)];
+            if has_type_args(g, first_arg) { aerr(g, id, "generic calls are not supported by AetherC yet"); };
+            if is_bm_ctype(l.ctype) {
+                oc(g, "({ ");
+                ov(g, l.ctype);
+                oc(g, " __catpp_bc = ");
+                ov(g, loc_cexpr(l));
+                emit_bound_call_tail(g, e, l.ctype, sv("__catpp_bc"), first_arg);
+                return;
+            };
+            if is_closure_ctype(l.ctype) {
+                libAether::v0::str::StrView lc = loc_cexpr(l);
+                oc(g, "((");
+                ov(g, lc);
+                oc(g, ").fn(&(");
+                ov(g, lc);
+                oc(g, ")");
+                emit_args(g, e, 0, first_arg, true);
+                oc(g, "))");
+                return;
+            };
+            u32 lff = fnptr_ref_flags_for_ctype(g, l.ctype);
+            ov(g, loc_cexpr(l));
+            oc(g, "(");
+            if lff != 0 { emit_args_flags(g, e, lff, first_arg, false); }
+            else { emit_args(g, e, 0, first_arg, false); };
+            oc(g, ")");
+            return;
+        };
+        // Method of the current struct, called without `this->`?
+        let simple = true;
+        for (usize i = 0; i < nm.length; i = i + 1) {
+            if u8(nm.data[i]) == 58 { simple = false; break; };
+        };
+        if simple && e->cur_struct != 0 {
+            u32 m = find_method(g, e->cur_struct, nm);
+            if m != 0 {
+                u32 m_idx = m;
+                if has_template_flag(sym_at(g, m_idx)->flags) {
+                    if !has_targs { aerr(g, id, "generic method needs explicit type arguments in AetherC"); }
+                    else {
+                        u32 inst = instantiate_generic_fn(g, m_idx, e->cur_struct, targ_text, id, e->scope);
+                        if inst != 0 { m_idx = inst; };
+                    };
+                };
+                Sym* ms = sym_at(g, m_idx);
+                ov(g, ms->cname);
+                oc(g, "(self");
+                emit_args(g, e, ms->node, first_arg, true);
+                oc(g, ")");
+                return;
+            };
+        };
+        // Free function or extern("C") function (with overload selection).
+        u32* fcands = libAether::v0::alloc::arena_alloc_type<u32>(*g->arena, 64);
+        usize ftotal = 0;
+        if fcands != null { ftotal = collect_free_cands(g, nm, e->scope, fcands, 64); };
+        if ftotal > 0 {
+            u32 fi = 0;
+            if ftotal == 1 {
+                fi = fcands[0];
+                if sym_is_thread_create(sym_at(g, fi)) {
+                    if !has_targs { aerr(g, id, "thread_create needs explicit type arguments in AetherC"); }
+                    else { emit_thread_create_call(g, e, id, first_arg); return; };
+                    fi = 0;
+                };
+                if fi != 0 && has_template_flag(sym_at(g, fi)->flags) {
+                    if !has_targs {
+                        aerr(g, id, "generic function needs explicit type arguments in AetherC");
+                        fi = 0;
+                    } else {
+                        i32 sc = score_fn_candidate(g, e, fi, targs, nt, has_targs, argc_rt, first_arg);
+                        if sc < 0 {
+                            aerr(g, id, "no matching overload for generic function call in AetherC");
+                            fi = 0;
+                        } else {
+                            u32 inst = instantiate_generic_fn(g, fi, 0, targ_text, id, e->scope);
+                            if inst != 0 { fi = inst; };
+                        };
+                    };
+                } else if fi != 0 {
+                    if !fn_variadic(g, sym_at(g, fi)->node) && argc_rt != fn_param_total(g, sym_at(g, fi)->node) {
+                        aerr(g, id, "wrong number of arguments in AetherC call");
+                        fi = 0;
+                    };
+                };
+            } else {
+                fi = select_candidate(g, e, fcands, ftotal, targs, nt, has_targs, argc_rt, first_arg, id, "function");
+                if fi != 0 && sym_is_thread_create(sym_at(g, fi)) {
+                    if !has_targs { aerr(g, id, "thread_create needs explicit type arguments in AetherC"); }
+                    else { emit_thread_create_call(g, e, id, first_arg); return; };
+                    fi = 0;
+                };
+                if fi != 0 && has_template_flag(sym_at(g, fi)->flags) {
+                    u32 inst = instantiate_generic_fn(g, fi, 0, targ_text, id, e->scope);
+                    if inst != 0 { fi = inst; };
+                };
+            };
+            if fi != 0 {
+                Sym* fs = sym_at(g, fi);
+                ov(g, fs->cname);
+                oc(g, "(");
+                emit_args(g, e, fs->node, first_arg, false);
+                oc(g, ")");
+                return;
+            };
+            if ftotal > 0 {
+                // Selection failed; a diagnostic is already recorded.
+                ov(g, mangle(g, nm));
+                emit_paren_args(g, e, first_arg);
+                return;
+            };
+        };
+        // Print router: libAether::v0::print::print (or plain print) lowers to C printf.
+        let is_print = false;
+        if nm.length == 5 {
+            if u8(nm.data[0]) == 112 && u8(nm.data[1]) == 114 && u8(nm.data[2]) == 105 && u8(nm.data[3]) == 110 && u8(nm.data[4]) == 116 { is_print = true; };
+        } else if nm.length > 5 {
+            let po = nm.length - 5;
+            if u8(nm.data[po - 1]) == 58 && u8(nm.data[po]) == 112 && u8(nm.data[po + 1]) == 114 && u8(nm.data[po + 2]) == 105 && u8(nm.data[po + 3]) == 110 && u8(nm.data[po + 4]) == 116 { is_print = true; };
+        };
+        if is_print {
+            oc(g, "printf");
+            emit_paren_args(g, e, first_arg);
+            return;
+        };
+        aerr(g, id, "unknown function called in AetherC");
+        ov(g, mangle(g, nm));
+        emit_paren_args(g, e, first_arg);
+        return;
+    };
+    if callee->kind == ast::NodeKind::Member {
+        if callee->payload == 0 && ae_emit_prim_call(g, e, id, callee_id) { return; };
+        u32 base_id = callee->first_child;
+        u32 ss = expr_value_type_sym(g, e, base_id);
+        if callee->payload == 1 && !expr_type_is_ptr(g, e, base_id) {
+            bool aok = false;
+            libAether::v0::str::StrView aft = op_arrow_chain_final_type(g, e, base_id, aok);
+            if aok { ss = type_sym_of_text(g, aft, e->scope); };
+        };
+        if ss != 0 {
+            Sym* bs = sym_at(g, ss);
+        // Var.as<T>(): builds Result<T, VarError>.
+        if sym_is_var(g, ss) && callee->payload == 0 && eqc(callee->text, "as") {
+            libAether::v0::str::StrView targ = emptyv();
+            u32 tc = callee->next_sibling;
+            while tc != 0 {
+                ast::AstNode* tan = ast::ast_get(*g->unit, tc);
+                if tan == null { break; };
+                if tan->kind == ast::NodeKind::TypeArg && tan->text.length > 0 { targ = trimv(tan->text); break; };
+                tc = tan->next_sibling;
+            };
+            if targ.length == 0 { aerr(g, id, "as<T>() needs a type argument in AetherC"); oc(g, "0"); return; };
+            u32 rs = var_result_sym(g, e, targ, id);
+            if rs == 0 || sym_at(g, rs) == null { oc(g, "0"); return; };
+            Sym* rss = sym_at(g, rs);
+            libAether::v0::str::StrView rct = rss->cname;
+            u32 es = find_type(g, sv("VarError"), e->scope);
+            if es == 0 { es = find_type_global(g, sv("VarError"), false); };
+            libAether::v0::str::StrView sval = ink_enum_tag_value_cname(g, rss, sv("Success"));
+            libAether::v0::str::StrView evtag = ink_enum_tag_value_cname(g, rss, sv("Error"));
+            libAether::v0::str::StrView et_empty = sv("0");
+            libAether::v0::str::StrView et_missing = sv("1");
+            libAether::v0::str::StrView et_wrong = sv("2");
+            if es != 0 && sym_at(g, es) != null && sym_at(g, es)->kind == SymKind::EnumStructT {
+                et_empty = ink_enum_tag_value_cname(g, sym_at(g, es), sv("Empty"));
+                et_missing = ink_enum_tag_value_cname(g, sym_at(g, es), sv("Missing"));
+                et_wrong = ink_enum_tag_value_cname(g, sym_at(g, es), sv("WrongType"));
+            };
+            i32 vtc = var_tcode_from_text(g, targ, e->scope, id);
+            libAether::v0::str::StrView target_c = ctype_of(g, targ, e->scope, id);
+            libAether::v0::str::StrView target_t = trimv(target_c);
+            let is_view = var_ctype_is_strview(g, target_t);
+            let is_ptr_str = eqc(target_t, "char*") || eqc(target_t, "const char*") || eqc(target_t, "c8*") || eqc(target_t, "c8* const");
+            oc(g, "({ ");
+            ov(g, rct);
+            oc(g, " __r = {0}; long long __v = 0; double __f = 0.0; __typeof__(");
+            emit_expr(g, e, base_id);
+            oc(g, ") __vb = (");
+            emit_expr(g, e, base_id);
+            oc(g, "); int __k = catpp_var_kind(__vb.id); if (__k == 0) { __r.tag = ");
+            ov(g, evtag);
+            oc(g, "; __r.err.tag = ");
+            ov(g, et_empty);
+            oc(g, "; } else if (__k == 7) { __r.tag = ");
+            ov(g, evtag);
+            oc(g, "; __r.err.tag = ");
+            ov(g, et_missing);
+            oc(g, "; } else if (");
+            if vtc >= 1 && vtc <= 9 {
+                oc(g, "catpp_var_as_i64(__vb.id, ");
+                ou(g, u64(vtc));
+                oc(g, ", &__v)) { __r.tag = ");
+                ov(g, sval);
+                oc(g, "; __r.val = (");
+                ov(g, target_t);
+                oc(g, ")__v; } else { __r.tag = ");
+                ov(g, evtag);
+                oc(g, "; __r.err.tag = ");
+                ov(g, et_wrong);
+                oc(g, "; }");
+            } else if vtc == 10 || vtc == 11 {
+                oc(g, "catpp_var_as_f64(__vb.id, ");
+                ou(g, u64(vtc));
+                oc(g, ", &__f)) { __r.tag = ");
+                ov(g, sval);
+                oc(g, "; __r.val = (");
+                ov(g, target_t);
+                oc(g, ")__f; } else { __r.tag = ");
+                ov(g, evtag);
+                oc(g, "; __r.err.tag = ");
+                ov(g, et_wrong);
+                oc(g, "; }");
+            } else if is_view {
+                oc(g, "__k == 4) { __r.tag = ");
+                ov(g, sval);
+                oc(g, "; __r.val = (");
+                ov(g, target_t);
+                oc(g, "){ .data = (c8*)catpp_var_str_data(__vb.id), .length = catpp_var_str_len(__vb.id) }; } else { __r.tag = ");
+                ov(g, evtag);
+                oc(g, "; __r.err.tag = ");
+                ov(g, et_wrong);
+                oc(g, "; }");
+            } else if is_ptr_str || ends_star(target_t) || eqc(target_t, "char") {
+                oc(g, "__k == 4) { __r.tag = ");
+                ov(g, sval);
+                oc(g, "; __r.val = (");
+                ov(g, target_t);
+                oc(g, ")catpp_var_unwrap_str(__vb.id); } else { __r.tag = ");
+                ov(g, evtag);
+                oc(g, "; __r.err.tag = ");
+                ov(g, et_wrong);
+                oc(g, "; }");
+            } else {
+                libAether::v0::str::StrView otag = target_t;
+                u32 ots = type_sym_of_text(g, targ, e->scope);
+                if ots != 0 && sym_at(g, ots) != null && sym_at(g, ots)->cname.length > 0 { otag = sym_at(g, ots)->cname; };
+                oc(g, "__k == 8) { void* __op = catpp_var_obj_match(__vb.id, sizeof(");
+                ov(g, target_t);
+                oc(g, "), ");
+                emit_string_literal(g, otag);
+                oc(g, "); if (__op != NULL) { __r.tag = ");
+                ov(g, sval);
+                oc(g, "; memcpy(&__r.val, __op, sizeof(");
+                ov(g, target_t);
+                oc(g, ")); } else { __r.tag = ");
+                ov(g, evtag);
+                oc(g, "; __r.err.tag = ");
+                ov(g, et_wrong);
+                oc(g, "; } } else { __r.tag = ");
+                ov(g, evtag);
+                oc(g, "; __r.err.tag = ");
+                ov(g, et_wrong);
+                oc(g, "; }");
+            };
+            oc(g, " __r; })");
+            return;
+        };
+            if bs->kind == SymKind::StructT {
+                u32* mcands = libAether::v0::alloc::arena_alloc_type<u32>(*g->arena, 64);
+                usize mtotal = 0;
+                if mcands != null { mtotal = collect_method_cands(g, ss, callee->text, mcands, 64); };
+                u32 m_idx = 0;
+                let failed = false;
+                if mtotal == 1 {
+                    m_idx = mcands[0];
+                    if has_template_flag(sym_at(g, m_idx)->flags) {
+                        if !has_targs {
+                            aerr(g, id, "generic method needs explicit type arguments in AetherC");
+                            failed = true;
+                        } else if score_fn_candidate(g, e, m_idx, targs, nt, has_targs, argc_rt, first_arg) < 0 {
+                            aerr(g, id, "no matching overload for generic method call in AetherC");
+                            failed = true;
+                        } else {
+                            u32 inst = instantiate_generic_fn(g, m_idx, ss, targ_text, id, e->scope);
+                            if inst != 0 { m_idx = inst; };
+                        };
+                    };
+                } else if mtotal > 1 {
+                    m_idx = select_candidate(g, e, mcands, mtotal, targs, nt, has_targs, argc_rt, first_arg, id, "method");
+                    if m_idx == 0 { failed = true; }
+                    else if has_template_flag(sym_at(g, m_idx)->flags) {
+                        u32 inst = instantiate_generic_fn(g, m_idx, ss, targ_text, id, e->scope);
+                        if inst != 0 { m_idx = inst; };
+                    };
+                };
+                if m_idx != 0 && !failed {
+                    Sym* ms = sym_at(g, m_idx);
+                    ov(g, ms->cname);
+                    oc(g, "(");
+                    emit_method_receiver(g, e, base_id, callee->payload == 1);
+                    emit_args(g, e, ms->node, first_arg, true);
+                    oc(g, ")");
+                    return;
+                };
+                if failed {
+                    // A diagnostic is already recorded; emit a placeholder call.
+                    emit_placeholder_member_call(g, e, callee, base_id, first_arg);
+                    return;
+                };
+            };
+            if bs->kind == SymKind::EnumStructT {
+                // Shared method with variant overrides: dispatch on the tag.
+                u32 shared_m = 0;
+                for (usize si = 0; si < g->sym_len; si = si + 1) {
+                    Sym* sm0 = &g->syms[si];
+                    if sm0->kind == SymKind::Method && sm0->owner == ss && !sm0->flags.is_variant_method && !is_special_method(sm0->flags) && libAether::v0::str::eq(sm0->name, callee->text) {
+                        shared_m = u32(si + 1);
+                        break;
+                    };
+                };
+                if shared_m != 0 {
+                    bool any_ov = false;
+                    for (usize si = 0; si < g->sym_len; si = si + 1) {
+                        Sym* sm0 = &g->syms[si];
+                        if sm0->kind == SymKind::Method && sm0->flags.is_variant_method && !is_special_method(sm0->flags) && libAether::v0::str::eq(sm0->name, callee->text) {
+                            Sym* vs0 = sym_at(g, sm0->owner);
+                            if vs0 != null && vs0->kind == SymKind::Variant && vs0->owner == ss { any_ov = true; break; };
+                        };
+                    };
+                    if any_ov {
+                        Sym* ms0 = sym_at(g, shared_m);
+                        libAether::v0::str::StrView rct = ctype_of(g, ms0->ty, ms0->scope, id);
+                        bool is_void = eqc(trimv(rct), "void");
+                        oc(g, "({ ");
+                        ov(g, bs->cname);
+                        oc(g, " __ce_v = ");
+                        if callee->payload == 1 && expr_type_is_ptr(g, e, base_id) {
+                            oc(g, "*(");
+                            emit_expr(g, e, base_id);
+                            oc(g, ")");
+                        } else {
+                            emit_expr(g, e, base_id);
+                        };
+                        oc(g, "; ");
+                        if !is_void { ov(g, rct); oc(g, " __ce_r; "); };
+                        oc(g, "switch (__ce_v.tag) { ");
+                        for (usize si = 0; si < g->sym_len; si = si + 1) {
+                            Sym* sm0 = &g->syms[si];
+                            if sm0->kind != SymKind::Method || !sm0->flags.is_variant_method || is_special_method(sm0->flags) || !libAether::v0::str::eq(sm0->name, callee->text) { continue; };
+                            Sym* vs0 = sym_at(g, sm0->owner);
+                            if vs0 == null || vs0->kind != SymKind::Variant || vs0->owner != ss { continue; };
+                            oc(g, "case ");
+                            ov(g, ink_enum_tag_value_cname(g, bs, vs0->name));
+                            oc(g, ": ");
+                            if !is_void { oc(g, "__ce_r = "); };
+                            ov(g, sm0->cname);
+                            oc(g, "(&__ce_v");
+                            emit_args(g, e, sm0->node, first_arg, true);
+                            oc(g, "); break; ");
+                        };
+                        oc(g, "default: ");
+                        if !is_void { oc(g, "__ce_r = "); };
+                        ov(g, ms0->cname);
+                        oc(g, "(&__ce_v");
+                        emit_args(g, e, ms0->node, first_arg, true);
+                        oc(g, "); break; } ");
+                        if !is_void { oc(g, "__ce_r; "); };
+                        oc(g, "})");
+                        return;
+                    };
+                };
+                u32* ecands = libAether::v0::alloc::arena_alloc_type<u32>(*g->arena, 64);
+                usize etotal = 0;
+                if ecands != null { etotal = collect_enum_method_cands(g, ss, callee->text, ecands, 64); };
+                u32 em_idx = 0;
+                let efailed = false;
+                if etotal == 1 {
+                    em_idx = ecands[0];
+                    if score_fn_candidate(g, e, em_idx, targs, nt, has_targs, argc_rt, first_arg) < 0 {
+                        aerr(g, id, "no matching overload for method call in AetherC");
+                        efailed = true;
+                    };
+                } else if etotal > 1 {
+                    em_idx = select_candidate(g, e, ecands, etotal, targs, nt, has_targs, argc_rt, first_arg, id, "method");
+                    if em_idx == 0 { efailed = true; };
+                };
+                if em_idx != 0 && !efailed {
+                    Sym* ms = sym_at(g, em_idx);
+                    ov(g, ms->cname);
+                    oc(g, "(");
+                    emit_method_receiver(g, e, base_id, callee->payload == 1);
+                    emit_args(g, e, ms->node, first_arg, true);
+                    oc(g, ")");
+                    return;
+                };
+                if efailed {
+                    emit_placeholder_member_call(g, e, callee, base_id, first_arg);
+                    return;
+                };
+            };
+        };
+        // Function pointer stored in a struct field (plain or bound method pointer).
+        if ss != 0 && sym_at(g, ss)->kind == SymKind::StructT {
+            u32 fld = find_field(g, ss, callee->text);
+            if fld != 0 {
+                u32 fff = 0;
+                libAether::v0::str::StrView fct = emptyv();
+                Sym* fs2 = sym_at(g, fld);
+                if fs2 != null {
+                    fct = ctype_of(g, fs2->ty, fs2->scope, fs2->node);
+                    fff = fnptr_ref_flags_for_ctype(g, fct);
+                };
+                if is_bm_ctype(fct) {
+                    oc(g, "({ ");
+                    ov(g, fct);
+                    oc(g, " __catpp_bc = ");
+                    emit_member(g, e, callee);
+                    emit_bound_call_tail(g, e, fct, sv("__catpp_bc"), first_arg);
+                    return;
+                };
+                if is_closure_ctype(fct) {
+                    oc(g, "((");
+                    emit_member(g, e, callee);
+                    oc(g, ").fn(&(");
+                    emit_member(g, e, callee);
+                    oc(g, ")");
+                    emit_args(g, e, 0, first_arg, true);
+                    oc(g, "))");
+                    return;
+                };
+                emit_member(g, e, callee);
+                oc(g, "(");
+                if fff != 0 { emit_args_flags(g, e, fff, first_arg, false); }
+                else { emit_args(g, e, 0, first_arg, false); };
+                oc(g, ")");
+                return;
+            };
+        };
+        // `value.method(args)` can fall back through operator. too: the
+        // returned object is then searched for a method with the same name.
+        if ss != 0 && sym_at(g, ss)->kind == SymKind::StructT && callee->payload == 0 {
+            u32 opd = find_method(g, ss, libAether::v0::str::from_cstr("operator."));
+            if opd != 0 {
+                Sym* os = sym_at(g, opd);
+                u32 rts = type_sym_of_text(g, os->ty, os->scope);
+                if rts != 0 && sym_at(g, rts)->kind == SymKind::StructT {
+                    u32* mcands = libAether::v0::alloc::arena_alloc_type<u32>(*g->arena, 64);
+                    usize mtotal = 0;
+                    if mcands != null { mtotal = collect_method_cands(g, rts, callee->text, mcands, 64); };
+                    u32 m_idx = 0;
+                    if mtotal == 1 {
+                        m_idx = mcands[0];
+                        if score_fn_candidate(g, e, m_idx, targs, nt, has_targs, argc_rt, first_arg) < 0 { m_idx = 0; };
+                    } else if mtotal > 1 {
+                        m_idx = select_candidate(g, e, mcands, mtotal, targs, nt, has_targs, argc_rt, first_arg, id, "method");
+                    };
+                    if m_idx != 0 && !has_template_flag(sym_at(g, m_idx)->flags) {
+                        Sym* ms = sym_at(g, m_idx);
+                        ov(g, ms->cname);
+                        oc(g, "(");
+                        emit_op_dot_raw(g, e, base_id, callee->text);
+                        emit_args(g, e, ms->node, first_arg, true);
+                        oc(g, ")");
+                        return;
+                    };
+                };
+            };
+        };
+        aerr(g, id, "unknown method called in AetherC");
+        emit_placeholder_member_call(g, e, callee, base_id, first_arg);
+        return;
+    };
+    aerr(g, id, "unsupported call target in AetherC");
+    emit_expr(g, e, callee_id);
+    emit_paren_args(g, e, first_arg);
+};
+
+// ---------------------------------------------------------------- operator. / operator->
+
+bool expr_type_is_ptr(Generator* g, Env* e, u32 id) {
+    ast::AstNode* n = ast::ast_get(*g->unit, id);
+    if n == null { return false; };
+    if n->kind == ast::NodeKind::This { return true; };
+    if n->kind == ast::NodeKind::Ident {
+        i32 li = find_local(e, n->text);
+        if li >= 0 {
+            Local l = e->locals[usize(li)];
+            if l.is_ref { return false; };
+            if l.is_ptr { return true; };
+            return ends_star(l.ctype);
+        };
+        if e->cur_struct != 0 {
+            u32 f = find_field(g, e->cur_struct, n->text);
+            if f == 0 { f = find_es_field(g, e->cur_struct, n->text); };
+            if f != 0 { return ends_star(sym_at(g, f)->ty); };
+        };
+        u32 gs = find_qualified(g, n->text, e->scope, mask_global());
+        if gs != 0 { return ends_star(sym_at(g, gs)->ty); };
+        return false;
+    };
+    if n->kind == ast::NodeKind::Member {
+        if n->payload == 1 {
+            u32 base = 0;
+            if expr_type_is_ptr(g, e, n->first_child) {
+                base = expr_value_type_sym(g, e, n->first_child);
+            } else {
+                bool ok = false;
+                libAether::v0::str::StrView ft = op_arrow_chain_final_type(g, e, n->first_child, ok);
+                if !ok { return false; };
+                base = type_sym_of_text(g, ft, e->scope);
+            };
+            if base == 0 { return false; };
+            Sym* bs = sym_at(g, base);
+            if bs->kind == SymKind::StructT {
+                u32 f = find_field(g, base, n->text);
+                if f != 0 { return ends_star(sym_at(g, f)->ty); };
+            } else if bs->kind == SymKind::EnumStructT {
+                u32 f = find_es_field(g, base, n->text);
+                if f != 0 { return ends_star(sym_at(g, f)->ty); };
+            };
+            return false;
+        };
+        u32 base = expr_value_type_sym(g, e, n->first_child);
+        if base == 0 { return false; };
+        Sym* bs = sym_at(g, base);
+        if bs->kind == SymKind::StructT {
+            u32 f = find_field(g, base, n->text);
+            if f != 0 { return ends_star(sym_at(g, f)->ty); };
+            if find_method(g, base, n->text) == 0 {
+                u32 opd = find_method(g, base, libAether::v0::str::from_cstr("operator."));
+                if opd != 0 { return ends_star(sym_at(g, opd)->ty); };
+            };
+        } else if bs->kind == SymKind::EnumStructT {
+            u32 f = find_es_field(g, base, n->text);
+            if f != 0 { return ends_star(sym_at(g, f)->ty); };
+        };
+        return false;
+    };
+    if n->kind == ast::NodeKind::Cast {
+        ast::AstNode* ty = ast::ast_get(*g->unit, n->first_child);
+        if ty != null { return ends_star(ty->text); };
+        return false;
+    };
+    if n->kind == ast::NodeKind::Call {
+        ast::AstNode* callee = ast::ast_get(*g->unit, n->first_child);
+        if callee == null { return false; };
+        if callee->kind == ast::NodeKind::Ident || callee->kind == ast::NodeKind::Path {
+            u32 fi = free_call_fn_sym(g, e, callee);
+            if fi != 0 { return ends_star(sym_at(g, fi)->ty); };
+            return false;
+        };
+        if callee->kind == ast::NodeKind::Member {
+            u32 base = expr_value_type_sym(g, e, callee->first_child);
+            if callee->payload == 1 && !expr_type_is_ptr(g, e, callee->first_child) {
+                bool ok = false;
+                libAether::v0::str::StrView ft = op_arrow_chain_final_type(g, e, callee->first_child, ok);
+                if ok { base = type_sym_of_text(g, ft, e->scope); };
+            };
+            if base != 0 && sym_at(g, base)->kind == SymKind::StructT {
+                u32 m = find_method(g, base, callee->text);
+                if m != 0 { return ends_star(sym_at(g, m)->ty); };
+            };
+        };
+        return false;
+    };
+    if n->kind == ast::NodeKind::Unary {
+        if eqc(trimv(n->text), "&") { return true; };
+        return false;
+    };
+    return false;
+};
+
+// Final pointer type text of an operator-> chain on a value base, e.g.
+// `Node*`. `ok` is false when the chain is missing, broken or loops.
+libAether::v0::str::StrView op_arrow_chain_final_type(Generator* g, Env* e, u32 base_id, bool& ok) {
+    ok = false;
+    u32 ts = expr_value_type_sym(g, e, base_id);
+    if ts == 0 || sym_at(g, ts)->kind != SymKind::StructT { return emptyv(); };
+    u32* visited = libAether::v0::alloc::arena_alloc_type<u32>(*g->arena, 20);
+    usize nv = 0;
+    u32 depth = 0;
+    while depth < 16 {
+        if visited != null {
+            for (usize i = 0; i < nv; i = i + 1) {
+                if visited[i] == ts { return emptyv(); };
+            };
+            if nv < 20 { visited[nv] = ts; nv = nv + 1; };
+        };
+        u32 m = find_method(g, ts, libAether::v0::str::from_cstr("operator->"));
+        if m == 0 { return emptyv(); };
+        Sym* ms = sym_at(g, m);
+        libAether::v0::str::StrView rt = trimv(ms->ty);
+        if ends_star(rt) { ok = true; return rt; };
+        u32 next = type_sym_of_text(g, rt, ms->scope);
+        if next == 0 || sym_at(g, next)->kind != SymKind::StructT { return emptyv(); };
+        ts = next;
+        depth = depth + 1;
+    };
+    return emptyv();
+};
+
+void emit_op_dot_raw(Generator* g, Env* e, u32 base_id, libAether::v0::str::StrView name) {
+    u32 bs = expr_value_type_sym(g, e, base_id);
+    if bs == 0 { oc(g, "NULL"); return; };
+    u32 m = find_method(g, bs, libAether::v0::str::from_cstr("operator."));
+    if m == 0 { oc(g, "NULL"); return; };
+    Sym* ms = sym_at(g, m);
+    ov(g, ms->cname);
+    oc(g, "(");
+    emit_receiver(g, e, base_id, false);
+    oc(g, ", ");
+    emit_c_string(g, name);
+    oc(g, ")");
+};
+
+void emit_op_arrow_ptr(Generator* g, Env* e, u32 base_id) {
+    bool ok = false;
+    op_arrow_chain_final_type(g, e, base_id, ok);
+    if !ok { oc(g, "NULL"); return; };
+    u32 ts = expr_value_type_sym(g, e, base_id);
+    u32 d = 0;
+    let use_base = true;
+    let prev_ref = false;
+    usize open = 0;
+    while d < 16 {
+        u32 m = find_method(g, ts, libAether::v0::str::from_cstr("operator->"));
+        if m == 0 { oc(g, "NULL"); return; };
+        Sym* ms = sym_at(g, m);
+        libAether::v0::str::StrView rt = trimv(ms->ty);
+        if ends_star(rt) {
+            ov(g, ms->cname);
+            oc(g, "(");
+            if use_base {
+                emit_receiver(g, e, base_id, false);
+            } else if prev_ref {
+                oc(g, "__catpp_op");
+                ou(g, u64(d - 1));
+            } else {
+                oc(g, "(&__catpp_op");
+                ou(g, u64(d - 1));
+                oc(g, ")");
+            };
+            oc(g, ")");
+            break;
+        };
+        oc(g, "({ ");
+        ov(g, ctype_of(g, ms->ty, ms->scope, ms->node));
+        oc(g, " __catpp_op");
+        ou(g, u64(d));
+        oc(g, " = ");
+        ov(g, ms->cname);
+        oc(g, "(");
+        if use_base {
+            emit_receiver(g, e, base_id, false);
+        } else if prev_ref {
+            oc(g, "__catpp_op");
+            ou(g, u64(d - 1));
+        } else {
+            oc(g, "(&__catpp_op");
+            ou(g, u64(d - 1));
+            oc(g, ")");
+        };
+        oc(g, "); ");
+        prev_ref = type_is_ref(g, rt);
+        use_base = false;
+        ts = type_sym_of_text(g, rt, ms->scope);
+        open = open + 1;
+        d = d + 1;
+        if ts == 0 { oc(g, "NULL"); return; };
+    };
+    usize close_n = 0;
+    while close_n < open {
+        oc(g, "; })");
+        close_n = close_n + 1;
+    };
+};
+
+void emit_method_receiver(Generator* g, Env* e, u32 base_id, bool arrow) {
+    if arrow && !expr_type_is_ptr(g, e, base_id) {
+        bool ok = false;
+        op_arrow_chain_final_type(g, e, base_id, ok);
+        if ok { emit_op_arrow_ptr(g, e, base_id); return; };
+    };
+    emit_receiver(g, e, base_id, arrow);
+};
+
+void emit_member(Generator* g, Env* e, ast::AstNode* n) {
+    u32 base = n->first_child;
+    bool arrow = n->payload == 1;
+    if !arrow && expr_is_var(g, e, base) && !eqc(n->text, "id") {
+        u32 vs = expr_value_type_sym(g, e, base);
+        oc(g, "((");
+        ov(g, sym_at(g, vs)->cname);
+        oc(g, "){ .id = catpp_var_get((");
+        emit_expr(g, e, base);
+        oc(g, ").id, ");
+        emit_string_literal(g, n->text);
+        oc(g, ") })");
+        return;
+    };
+    if arrow && !expr_type_is_ptr(g, e, base) {
+        bool ok = false;
+        op_arrow_chain_final_type(g, e, base, ok);
+        if ok {
+            emit_op_arrow_ptr(g, e, base);
+            oc(g, "->");
+            ov(g, n->text);
+            return;
+        };
+    };
+    if !arrow && !expr_type_is_ptr(g, e, base) {
+        ast::AstNode* b0 = ast::ast_get(*g->unit, base);
+        let skip = false;
+        if b0 != null && (b0->kind == ast::NodeKind::This || b0->kind == ast::NodeKind::Path) { skip = true; };
+        if !skip {
+            u32 ts = expr_value_type_sym(g, e, base);
+            if ts != 0 && sym_at(g, ts)->kind == SymKind::StructT {
+                if find_field(g, ts, n->text) == 0 && find_method(g, ts, n->text) == 0 {
+                    u32 opd = find_method(g, ts, libAether::v0::str::from_cstr("operator."));
+                    if opd != 0 {
+                        emit_op_dot_raw(g, e, base, n->text);
+                        return;
+                    };
+                };
+            };
+        };
+    };
+    let ptr_access = arrow;
+    ast::AstNode* b = ast::ast_get(*g->unit, base);
+    if !ptr_access && b != null {
+        if b->kind == ast::NodeKind::This || b->kind == ast::NodeKind::Path {
+            ptr_access = true;
+        } else if b->kind == ast::NodeKind::Ident {
+            i32 li = find_local(e, b->text);
+            if li >= 0 {
+                Local l = e->locals[usize(li)];
+                if l.is_ptr || l.is_ref { ptr_access = true; };
+            };
+        } else if expr_is_ref(g, e, base) {
+            ptr_access = true;
+        };
+    };
+    if ptr_access {
+        ast::AstNode* b2 = ast::ast_get(*g->unit, base);
+        if b2 != null && b2->kind == ast::NodeKind::Ident {
+            i32 li = find_local(e, b2->text);
+            if li >= 0 {
+                Local l = e->locals[usize(li)];
+                if l.is_ref || l.is_ptr {
+                    if l.is_ref { oc(g, "("); ov(g, loc_cexpr(l)); oc(g, ")"); }
+                    else { ov(g, loc_cexpr(l)); };
+                } else {
+                    oc(g, "(");
+                    emit_expr(g, e, base);
+                    oc(g, ")");
+                };
+            } else {
+                oc(g, "(");
+                if expr_is_ref(g, e, base) { emit_expr_raw(g, e, base); } else { emit_expr(g, e, base); };
+                oc(g, ")");
+            };
+        } else {
+            oc(g, "(");
+            if expr_is_ref(g, e, base) { emit_expr_raw(g, e, base); } else { emit_expr(g, e, base); };
+            oc(g, ")");
+        };
+        oc(g, "->");
+        ov(g, n->text);
+        return;
+    };
+    emit_expr(g, e, base);
+    oc(g, ".");
+    ov(g, n->text);
+};
+
+void emit_struct_init(Generator* g, Env* e, u32 id) {
+    ast::AstNode* n = ast::ast_get(*g->unit, id);
+    if n == null { oc(g, "0"); return; };
+    libAether::v0::str::StrView t = trimv(n->text);
+    let has_generic = false;
+    libAether::v0::str::StrView gen_args = emptyv();
+    usize angle = t.length;
+    for (usize i = 0; i < t.length; i = i + 1) {
+        if u8(t.data[i]) == 60 {
+            angle = i;
+            has_generic = true;
+            usize depth = 0;
+            usize endg = t.length;
+            for (usize j = i; j < t.length; j = j + 1) {
+                u8 c = u8(t.data[j]);
+                if c == 60 { depth = depth + 1; };
+                if c == 62 {
+                    depth = depth - 1;
+                    if depth == 0 { endg = j; break; };
+                };
+            };
+            if endg < t.length && endg > angle { gen_args = libAether::v0::str::slice(t, angle + 1, endg); };
+            text::TextBuf tb = new_tb();
+            text::tb_view_add(*g->arena, tb, libAether::v0::str::slice(t, 0, angle));
+            if endg < t.length { text::tb_view_add(*g->arena, tb, libAether::v0::str::slice(t, endg + 1, t.length)); };
+            t = trimv(text::tb_view(tb));
+            break;
+        };
+    };
+    u32 base = 0;
+    u32 variant = 0;
+    let had_variant_part = false;
+    libAether::v0::str::StrView vname = emptyv();
+    u32 direct = find_type(g, t, e->scope);
+    if direct != 0 {
+        if has_generic && has_template_flag(sym_at(g, direct)->flags) {
+            base = generic_type_sym(g, t, gen_args, e->scope, id);
+        } else {
+            base = direct;
+        };
+    } else {
+        i32 last = last_sep(t);
+        if last >= 0 {
+            libAether::v0::str::StrView prefix = trimv(libAether::v0::str::slice(t, 0, usize(last)));
+            vname = trimv(libAether::v0::str::slice(t, usize(last) + 2, t.length));
+            u32 ts = 0;
+            if has_generic { ts = generic_type_sym(g, prefix, gen_args, e->scope, id); }
+            else { ts = find_type(g, prefix, e->scope); };
+            if ts != 0 && sym_at(g, ts)->kind == SymKind::EnumStructT {
+                base = ts;
+                had_variant_part = true;
+                variant = find_variant(g, ts, vname);
+            };
+        };
+    };
+    if base == 0 && direct != 0 && has_generic {
+        base = generic_type_sym(g, t, gen_args, e->scope, id);
+    };
+    if base == 0 {
+        aerr(g, id, "unknown type in a struct initializer in AetherC");
+        oc(g, "0");
+        return;
+    };
+    Sym* bs = sym_at(g, base);
+    if had_variant_part && variant == 0 {
+        aerr(g, id, "unknown enum struct variant in AetherC");
+    };
+    oc(g, "((");
+    ov(g, bs->cname);
+    oc(g, "){ ");
+    let first = true;
+    if variant != 0 {
+        oc(g, ".tag = ");
+        ov(g, ink_enum_tag_value_cname(g, bs, vname));
+        first = false;
+    };
+    // Value tag: fill from the variant's equality condition when the initializer
+    // did not set the tag member itself.
+    if variant != 0 && bs->kind == SymKind::EnumStructT {
+        u32 tagf = 0;
+        libAether::v0::str::StrView tagname = emptyv();
+        for (usize ti0 = 0; ti0 < g->sym_len; ti0 = ti0 + 1) {
+            Sym* tf = &g->syms[ti0];
+            if tf->kind != SymKind::Field { continue; };
+            if tf->owner != base { continue; };
+            if tf->node == 0 { continue; };
+            ast::AstNode* tn0 = ast::ast_get(*g->unit, tf->node);
+            if tn0 == null { continue; };
+            if tn0->flags.is_tag { tagf = u32(ti0 + 1); tagname = tf->name; break; };
+        };
+        if tagf != 0 && tagname.length > 0 {
+            bool tag_given = false;
+            u32 ic = n->first_child;
+            while ic != 0 {
+                ast::AstNode* fin = ast::ast_get(*g->unit, ic);
+                if fin != null && fin->kind == ast::NodeKind::FieldInit && libAether::v0::str::eq(fin->text, tagname) { tag_given = true; break; };
+                ic = fin->next_sibling;
+            };
+            if !tag_given {
+                u32 tag_init_expr = 0;
+                Sym* vsym = sym_at(g, variant);
+                if vsym != null {
+                    if vsym->node != 0 {
+                        ast::AstNode* vn0 = ast::ast_get(*g->unit, vsym->node);
+                        if vn0 != null {
+                            u32 cc = vn0->first_child;
+                            while cc != 0 {
+                                ast::AstNode* cnd = ast::ast_get(*g->unit, cc);
+                                if cnd != null && cnd->kind == ast::NodeKind::Binary && eqc(cnd->text, "==") {
+                                    ast::AstNode* l0 = ast::ast_get(*g->unit, cnd->first_child);
+                                    if l0 != null && l0->kind == ast::NodeKind::Ident && libAether::v0::str::eq(l0->text, tagname) {
+                                        if l0->next_sibling != 0 {
+                                            tag_init_expr = l0->next_sibling;
+                                            break;
+                                        };
+                                    };
+                                };
+                                cc = cnd->next_sibling;
+                            };
+                        };
+                    };
+                };
+                if tag_init_expr != 0 {
+                    if !first { oc(g, ", "); };
+                    first = false;
+                    oc(g, ".");
+                    ov(g, tagname);
+                    oc(g, " = ");
+                    ast::AstNode* rex = ast::ast_get(*g->unit, tag_init_expr);
+                    libAether::v0::str::StrView tct = emptyv();
+                    if tagf > 0 { Sym* tfs = sym_at(g, tagf); if tfs != null { tct = trimv(ctype_of(g, tfs->ty, tfs->scope, tfs->node)); }; };
+                    if rex != null && rex->kind == ast::NodeKind::StringLit && text::sv_starts_with_cstr(tct, "__catpp_arr_") {
+                        oc(g, "(");
+                        ov(g, tct);
+                        oc(g, "){ ");
+                        emit_string_literal(g, rex->text2);
+                        oc(g, ", ");
+                        ou(g, u64(rex->text2.length));
+                        oc(g, " }");
+                    } else {
+                        emit_expr(g, e, tag_init_expr);
+                    };
+                };
+            };
+        };
+    };
+    u32 ch = n->first_child;
+    while ch != 0 {
+        ast::AstNode* fi = ast::ast_get(*g->unit, ch);
+        if fi == null { break; };
+        if fi->kind == ast::NodeKind::FieldInit {
+            if !first { oc(g, ", "); };
+            first = false;
+            oc(g, ".");
+            ov(g, fi->text);
+            oc(g, " = ");
+            if fi->first_child != 0 {
+                ast::AstNode* fv = ast::ast_get(*g->unit, fi->first_child);
+                let done_arr = false;
+                if fv != null && fv->kind == ast::NodeKind::StringLit {
+                    u32 fsym = find_es_field(g, base, fi->text);
+                    if fsym != 0 {
+                        Sym* fld = sym_at(g, fsym);
+                        libAether::v0::str::StrView fct = trimv(ctype_of(g, fld->ty, fld->scope, fld->node));
+                        if text::sv_starts_with_cstr(fct, "__catpp_arr_") {
+                            oc(g, "(");
+                            ov(g, fct);
+                            oc(g, "){ ");
+                            emit_string_literal(g, fv->text2);
+                            oc(g, ", ");
+                            ou(g, u64(fv->text2.length));
+                            oc(g, " }");
+                            done_arr = true;
+                        };
+                    };
+                };
+                if !done_arr && fv != null && fv->kind == ast::NodeKind::ArrayInit {
+                    u32 fsym = find_field(g, base, fi->text);
+                    if fsym != 0 {
+                        Sym* fld = sym_at(g, fsym);
+                        libAether::v0::str::StrView fct = trimv(ctype_of(g, fld->ty, fld->scope, fld->node));
+                        if fct.length > 0 && u8(fct.data[fct.length - 1]) == 42 {
+                            libAether::v0::str::StrView elem = trimv(libAether::v0::str::slice(fct, 0, fct.length - 1));
+                            oc(g, "((");
+                            ov(g, elem);
+                            oc(g, "[]){");
+                            let firstv = true;
+                            u32 vc = fv->first_child;
+                            while vc != 0 {
+                                ast::AstNode* vn = ast::ast_get(*g->unit, vc);
+                                if vn == null { break; };
+                                if !firstv { oc(g, ", "); };
+                                firstv = false;
+                                emit_expr(g, e, vc);
+                                vc = vn->next_sibling;
+                            };
+                            oc(g, "})");
+                            done_arr = true;
+                        };
+                    };
+                };
+                if !done_arr { emit_expr(g, e, fi->first_child); };
+            } else {
+                oc(g, "0");
+            };
+        };
+        ch = fi->next_sibling;
+    };
+    oc(g, " })");
+};
+
+bool last_has_colons(libAether::v0::str::StrView t) {
+    for (usize i = 0; i + 1 < t.length; i = i + 1) {
+        if u8(t.data[i]) == 58 && u8(t.data[i + 1]) == 58 { return true; };
+    };
+    return false;
+};
+
+void emit_expr(Generator* g, Env* e, u32 id) {
+    if expr_is_ref(g, e, id) {
+        oc(g, "(*");
+        emit_expr_raw(g, e, id);
+        oc(g, ")");
+        return;
+    };
+    emit_expr_raw(g, e, id);
+};
+
+libAether::v0::str::StrView ae_result_err_text(libAether::v0::str::StrView ret) {
+    libAether::v0::str::StrView t = trimv(ret);
+    i32 pos = -1;
+    for (usize i = 0; i + 7 <= t.length; i = i + 1) {
+        if u8(t.data[i]) == 82 && u8(t.data[i + 1]) == 101 && u8(t.data[i + 2]) == 115 && u8(t.data[i + 3]) == 117 && u8(t.data[i + 4]) == 108 && u8(t.data[i + 5]) == 116 && u8(t.data[i + 6]) == 60 { pos = i32(i); };
+    };
+    if pos < 0 { return emptyv(); };
+    usize st = usize(pos) + 7;
+    usize en = t.length;
+    if en > st && u8(t.data[en - 1]) == 62 { en = en - 1; };
+    i32 comma = -1;
+    u32 depth = 0;
+    for (usize i = st; i < en; i = i + 1) {
+        u8 c = u8(t.data[i]);
+        if c == 60 || c == 40 { depth = depth + 1; }
+        else if c == 62 || c == 41 { if depth > 0 { depth = depth - 1; }; }
+        else if c == 44 && depth == 0 { comma = i32(i); break; };
+    };
+    if comma < 0 { return emptyv(); };
+    return trimv(libAether::v0::str::slice(t, usize(comma) + 1, en));
+};
+
+libAether::v0::str::StrView ae_last_segment(libAether::v0::str::StrView t) {
+    libAether::v0::str::StrView x = trimv(t);
+    usize start = 0;
+    for (usize i = 0; i + 1 < x.length; i = i + 1) {
+        if u8(x.data[i]) == 58 && u8(x.data[i + 1]) == 58 { start = i + 2; };
+    };
+    return trimv(libAether::v0::str::slice(x, start, x.length));
+};
+
+u32 ae_sym_by_cname(Generator* g, libAether::v0::str::StrView cn) {
+    for (usize i = 0; i < g->sym_len; i = i + 1) {
+        if libAether::v0::str::eq(g->syms[i].cname, cn) { return u32(i + 1); };
+    };
+    return 0;
+};
+
+void ae_emit_result_op(Generator* g, Env* e, u32 id) {
+    ast::AstNode* n = ast::ast_get(*g->unit, id);
+    if n == null { oc(g, "0"); return; };
+    bool is_try = eqc(n->text, "?");
+    oc(g, "({ __typeof__(");
+    emit_expr(g, e, n->first_child);
+    oc(g, ") __v = ");
+    emit_expr(g, e, n->first_child);
+    oc(g, "; ");
+    if is_try && n->payload == 1 {
+        oc(g, "__v.val; })");
+        return;
+    };
+    oc(g, "if (__v.tag == 1) { ");
+    u32 cb = n->first_child;
+    ast::AstNode* on = ast::ast_get(*g->unit, cb);
+    if on != null { cb = on->next_sibling; } else { cb = 0; };
+    while cb != 0 {
+        ast::AstNode* cn = ast::ast_get(*g->unit, cb);
+        let emitted_cb = false;
+        if cn != null && cn->kind == ast::NodeKind::Lambda {
+            LambdaInfo* lci = lambda_info(g, e, cb);
+            if lci != null && lci->has_caps {
+                oc(g, "{ __typeof__(");
+                emit_expr(g, e, cb);
+                oc(g, ") __cb = ");
+                emit_expr(g, e, cb);
+                oc(g, "; __cb.fn(&__cb, &__v.err); } ");
+                emitted_cb = true;
+            };
+        };
+        if !emitted_cb {
+            oc(g, "(");
+            if cn != null && (cn->kind == ast::NodeKind::Ident || cn->kind == ast::NodeKind::Path) {
+                u32 cfi = find_qualified(g, cn->text, e->scope, mask_fn());
+                if cfi != 0 { ov(g, sym_at(g, cfi)->cname); emitted_cb = true; };
+            };
+            if !emitted_cb { emit_expr(g, e, cb); };
+            oc(g, ")(&__v.err); ");
+        };
+        if cn == null { break; };
+        cb = cn->next_sibling;
+    };
+    if !is_try {
+        g->safe_used = true;
+        oc(g, "catpp_safe_trap(");
+        if g->cur_fn_name.length > 0 { emit_c_string(g, g->cur_fn_name); } else { oc(g, "\"main\""); };
+        oc(g, ", ");
+        if n->text2.length > 0 { emit_string_literal(g, n->text2); } else { oc(g, "\"Result is Error\""); };
+        oc(g, "); ");
+    } else {
+        libAether::v0::str::StrView tgt = trimv(n->text2);
+        if tgt.length == 0 { tgt = ae_result_err_text(e->cur_ret); };
+        libAether::v0::str::StrView wt = ae_last_segment(tgt);
+        u32 conv = 0;
+        for (usize si = 0; si < g->sym_len; si = si + 1) {
+            Sym* fs = &g->syms[si];
+            if fs->kind != SymKind::Method && fs->kind != SymKind::Fn { continue; };
+            if !text::sv_starts_with_cstr(fs->name, "operator@") { continue; };
+            libAether::v0::str::StrView ft = ae_last_segment(libAether::v0::str::slice(fs->name, 9, fs->name.length));
+            if libAether::v0::str::eq(ft, wt) { conv = u32(si + 1); break; };
+        };
+        if e->cur_ret_c.length > 0 {
+            oc(g, "return (");
+            ov(g, e->cur_ret_c);
+            oc(g, "){ .tag = 1, .err = ");
+            if conv != 0 {
+                ov(g, sym_at(g, conv)->cname);
+                oc(g, "(&__v.err)");
+            } else {
+                oc(g, "__v.err");
+            };
+            oc(g, " }; ");
+        } else {
+            aerr(g, id, "Result return type for error propagation is not available in AetherC");
+        };
+    };
+    oc(g, "} __v.val; })");
+};
+
+void emit_expr_raw(Generator* g, Env* e, u32 id) {
+    ast::AstNode* n = null;
+    if (id != 0 && usize(id) <= g->unit->len) { n = &g->unit->nodes[usize(id - 1)]; };
+    if n == null { oc(g, "0"); return; };
+    // Comptime-folded call: the comptime pass stored the value in the node.
+    if n->kind == ast::NodeKind::Call && ast::folded_is_int(n->folded) {
+        emit_int_lit(g, ast::folded_get_int(n->folded));
+        return;
+    };
+    if n->kind == ast::NodeKind::Call && ast::folded_is_float(n->folded) {
+        emit_float_lit(g, ast::folded_get_float(n->folded));
+        return;
+    };
+    if n->kind == ast::NodeKind::Call && ast::folded_is_str(n->folded) {
+        emit_c_string(g, ast::folded_get_str(n->folded));
+        return;
+    };
+    // Comptime side-effect call (void): already ran at compile time.
+    if n->kind == ast::NodeKind::Call && n->flags.folded_void {
+        oc(g, "((void)0)");
+        return;
+    };
+    if n->kind == ast::NodeKind::Ident { emit_ident_expr(g, e, n); return; };
+    if n->kind == ast::NodeKind::Path { emit_path_expr(g, e, n); return; };
+    if n->kind == ast::NodeKind::IntLit {
+        if n->payload > 2147483647 {
+            ov(g, n->text);
+            oc(g, "ULL");
+        } else {
+            ov(g, n->text);
+        };
+        return;
+    };
+    if n->kind == ast::NodeKind::FloatLit { ov(g, n->text); return; };
+    if n->kind == ast::NodeKind::StringLit { emit_string_literal(g, n->text2); return; };
+    if n->kind == ast::NodeKind::CharLit {
+        oc(g, "((char)");
+        ou(g, n->payload);
+        oc(g, ")");
+        return;
+    };
+    if n->kind == ast::NodeKind::BoolLit {
+        if n->payload != 0 { oc(g, "true"); } else { oc(g, "false"); };
+        return;
+    };
+    if n->kind == ast::NodeKind::NullLit { oc(g, "NULL"); return; };
+    if n->kind == ast::NodeKind::This { oc(g, "self"); return; };
+    if n->kind == ast::NodeKind::Binary {
+        libAether::v0::str::StrView bop = trimv(n->text);
+        ast::AstNode* l = null;
+        if (n->first_child != 0 && usize(n->first_child) <= g->unit->len) { l = &g->unit->nodes[usize(n->first_child - 1)]; };
+        u32 r_id = 0;
+        if l != null { r_id = l->next_sibling; };
+        ast::AstNode* r = null;
+        if (r_id != 0 && usize(r_id) <= g->unit->len) { r = &g->unit->nodes[usize(r_id - 1)]; };
+        // Fold pure untyped integer literal expressions to keep output C small.
+        if l != null && r != null && l->kind == ast::NodeKind::IntLit && r->kind == ast::NodeKind::IntLit && l->text2.length == 0 && r->text2.length == 0 {
+            i64 a = 0;
+            i64 b = 0;
+            let ok = ae_lit_value(g, n->first_child, a) && ae_lit_value(g, r_id, b);
+            libAether::v0::str::StrView fop = bop;
+            i64 fv = 0;
+            let is_bool = false;
+            if ok {
+                if eqc(fop, "==") { is_bool = true; if a == b { fv = 1; } else { fv = 0; }; }
+                else if eqc(fop, "!=") { is_bool = true; if a != b { fv = 1; } else { fv = 0; }; }
+                else if eqc(fop, "<") { is_bool = true; if a < b { fv = 1; } else { fv = 0; }; }
+                else if eqc(fop, "<=") { is_bool = true; if a <= b { fv = 1; } else { fv = 0; }; }
+                else if eqc(fop, ">") { is_bool = true; if a > b { fv = 1; } else { fv = 0; }; }
+                else if eqc(fop, ">=") { is_bool = true; if a >= b { fv = 1; } else { fv = 0; }; }
+                else if eqc(fop, "+") { if a <= 9223372036854775807 - b { fv = a + b; } else { ok = false; }; }
+                else if eqc(fop, "-") { if a >= b { fv = a - b; } else { ok = false; }; }
+                else if eqc(fop, "*") { if a == 0 || b == 0 { fv = 0; } else if a <= 9223372036854775807 / b { fv = a * b; } else { ok = false; }; }
+                else if eqc(fop, "/") { if b != 0 { fv = a / b; } else { ok = false; }; }
+                else if eqc(fop, "%") { if b != 0 { fv = a % b; } else { ok = false; }; }
+                else { ok = false; };
+            };
+            if ok {
+                if is_bool {
+                    if fv != 0 { oc(g, "true"); } else { oc(g, "false"); };
+                } else {
+                    ou(g, u64(fv));
+                };
+                return;
+            };
+        };
+        if (eqc(n->text, "==") || eqc(n->text, "!=")) && l != null && r != null {
+            u32 esl = es_operand_sym(g, e, n->first_child);
+            u32 esr = es_operand_sym(g, e, r_id);
+            if esl != 0 && esl == esr {
+                Sym* ess = sym_at(g, esl);
+                if n->payload == 1 {
+                    oc(g, "((");
+                    emit_expr(g, e, n->first_child);
+                    oc(g, ").tag ");
+                    ov(g, n->text);
+                    oc(g, " (");
+                    emit_expr(g, e, r_id);
+                    oc(g, ").tag)");
+                } else {
+                    oc(g, "({ ");
+                    ov(g, ess->cname);
+                    oc(g, " __el = (");
+                    emit_expr(g, e, n->first_child);
+                    oc(g, "); ");
+                    ov(g, ess->cname);
+                    oc(g, " __er = (");
+                    emit_expr(g, e, r_id);
+                    oc(g, "); memcmp(&__el, &__er, sizeof(");
+                    ov(g, ess->cname);
+                    oc(g, ")) ");
+                    if eqc(n->text, "==") { oc(g, "== 0"); } else { oc(g, "!= 0"); };
+                    oc(g, "; })");
+                };
+                return;
+            };
+            let lnull = l->kind == ast::NodeKind::NullLit;
+            let rnull = r->kind == ast::NodeKind::NullLit;
+            if lnull != rnull {
+                u32 other = n->first_child;
+                if lnull { other = r_id; };
+                libAether::v0::str::StrView oct = simple_expr_ctype(g, e, other);
+                if is_bm_ctype(oct) {
+                    oc(g, "((");
+                    emit_expr(g, e, other);
+                    oc(g, ").fn ");
+                    ov(g, n->text);
+                    oc(g, " NULL)");
+                    return;
+                };
+            };
+        };
+        let is_cmp = eqc(bop, "==") || eqc(bop, "!=") || eqc(bop, "<") || eqc(bop, "<=") || eqc(bop, ">") || eqc(bop, ">=");
+        let is_arith = eqc(bop, "+") || eqc(bop, "-") || eqc(bop, "*") || eqc(bop, "/") || eqc(bop, "%") || eqc(bop, "&") || eqc(bop, "|") || eqc(bop, "^") || eqc(bop, "<<") || eqc(bop, ">>");
+        if is_cmp || is_arith {
+            bool ll = l != null && ae_untyped_int_expr(g, n->first_child);
+            bool rl = r != null && ae_untyped_int_expr(g, r_id);
+            libAether::v0::str::StrView lct = emptyv();
+            libAether::v0::str::StrView rct = emptyv();
+            if l != null && !ll { lct = ae_expr_ctype_quiet(g, e, n->first_child); };
+            if r != null && !rl { rct = ae_expr_ctype_quiet(g, e, r_id); };
+            libAether::v0::str::StrView cast_l = emptyv();
+            libAether::v0::str::StrView cast_r = emptyv();
+            if ll && !rl && rct.length > 0 {
+                i32 bits = 0;
+                bool sg = false;
+                if c_int_info(strip_const_c(rct), bits, sg) && bits <= 16 && ae_lit_fits_ctype(g, n->first_child, rct) { cast_l = rct; };
+            };
+            if rl && !ll && lct.length > 0 {
+                i32 bits = 0;
+                bool sg = false;
+                if c_int_info(strip_const_c(lct), bits, sg) && bits <= 16 && ae_lit_fits_ctype(g, r_id, lct) { cast_r = lct; };
+            };
+            libAether::v0::str::StrView res_t = emptyv();
+            if is_arith {
+                res_t = ae_binary_result_ctype(g, e, n->first_child, r_id, bop);
+            };
+            let wrap_res = false;
+            if is_arith && res_t.length > 0 {
+                i32 rbits = 0;
+                bool rsg = false;
+                if c_int_info(strip_const_c(res_t), rbits, rsg) && rbits <= 16 { wrap_res = true; };
+            };
+            if is_arith && ae_emit_checked_binary(g, e, n, bop, res_t) { return; };
+            if wrap_res { oc(g, "(("); ov(g, res_t); oc(g, ")("); };
+            oc(g, "(");
+            if cast_l.length > 0 { oc(g, "(("); ov(g, cast_l); oc(g, ")("); emit_expr(g, e, n->first_child); oc(g, "))"); }
+            else { emit_expr(g, e, n->first_child); };
+            oc(g, " ");
+            ov(g, bop);
+            oc(g, " ");
+            if l != null {
+                if cast_r.length > 0 { oc(g, "(("); ov(g, cast_r); oc(g, ")("); emit_expr(g, e, l->next_sibling); oc(g, "))"); }
+                else { emit_expr(g, e, l->next_sibling); };
+            };
+            oc(g, ")");
+            if wrap_res { oc(g, "))"); };
+            return;
+        };
+        oc(g, "(");
+        emit_expr(g, e, n->first_child);
+        oc(g, " ");
+        ov(g, n->text);
+        oc(g, " ");
+        if l != null { emit_expr(g, e, l->next_sibling); };
+        oc(g, ")");
+        return;
+    };
+    if n->kind == ast::NodeKind::Unary {
+        if eqc(n->text, "?") { ae_emit_result_op(g, e, id); return; };
+        if eqc(n->text, "!") && n->payload == 2 { ae_emit_result_op(g, e, id); return; };
+        if eqc(n->text, "&") {
+            ast::AstNode* o = null;
+            if (n->first_child != 0 && usize(n->first_child) <= g->unit->len) { o = &g->unit->nodes[usize(n->first_child - 1)]; };
+                if o != null && o->kind == ast::NodeKind::GenericExpr {
+                u32 base_id = o->first_child;
+                ast::AstNode* base = null;
+                if (base_id != 0 && usize(base_id) <= g->unit->len) { base = &g->unit->nodes[usize(base_id - 1)]; };
+                if base != null {
+                    libAether::v0::str::StrView* gtargs = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(*g->arena, 64);
+                    usize gnt = 0;
+                    u32 gtch = base->next_sibling;
+                    text::TextBuf gtb = new_tb();
+                    while gtch != 0 {
+                        ast::AstNode* ta = null;
+                        if (gtch != 0 && usize(gtch) <= g->unit->len) { ta = &g->unit->nodes[usize(gtch - 1)]; };
+                        if ta == null { break; };
+                        if ta->kind == ast::NodeKind::TypeArg && gtargs != null {
+                            if gnt > 0 { text::tb_str(*g->arena, gtb, ", "); };
+                            text::tb_view_add(*g->arena, gtb, trimv(ta->text));
+                            if gnt < 64 { gtargs[gnt] = trimv(ta->text); };
+                            gnt = gnt + 1;
+                        };
+                        gtch = ta->next_sibling;
+                    };
+                    u32 ss = 0;
+                    libAether::v0::str::StrView mname = emptyv();
+                    let bound = false;
+                    u32 recv_base = 0;
+                    if base->kind == ast::NodeKind::Member {
+                        bound = true;
+                        recv_base = base->first_child;
+                        ss = expr_value_type_sym(g, e, recv_base);
+                        mname = base->text;
+                    } else if base->kind == ast::NodeKind::Path || base->kind == ast::NodeKind::Ident {
+                        libAether::v0::str::StrView tpath = trimv(base->text);
+                        i32 sep = -1;
+                        i32 adepth = 0;
+                        for (usize si = 0; si + 1 < tpath.length; si = si + 1) {
+                            u8 cc = u8(tpath.data[si]);
+                            if cc == 60 { adepth = adepth + 1; };
+                            if cc == 62 { adepth = adepth - 1; };
+                            if cc == 58 && u8(tpath.data[si + 1]) == 58 && adepth == 0 { sep = i32(si); };
+                        };
+                        if sep >= 0 {
+                            libAether::v0::str::StrView tpref = trimv(libAether::v0::str::slice(tpath, 0, usize(sep)));
+                            mname = trimv(libAether::v0::str::slice(tpath, usize(sep) + 2, tpath.length));
+                            ss = resolve_type_text(g, tpref, e->scope, base_id);
+                        };
+                    };
+                    if ss != 0 && sym_at(g, ss) != null && sym_at(g, ss)->kind == SymKind::StructT && mname.length > 0 && gnt > 0 {
+                        u32 m = select_generic_mptr_candidate(g, e, ss, mname, gtargs, gnt, g->expected_mptr, id);
+                        if m != 0 {
+                            libAether::v0::str::StrView gtt = text::tb_view(gtb);
+                            u32 inst = instantiate_generic_fn(g, m, ss, gtt, id, e->scope);
+                            if inst != 0 { m = inst; };
+                            Sym* ms = sym_at(g, m);
+                            if bound {
+                                libAether::v0::str::StrView bm = ms_mptr_ctype(g, ms, true, emptyv());
+                                libAether::v0::str::StrView mfn = mptr_mfn_for_ctype(g, bm);
+                                oc(g, "((");
+                                ov(g, bm);
+                                oc(g, "){ .fn = ((");
+                                ov(g, mfn);
+                                oc(g, ")(&");
+                                ov(g, ms->cname);
+                                oc(g, ")), .obj = (void*)(");
+                                emit_receiver(g, e, recv_base, false);
+                                oc(g, ") })");
+                            } else {
+                                libAether::v0::str::StrView uc = ms_mptr_ctype(g, ms, false, sym_at(g, ss)->cname);
+                                oc(g, "((");
+                                ov(g, uc);
+                                oc(g, ")(&");
+                                ov(g, ms->cname);
+                                oc(g, "))");
+                            };
+                            return;
+                        };
+                    };
+                };
+                aerr(g, id, "unknown generic member pointer in AetherC");
+                oc(g, "0");
+                return;
+            };
+            if o != null && (o->kind == ast::NodeKind::Ident || o->kind == ast::NodeKind::Path) {
+                u32 fni = find_qualified(g, o->text, e->scope, mask_fn());
+            if fni != 0 {
+                    if has_template_flag(sym_at(g, fni)->flags) {
+                        // Prefer a non-generic overload for `&name`.
+                        libAether::v0::str::StrView fqual = sym_at(g, fni)->qual;
+                        u32 pick = 0;
+                        for (usize si = 0; si < g->sym_len; si = si + 1) {
+                            Sym* s2 = &g->syms[si];
+                            if s2->kind == SymKind::Fn && !has_template_flag(s2->flags) && libAether::v0::str::eq(s2->qual, fqual) {
+                                if pick == 0 { pick = u32(si + 1); };
+                            };
+                        };
+                        if pick != 0 { fni = pick; };
+                    };
+                    libAether::v0::str::StrView ft = fnptr_of_sym(g, fni);
+                    if ft.length > 0 {
+                        oc(g, "((");
+                        ov(g, ft);
+                        oc(g, "*)(&");
+                        ov(g, sym_at(g, fni)->cname);
+                        oc(g, "))");
+                    } else {
+                        oc(g, "(&");
+                        ov(g, sym_at(g, fni)->cname);
+                        oc(g, ")");
+                    };
+                    return;
+                };
+            };
+            if o != null && o->kind == ast::NodeKind::Member {
+                u32 base_id = o->first_child;
+                u32 ss = expr_value_type_sym(g, e, base_id);
+                if ss != 0 && sym_at(g, ss)->kind == SymKind::StructT {
+                    u32 m = find_method(g, ss, o->text);
+                    if m != 0 {
+                        Sym* ms = sym_at(g, m);
+                        libAether::v0::str::StrView bm = ms_mptr_ctype(g, ms, true, emptyv());
+                        libAether::v0::str::StrView mfn = mptr_mfn_for_ctype(g, bm);
+                        oc(g, "((");
+                        ov(g, bm);
+                        oc(g, "){ .fn = ((");
+                        ov(g, mfn);
+                        oc(g, ")(&");
+                        ov(g, ms->cname);
+                        oc(g, ")), .obj = (void*)(");
+                        emit_receiver(g, e, base_id, o->payload == 1);
+                        oc(g, ") })");
+                        return;
+                    };
+                };
+            };
+            if o != null && (o->kind == ast::NodeKind::Ident || o->kind == ast::NodeKind::Path) {
+                libAether::v0::str::StrView tpath = trimv(o->text);
+                i32 sep2 = -1;
+                i32 adepth2 = 0;
+                for (usize i = 0; i + 1 < tpath.length; i = i + 1) {
+                    u8 cc = u8(tpath.data[i]);
+                    if cc == 60 { adepth2 = adepth2 + 1; };
+                    if cc == 62 { adepth2 = adepth2 - 1; };
+                    if cc == 58 && u8(tpath.data[i + 1]) == 58 && adepth2 == 0 { sep2 = i32(i); };
+                };
+                if sep2 >= 0 {
+                    libAether::v0::str::StrView tpref = trimv(libAether::v0::str::slice(tpath, 0, usize(sep2)));
+                    libAether::v0::str::StrView tname = trimv(libAether::v0::str::slice(tpath, usize(sep2) + 2, tpath.length));
+                    u32 ss = resolve_type_text(g, tpref, e->scope, id);
+                    if ss != 0 && sym_at(g, ss)->kind == SymKind::StructT {
+                        u32 m = find_method(g, ss, tname);
+                        if m != 0 {
+                            Sym* ms = sym_at(g, m);
+                            libAether::v0::str::StrView uc = ms_mptr_ctype(g, ms, false, sym_at(g, ss)->cname);
+                            oc(g, "((");
+                            ov(g, uc);
+                            oc(g, ")(&");
+                            ov(g, ms->cname);
+                            oc(g, "))");
+                            return;
+                        };
+                    };
+                };
+            };
+            if o != null && o->kind == ast::NodeKind::Ident {
+                i32 li = find_local(e, o->text);
+                if li >= 0 {
+                    Local l = e->locals[usize(li)];
+                    if l.is_ref { ov(g, loc_cexpr(l)); return; };
+                };
+            };
+            if expr_is_ref(g, e, n->first_child) {
+                emit_expr_raw(g, e, n->first_child);
+                return;
+            };
+            oc(g, "(&(");
+            emit_expr(g, e, n->first_child);
+            oc(g, "))");
+            return;
+        };
+        if eqc(n->text, "*") {
+            oc(g, "(*");
+            emit_expr(g, e, n->first_child);
+            oc(g, ")");
+            return;
+        };
+        libAether::v0::str::StrView utop = trimv(n->text);
+        if eqc(utop, "-") {
+            ast::AstNode* ui = null;
+            if (n->first_child != 0 && usize(n->first_child) <= g->unit->len) { ui = &g->unit->nodes[usize(n->first_child - 1)]; };
+            bool minint = false;
+            if ui != null && ui->kind == ast::NodeKind::Cast {
+                u32 uci = ui->first_child;
+                while uci != 0 {
+                    ast::AstNode* ucn = null;
+                    if (uci != 0 && usize(uci) <= g->unit->len) { ucn = &g->unit->nodes[usize(uci - 1)]; };
+                    if ucn == null { break; };
+                    if ucn->kind == ast::NodeKind::IntLit && ucn->payload == 2147483648 { minint = true; };
+                    uci = ucn->next_sibling;
+                };
+            } else if ui != null && ui->kind == ast::NodeKind::IntLit && ui->payload == 2147483648 { minint = true; };
+            if minint {
+                libAether::v0::str::StrView imct = strip_const_c(ae_expr_ctype_quiet(g, e, n->first_child));
+                if eqc(imct, "int32_t") { oc(g, "(-2147483647 - 1)"); return; };
+            };
+        };
+        if eqc(utop, "-") || eqc(utop, "~") || eqc(utop, "+") {
+            if !ae_untyped_int_expr(g, n->first_child) {
+                libAether::v0::str::StrView uct = ae_expr_ctype_quiet(g, e, n->first_child);
+                i32 ubits = 0;
+                bool usg = false;
+                if c_int_info(strip_const_c(uct), ubits, usg) && ubits <= 16 {
+                    oc(g, "((");
+                    ov(g, uct);
+                    oc(g, ")(");
+                    ov(g, n->text);
+                    oc(g, "(");
+                    emit_expr(g, e, n->first_child);
+                    oc(g, ")))");
+                    return;
+                };
+            };
+        };
+        oc(g, "(");
+        ov(g, n->text);
+        oc(g, "(");
+        emit_expr(g, e, n->first_child);
+        oc(g, "))");
+        return;
+    };
+    if n->kind == ast::NodeKind::Assign {
+        ast::AstNode* left = null;
+        if (n->first_child != 0 && usize(n->first_child) <= g->unit->len) { left = &g->unit->nodes[usize(n->first_child - 1)]; };
+        u32 r_id0 = 0;
+        if left != null { r_id0 = left->next_sibling; };
+        if left != null && r_id0 != 0 && eqc(n->text, "=") && left->kind == ast::NodeKind::Member && left->payload == 0 && expr_is_var(g, e, left->first_child) && !eqc(left->text, "id") {
+            oc(g, "({ catpp_var_set((");
+            emit_expr(g, e, left->first_child);
+            oc(g, ").id, ");
+            emit_string_literal(g, left->text);
+            oc(g, ", ");
+            if expr_is_var(g, e, r_id0) { emit_expr(g, e, r_id0); oc(g, ".id"); }
+            else { emit_var_box_from_expr(g, e, r_id0); };
+            oc(g, "); ");
+            emit_expr(g, e, r_id0);
+            oc(g, "; })");
+            return;
+        };
+        if left != null && r_id0 != 0 && eqc(n->text, "=") && left->kind == ast::NodeKind::Index && expr_is_var(g, e, left->first_child) {
+            ast::AstNode* ib = null;
+            if (left->first_child != 0 && usize(left->first_child) <= g->unit->len) { ib = &g->unit->nodes[usize(left->first_child - 1)]; };
+            oc(g, "({ catpp_var_set((");
+            emit_expr(g, e, left->first_child);
+            oc(g, ").id, ");
+            emit_expr(g, e, ib->next_sibling);
+            oc(g, ", ");
+            if expr_is_var(g, e, r_id0) { emit_expr(g, e, r_id0); oc(g, ".id"); }
+            else { emit_var_box_from_expr(g, e, r_id0); };
+            oc(g, "); ");
+            emit_expr(g, e, r_id0);
+            oc(g, "; })");
+            return;
+        };
+        if left != null && r_id0 != 0 && eqc(n->text, "=") && expr_is_var(g, e, n->first_child) {
+            u32 ls = expr_value_type_sym(g, e, n->first_child);
+            libAether::v0::str::StrView lct = sym_at(g, ls)->cname;
+            if expr_is_var(g, e, r_id0) {
+                oc(g, "({ ");
+                ov(g, lct);
+                oc(g, "* __l = &(");
+                if left->kind == ast::NodeKind::Ident {
+                    i32 li0 = find_local(e, left->text);
+                    if li0 >= 0 && e->locals[usize(li0)].is_ref { oc(g, "(*"); emit_expr(g, e, n->first_child); oc(g, ")"); }
+                    else { emit_expr(g, e, n->first_child); };
+                } else { emit_expr(g, e, n->first_child); };
+                oc(g, "); __l->id = (");
+                emit_expr(g, e, r_id0);
+                oc(g, ").id; ");
+                ast::AstNode* rn0 = null;
+                if (r_id0 != 0 && usize(r_id0) <= g->unit->len) { rn0 = &g->unit->nodes[usize(r_id0 - 1)]; };
+                if rn0 != null && (rn0->kind == ast::NodeKind::Ident || rn0->kind == ast::NodeKind::Path) {
+                    emit_expr(g, e, r_id0);
+                    oc(g, ".id = 0; ");
+                };
+                oc(g, "*__l; })");
+                return;
+            } else {
+                oc(g, "({ ");
+                ov(g, lct);
+                oc(g, " __t; __t.id = ");
+                emit_var_box_from_expr(g, e, r_id0);
+                oc(g, "; ");
+                emit_expr(g, e, n->first_child);
+                oc(g, ".id = __t.id; __t; })");
+                return;
+            };
+        };
+        if left != null && r_id0 != 0 && eqc(n->text, "=") && expr_is_var(g, e, r_id0) {
+            libAether::v0::str::StrView lct0 = infer_ctype(g, e, n->first_child);
+            oc(g, "({ ");
+            ov(g, lct0);
+            oc(g, " __t = ");
+            emit_var_unwrap_expr(g, e, r_id0, lct0, var_tcode_from_ctype(g, trimv(lct0)));
+            oc(g, "; ");
+            emit_expr(g, e, n->first_child);
+            oc(g, " = __t; __t; })");
+            return;
+        };
+        if left != null && left->kind == ast::NodeKind::Ident {
+            i32 li = find_local(e, left->text);
+            if li >= 0 {
+                Local l = e->locals[usize(li)];
+                if l.is_ref {
+                    oc(g, "(*");
+                    ov(g, loc_cexpr(l));
+                    oc(g, ")");
+                } else {
+                    emit_expr(g, e, n->first_child);
+                };
+            } else {
+                emit_expr(g, e, n->first_child);
+            };
+        } else {
+            emit_expr(g, e, n->first_child);
+        };
+        oc(g, " ");
+        ov(g, n->text);
+        oc(g, " ");
+        if left != null {
+            ast::AstNode* rnode = null;
+            if (left->next_sibling != 0 && usize(left->next_sibling) <= g->unit->len) { rnode = &g->unit->nodes[usize(left->next_sibling - 1)]; };
+            let done_null = false;
+            if rnode != null && rnode->kind == ast::NodeKind::NullLit && left->kind == ast::NodeKind::Ident {
+                i32 li2 = find_local(e, left->text);
+                if li2 >= 0 && is_bm_ctype(e->locals[usize(li2)].ctype) {
+                    oc(g, "((");
+                    ov(g, e->locals[usize(li2)].ctype);
+                    oc(g, "){0})");
+                    done_null = true;
+                };
+            };
+            if !done_null { emit_expr(g, e, left->next_sibling); };
+        };
+        return;
+    };
+    if n->kind == ast::NodeKind::ArrowCall {
+        emit_arrow_call(g, e, id);
+        return;
+    };
+    if n->kind == ast::NodeKind::Call {
+        emit_call(g, e, id, n->first_child);
+        return;
+    };
+    if n->kind == ast::NodeKind::Member { emit_member(g, e, n); return; };
+    if n->kind == ast::NodeKind::Index {
+        ast::AstNode* base = null;
+        if (n->first_child != 0 && usize(n->first_child) <= g->unit->len) { base = &g->unit->nodes[usize(n->first_child - 1)]; };
+        if base != null && base->next_sibling != 0 && expr_is_var(g, e, n->first_child) {
+            u32 vs = expr_value_type_sym(g, e, n->first_child);
+            oc(g, "((");
+            ov(g, sym_at(g, vs)->cname);
+            oc(g, "){ .id = catpp_var_get((");
+            emit_expr(g, e, n->first_child);
+            oc(g, ").id, ");
+            emit_expr(g, e, base->next_sibling);
+            oc(g, ") })");
+            return;
+        };
+        let as_arr = false;
+        if base != null && base->kind == ast::NodeKind::Ident {
+            i32 li = find_local(e, base->text);
+            if li >= 0 {
+                Local l = e->locals[usize(li)];
+                if l.is_arr { as_arr = true; };
+            };
+        };
+        if as_arr {
+            oc(g, "(");
+            ov(g, base->text);
+            oc(g, ").data[");
+            emit_expr(g, e, base->next_sibling);
+            oc(g, "]");
+            return;
+        };
+        emit_expr(g, e, n->first_child);
+        oc(g, "[");
+        if base != null { emit_expr(g, e, base->next_sibling); };
+        oc(g, "]");
+        return;
+    };
+    if n->kind == ast::NodeKind::Cast {
+        ast::AstNode* ty = null;
+        if (n->first_child != 0 && usize(n->first_child) <= g->unit->len) { ty = &g->unit->nodes[usize(n->first_child - 1)]; };
+        oc(g, "((");
+        if ty != null { ov(g, ctype_of(g, ty->text, e->scope, n->first_child)); };
+        oc(g, ")(");
+        if ty != null { emit_expr(g, e, ty->next_sibling); };
+        oc(g, "))");
+        return;
+    };
+    if n->kind == ast::NodeKind::StructInit { emit_struct_init(g, e, id); return; };
+    if n->kind == ast::NodeKind::ArrayInit {
+        libAether::v0::str::StrView elem = sv("void");
+        if n->first_child != 0 { elem = infer_ctype(g, e, n->first_child); };
+        libAether::v0::str::StrView an = arr_typedef(g, elem);
+        oc(g, "((");
+        ov(g, an);
+        oc(g, "){ .data = ");
+        if n->first_child == 0 {
+            oc(g, "NULL");
+        } else {
+            oc(g, "(");
+            ov(g, elem);
+            oc(g, "[]){");
+            let first = true;
+            u32 ch = n->first_child;
+            while ch != 0 {
+                ast::AstNode* c = null;
+                if (ch != 0 && usize(ch) <= g->unit->len) { c = &g->unit->nodes[usize(ch - 1)]; };
+                if c == null { break; };
+                if !first { oc(g, ", "); };
+                first = false;
+                emit_expr(g, e, ch);
+                ch = c->next_sibling;
+            };
+            oc(g, "}");
+        };
+        u32 ncount = 0;
+        u32 cc = n->first_child;
+        while cc != 0 {
+            ast::AstNode* c2 = null;
+            if (cc != 0 && usize(cc) <= g->unit->len) { c2 = &g->unit->nodes[usize(cc - 1)]; };
+            if c2 == null { break; };
+            ncount = ncount + 1;
+            cc = c2->next_sibling;
+        };
+        oc(g, ", .length = ");
+        ou(g, u64(ncount));
+        oc(g, " })");
+        return;
+    };
+    if n->kind == ast::NodeKind::TupleInit {
+        text::TextBuf fb = new_tb();
+        text::TextBuf names = new_tb();
+        u32 ch = n->first_child;
+        u32 k = 0;
+        while ch != 0 {
+            ast::AstNode* c = null;
+            if (ch != 0 && usize(ch) <= g->unit->len) { c = &g->unit->nodes[usize(ch - 1)]; };
+            if c == null { break; };
+            if k > 0 { text::tb_str(*g->arena, fb, " "); };
+            text::tb_view_add(*g->arena, fb, infer_ctype(g, e, ch));
+            text::tb_str(*g->arena, fb, " f");
+            text::tb_u32(*g->arena, fb, k);
+            text::tb_str(*g->arena, fb, ";");
+            if k > 0 { text::tb_str(*g->arena, names, ", "); };
+            text::tb_str(*g->arena, names, ".f");
+            text::tb_u32(*g->arena, names, k);
+            text::tb_str(*g->arena, names, " = ");
+            ch = c->next_sibling;
+            k = k + 1;
+        };
+        libAether::v0::str::StrView tn = tup_typedef(g, text::tb_view(fb));
+        oc(g, "((");
+        ov(g, tn);
+        oc(g, "){ ");
+        u32 ch2 = n->first_child;
+        u32 k2 = 0;
+        while ch2 != 0 {
+            ast::AstNode* c = null;
+            if (ch2 != 0 && usize(ch2) <= g->unit->len) { c = &g->unit->nodes[usize(ch2 - 1)]; };
+            if c == null { break; };
+            if k2 > 0 { oc(g, ", "); };
+            oc(g, ".f");
+            ou(g, u64(k2));
+            oc(g, " = ");
+            emit_expr(g, e, ch2);
+            ch2 = c->next_sibling;
+            k2 = k2 + 1;
+        };
+        oc(g, " })");
+        return;
+    };
+    if n->kind == ast::NodeKind::Lambda {
+        emit_lambda_expr(g, e, id);
+        return;
+    };
+    if n->kind == ast::NodeKind::Error {
+        oc(g, "0");
+        return;
+    };
+    aerr(g, id, "unsupported expression in AetherC");
+    oc(g, "0");
+};
+
+// ---------------------------------------------------------------- contracts
+
+bool ae_fn_has_contract_end(Generator* g, u32 fn_node) {
+    ast::AstNode* fn = null;
+    if (fn_node != 0 && usize(fn_node) <= g->unit->len) { fn = &g->unit->nodes[usize(fn_node - 1)]; };
+    if fn == null { return false; };
+    u32 b0 = fn->first_child;
+    while b0 != 0 {
+        ast::AstNode* fb = null;
+        if (b0 != 0 && usize(b0) <= g->unit->len) { fb = &g->unit->nodes[usize(b0 - 1)]; };
+        if fb == null { break; };
+        if fb->kind == ast::NodeKind::Block {
+            u32 ch = fb->first_child;
+            while ch != 0 {
+                ast::AstNode* c = null;
+                if (ch != 0 && usize(ch) <= g->unit->len) { c = &g->unit->nodes[usize(ch - 1)]; };
+                if c == null { break; };
+                if c->kind == ast::NodeKind::Contract {
+                    u32 cc = c->first_child;
+                    while cc != 0 {
+                        ast::AstNode* b = null;
+                        if (cc != 0 && usize(cc) <= g->unit->len) { b = &g->unit->nodes[usize(cc - 1)]; };
+                        if b == null { break; };
+                        if b->kind == ast::NodeKind::Block && eqc(b->text, "end") { return true; };
+                        cc = b->next_sibling;
+                    };
+                } else if c->kind == ast::NodeKind::Block && c->flags.is_proof {
+                    u32 pc = c->first_child;
+                    while pc != 0 {
+                        ast::AstNode* pcn = null;
+                        if (pc != 0 && usize(pc) <= g->unit->len) { pcn = &g->unit->nodes[usize(pc - 1)]; };
+                        if pcn == null { break; };
+                        if pcn->kind == ast::NodeKind::Contract {
+                            u32 cc = pcn->first_child;
+                            while cc != 0 {
+                                ast::AstNode* b = null;
+                                if (cc != 0 && usize(cc) <= g->unit->len) { b = &g->unit->nodes[usize(cc - 1)]; };
+                                if b == null { break; };
+                                if b->kind == ast::NodeKind::Block && eqc(b->text, "end") { return true; };
+                                cc = b->next_sibling;
+                            };
+                        };
+                        pc = pcn->next_sibling;
+                    };
+                };
+                ch = c->next_sibling;
+            };
+        };
+        b0 = fb->next_sibling;
+    };
+    return false;
+};
+
+bool ae_contract_cond_node(ast::AstNode* n) {
+    if n == null { return false; };
+    ast::NodeKind k = n->kind;
+    if k == ast::NodeKind::Return { return true; };
+    if k == ast::NodeKind::Let || k == ast::NodeKind::Block || k == ast::NodeKind::If || k == ast::NodeKind::While || k == ast::NodeKind::For || k == ast::NodeKind::Switch || k == ast::NodeKind::Break || k == ast::NodeKind::Continue || k == ast::NodeKind::Label || k == ast::NodeKind::Goto || k == ast::NodeKind::Using || k == ast::NodeKind::Case || k == ast::NodeKind::DefaultCase || k == ast::NodeKind::Contract { return false; };
+    return true;
+};
+
+void ae_emit_contract_trap(Generator* g, libAether::v0::str::StrView cid, bool is_end, usize ind) {
+    oi(g, ind);
+    oc(g, "catpp_safe_trap(\"");
+    ov(g, g->cur_fn_name);
+    oc(g, "\", \"clause ");
+    ov(g, cid);
+    if is_end { oc(g, " (end) failed; function fault"); }
+    else { oc(g, " (start) failed; caller fault"); };
+    oc(g, "\");\n");
+};
+
+void ae_emit_clause_block(Generator* g, Env* e, u32 block_id, libAether::v0::str::StrView cid, bool is_end, usize ind, bool wrap) {
+    ast::AstNode* b = ast::ast_get(*g->unit, block_id);
+    if b == null { return; };
+    g->safe_used = true;
+    usize saved = e->len;
+    usize inner = ind;
+    if wrap {
+        oi(g, ind);
+        oc(g, "{\n");
+        inner = ind + 1;
+    };
+    oi(g, inner);
+    oc(g, "catpp_hard_safe_depth++;\n");
+    inner = inner + 1;
+    u32 ch = b->first_child;
+    while ch != 0 {
+        ast::AstNode* c = ast::ast_get(*g->unit, ch);
+        if c == null { break; };
+        u32 nx = c->next_sibling;
+        if ae_contract_cond_node(c) {
+            u32 eid = ch;
+            if c->kind == ast::NodeKind::Return {
+                eid = c->first_child;
+                if eid == 0 { ch = nx; continue; };
+            };
+            if g->release && eid != 0 {
+                ast::AstNode* en = ast::ast_get(*g->unit, eid);
+                if en != null && en->flags.contract_proven { ch = nx; continue; };
+            };
+            oi(g, inner);
+            oc(g, "if (!(");
+            emit_expr(g, e, eid);
+            oc(g, ")) {\n");
+            ae_emit_contract_trap(g, cid, is_end, inner + 1);
+            oi(g, inner);
+            oc(g, "}\n");
+        } else {
+            emit_stmt(g, e, ch, inner);
+        };
+        ch = nx;
+    };
+    inner = inner - 1;
+    oi(g, inner);
+    oc(g, "catpp_hard_safe_depth--;\n");
+    if wrap {
+        env_truncate(e, saved);
+        oi(g, ind);
+        oc(g, "}\n");
+    };
+};
+
+void ae_emit_contract_starts(Generator* g, Env* e, u32 fn_node, usize ind) {
+    ast::AstNode* fn = ast::ast_get(*g->unit, fn_node);
+    if fn == null { return; };
+    u32 b0 = fn->first_child;
+    while b0 != 0 {
+        ast::AstNode* fb = ast::ast_get(*g->unit, b0);
+        if fb == null { break; };
+        if fb->kind == ast::NodeKind::Block {
+            u32 ch = fb->first_child;
+            while ch != 0 {
+                ast::AstNode* c = ast::ast_get(*g->unit, ch);
+                if c == null { break; };
+                if c->kind == ast::NodeKind::Contract {
+                    u32 cc = c->first_child;
+                    while cc != 0 {
+                        ast::AstNode* b = ast::ast_get(*g->unit, cc);
+                        if b == null { break; };
+                        if b->kind == ast::NodeKind::Block && eqc(b->text, "start") { ae_emit_clause_block(g, e, cc, c->text, false, ind, false); };
+                        cc = b->next_sibling;
+                    };
+                } else if c->kind == ast::NodeKind::Block && c->flags.is_proof {
+                    u32 pc = c->first_child;
+                    while pc != 0 {
+                        ast::AstNode* pcn = ast::ast_get(*g->unit, pc);
+                        if pcn == null { break; };
+                        if pcn->kind == ast::NodeKind::Contract {
+                            u32 cc = pcn->first_child;
+                            while cc != 0 {
+                                ast::AstNode* b = ast::ast_get(*g->unit, cc);
+                                if b == null { break; };
+                                if b->kind == ast::NodeKind::Block && eqc(b->text, "start") { ae_emit_clause_block(g, e, cc, pcn->text, false, ind, false); };
+                                cc = b->next_sibling;
+                            };
+                        };
+                        pc = pcn->next_sibling;
+                    };
+                };
+                ch = c->next_sibling;
+            };
+        };
+        b0 = fb->next_sibling;
+    };
+};
+
+void ae_emit_contract_ends(Generator* g, Env* e, u32 fn_node, usize ind) {
+    ast::AstNode* fn = ast::ast_get(*g->unit, fn_node);
+    if fn == null { return; };
+    u32 b0 = fn->first_child;
+    while b0 != 0 {
+        ast::AstNode* fb = ast::ast_get(*g->unit, b0);
+        if fb == null { break; };
+        if fb->kind == ast::NodeKind::Block {
+            u32 ch = fb->first_child;
+            while ch != 0 {
+                ast::AstNode* c = ast::ast_get(*g->unit, ch);
+                if c == null { break; };
+                if c->kind == ast::NodeKind::Contract {
+                    u32 cc = c->first_child;
+                    while cc != 0 {
+                        ast::AstNode* b = ast::ast_get(*g->unit, cc);
+                        if b == null { break; };
+                        if b->kind == ast::NodeKind::Block && eqc(b->text, "end") { ae_emit_clause_block(g, e, cc, c->text, true, ind, true); };
+                        cc = b->next_sibling;
+                    };
+                } else if c->kind == ast::NodeKind::Block && c->flags.is_proof {
+                    u32 pc = c->first_child;
+                    while pc != 0 {
+                        ast::AstNode* pcn = ast::ast_get(*g->unit, pc);
+                        if pcn == null { break; };
+                        if pcn->kind == ast::NodeKind::Contract {
+                            u32 cc = pcn->first_child;
+                            while cc != 0 {
+                                ast::AstNode* b = ast::ast_get(*g->unit, cc);
+                                if b == null { break; };
+                                if b->kind == ast::NodeKind::Block && eqc(b->text, "end") { ae_emit_clause_block(g, e, cc, pcn->text, true, ind, true); };
+                                cc = b->next_sibling;
+                            };
+                        };
+                        pc = pcn->next_sibling;
+                    };
+                };
+                ch = c->next_sibling;
+            };
+        };
+        b0 = fb->next_sibling;
+    };
+};
+
+
+};

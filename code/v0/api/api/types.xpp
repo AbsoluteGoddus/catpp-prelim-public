@@ -1,0 +1,231 @@
+// Catpp v0 embedding API (module `catpp`).
+//
+// One Environment owns the capability policy and arena. Stages run in order:
+//   parse / parse_file -> load -> analyze -> run_comptime -> emit_c / run
+// A fresh Environment denies all file reads, extern("C") declarations and
+// calls to program symbols. Capabilities are added explicitly with
+// make_symbol_available<Symbol>() patterns. Limits stay in catpp::Limits.
+// Errors are values: diags are rendered text in CheckResult/EmitResult and
+// RunResult carries ok/code.
+
+// Catpp v0 api split: types.
+pub module catpp {
+    @static_root: true;
+
+pub struct Limits {
+        public:
+    u32 max_depth;
+    u64 max_steps;
+    u64 max_read_bytes;
+    u64 max_write_bytes;
+    u64 max_output;
+    u32 max_files;
+};
+
+// Safe default limits for embedded runs.
+pub Limits limits_default() {
+    Limits l;
+    l.max_depth = 256;
+    l.max_steps = 10000000u64;
+    l.max_read_bytes = 67108864u64;
+    l.max_write_bytes = 67108864u64;
+    l.max_output = 1048576u64;
+    l.max_files = 256u32;
+    return l;
+};
+
+// Wide limits used by the CLI. The depth cap stays finite.
+pub Limits limits_full() {
+    Limits l;
+    l.max_depth = 256;
+    l.max_steps = 0u64;
+    l.max_read_bytes = 0u64;
+    l.max_write_bytes = 0u64;
+    l.max_output = 0u64;
+    l.max_files = 4096u32;
+    return l;
+};
+
+pub struct Unit {
+        public:
+    ast::AstUnit unit;
+    token::TokenList tokens;
+    u32 fid;
+    c8* path;
+    diag::DiagList diags;
+    usize parent_unit;
+    // Level 1 cache and module dirty-set metadata. One source file is one module.
+    bool cache_hit;      // lex and parse were skipped by loading a parsed entry
+    bool dirty;          // module dirty set result
+    u32 dirty_reason;    // DIRTY_* bits
+    c8* cache_hash;      // 64 hex digit SHA-256 content hash
+    c8* cache_iface;     // 64 hex digit conservative interface hash
+    u64 cache_size;
+    u64 cache_mtime;
+};
+
+pub struct Program {
+        public:
+    libAether::v0::vec::Vec<Unit> units;
+    source::SourceManager sm;
+    diag::DiagList diags;
+    process::Program prog;
+    bool analyzed;
+    bool comptime_done;
+    bool main_read_failed;
+};
+
+pub struct Analysis {
+        public:
+    Program* prog;
+    bool ok;
+};
+
+pub struct Prepared {
+        public:
+    Program* prog;
+    bool ok;
+    text::TextBuf output;
+};
+
+pub struct EmitResult {
+        public:
+    bool ok;
+    libAether::v0::str::StrView c;
+    libAether::v0::str::StrView error;
+    diag::DiagList diags;
+    bool has_error;
+};
+
+pub struct EmitSplitResult {
+        public:
+    bool ok;
+    aetherc::SplitResult split;
+    libAether::v0::str::StrView error;
+    diag::DiagList diags;
+    bool has_error;
+};
+
+pub struct Value {
+        public:
+    bool ok;
+    bool is_float;
+    bool is_str;
+    i64 i;
+    f64 f;
+    libAether::v0::str::StrView s;
+};
+
+pub struct Binding {
+        public:
+    libAether::v0::str::StrView name;
+    Value value;
+};
+
+pub struct Bindings {
+        public:
+    Binding* items;
+    usize len;
+    usize cap;
+};
+
+pub struct EvalResult {
+        public:
+    bool ok;
+    bool has_error;
+    u32 code;
+    Value val;
+    libAether::v0::str::StrView output;
+    libAether::v0::str::StrView message;
+};
+
+pub struct Session {
+        public:
+    interp::Interp* ip;
+    Program* prog;
+    bool ready;
+    text::TextBuf output;
+    interp::Runtime rt;
+};
+
+pub struct CheckResult {
+        public:
+    bool ok;
+    libAether::v0::str::StrView rendered;
+    bool has_error;
+    diag::DiagList diags;
+};
+
+pub struct RunResult {
+        public:
+    bool ok;
+    i32 code;
+    libAether::v0::str::StrView output;
+    diag::DiagList diags;
+    bool has_error;
+};
+
+pub struct Args {
+        public:
+    i32 argc;
+    c8** argv;
+};
+
+pub Args args_none() {
+    return Args { .argc = 0, .argv = null };
+};
+
+pub Args args_make(i32 n, c8** v) {
+    return Args { .argc = n, .argv = v };
+};
+
+pub Value value_void() {
+    Value v;
+    v.ok = true;
+    v.is_float = false;
+    v.is_str = false;
+    v.i = 0;
+    v.f = 0.0;
+    v.s = libAether::v0::str::StrView { .data = "", .length = 0 };
+    return v;
+};
+
+pub Value value_int(i64 x) {
+    Value v = value_void();
+    v.i = x;
+    return v;
+};
+
+pub Value value_float(f64 x) {
+    Value v = value_void();
+    v.is_float = true;
+    v.f = x;
+    return v;
+};
+
+pub Value value_str(libAether::v0::str::StrView s) {
+    Value v = value_void();
+    v.is_str = true;
+    v.s = s;
+    return v;
+};
+
+interp::Value to_interp(Value v) {
+    if v.is_str { return interp::val_str(v.s); };
+    if v.is_float { return interp::val_float(v.f); };
+    return interp::val_int(v.i);
+};
+
+Value from_interp(interp::Value v) {
+    if interp::value_is_int(v) { return value_int(interp::value_i(v)); };
+    if interp::value_is_float(v) { return value_float(interp::value_f(v)); };
+    if interp::value_is_str(v) {
+        return value_str(libAether::v0::str::StrView { .data = interp::value_str_data(v), .length = interp::value_len(v) });
+    };
+    Value r = value_void();
+    r.ok = false;
+    return r;
+};
+
+
+};

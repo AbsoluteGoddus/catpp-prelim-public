@@ -1,0 +1,468 @@
+// Catpp v0 shared frontend: lexer.
+// Implicit module of this file: `lexer`.
+//
+// Lexing rules (v0):
+// - Source text is UTF-8 bytes. Identifiers are ASCII: [A-Za-z_][A-Za-z0-9_]*.
+// - Keywords are Ident tokens; the parser compares text.
+// - Whitespace, `//` line comments (including `///` and `//!` doc comments) and
+//   `/* ... */` block comments (not nested) are trivia attached as `leading`
+//   to the next token.
+// - Numbers are decimal digits (single quotes between digits are allowed as
+//   separators, like rXPP); `1.5` is a float literal. No hex.
+// - Strings: "..." with escapes \0 \' \" \\ \t \r \n. Char literals: 'x'.
+// - Bof is token 0 and Eof is the last token.
+// - Never loops without advancing; every bad byte becomes an Error token and
+//   a diagnostic (E1001..E1005).
+
+pub module lexer {
+    @static_root: true;
+
+struct Lexer {
+    source::SourceManager* sm;
+    libAether::v0::alloc::Arena* arena;
+    diag::DiagList* diags;
+    token::TokenList* out;
+    u8* data;
+    usize len;
+    usize pos;
+    u32 file;
+};
+
+bool is_digit(u8 c) {
+    return c >= 48 && c <= 57;
+};
+
+bool is_ident_start(u8 c) {
+    if c >= 65 && c <= 90 { return true; };
+    if c >= 97 && c <= 122 { return true; };
+    return c == 95;
+};
+
+bool is_ident_char(u8 c) {
+    if is_ident_start(c) { return true; };
+    return is_digit(c);
+};
+
+bool is_space(u8 c) {
+    return c == 32 || c == 9 || c == 13 || c == 10 || c == 11 || c == 12;
+};
+
+libAether::v0::str::StrView lx_view(Lexer& lx, usize start, usize end) {
+    if start > lx.len { start = lx.len; };
+    if end > lx.len { end = lx.len; };
+    if end < start { end = start; };
+    return libAether::v0::str::StrView { .data = ((c8*)lx.data) + start, .length = end - start };
+};
+
+libAether::v0::str::StrView lx_empty(Lexer& lx, usize at) {
+    if at > lx.len { at = lx.len; };
+    return libAether::v0::str::StrView { .data = ((c8*)lx.data) + at, .length = 0 };
+};
+
+void lx_error_at(Lexer& lx, u32 code, usize start, usize end, c8* msg, c8* help) {
+    source::Span sp = source::span_make(lx.file, u32(start), u32(end));
+    diag::diag_error(*lx.diags, *lx.arena, code, sp, libAether::v0::str::from_cstr(msg), libAether::v0::str::from_cstr(help));
+};
+
+void lx_push(Lexer& lx, token::TokenKind kind, usize tok_start, usize tok_end, usize trivia_start, libAether::v0::str::StrView decoded) {
+    token::Token t = token::Token {
+        .kind = kind,
+        .span = source::span_make(lx.file, u32(tok_start), u32(tok_end)),
+        .text = lx_view(lx, tok_start, tok_end),
+        .leading = lx_view(lx, trivia_start, tok_start),
+        .decoded = decoded,
+        .gen = 0,
+        .gen_macro = source::span_make(0, 0, 0),
+        .gen_emit = source::span_make(0, 0, 0),
+        .gen_call = source::span_make(0, 0, 0)
+    };
+    lx.out->push(*lx.arena, t);
+};
+
+// Skips whitespace and comments. Reports E1004 on an unterminated block comment.
+void lx_skip_trivia(Lexer& lx) {
+    while lx.pos < lx.len {
+        u8 c = lx.data[lx.pos];
+        if is_space(c) {
+            lx.pos = lx.pos + 1;
+        } else if c == 47 && lx.pos + 1 < lx.len && lx.data[lx.pos + 1] == 47 {
+            // line comment to end of line
+            lx.pos = lx.pos + 2;
+            while lx.pos < lx.len && lx.data[lx.pos] != 10 {
+                lx.pos = lx.pos + 1;
+            };
+        } else if c == 47 && lx.pos + 1 < lx.len && lx.data[lx.pos + 1] == 42 {
+            usize start = lx.pos;
+            lx.pos = lx.pos + 2;
+            let closed = false;
+            while lx.pos < lx.len {
+                if lx.data[lx.pos] == 42 && lx.pos + 1 < lx.len && lx.data[lx.pos + 1] == 47 {
+                    lx.pos = lx.pos + 2;
+                    closed = true;
+                    break;
+                };
+                lx.pos = lx.pos + 1;
+            };
+            if !closed {
+                lx_error_at(lx, 1004, start, lx.pos, "unterminated block comment", "close the comment with `*/`");
+            };
+        } else {
+            return;
+        };
+    };
+};
+
+u8 lx_escape(u8 c, bool& ok) {
+    ok = true;
+    if c == 48 { return 0; };
+    if c == 110 { return 10; };
+    if c == 116 { return 9; };
+    if c == 114 { return 13; };
+    if c == 92 { return 92; };
+    if c == 34 { return 34; };
+    if c == 39 { return 39; };
+    ok = false;
+    return c;
+};
+
+void lx_string(Lexer& lx, usize trivia_start) {
+    usize start = lx.pos;
+    lx.pos = lx.pos + 1; // opening quote
+    usize qend = lx.pos;
+    while qend < lx.len {
+        if lx.data[qend] == 92 && qend + 1 < lx.len { qend = qend + 2; continue; };
+        if lx.data[qend] == 34 { qend = qend + 1; break; };
+        qend = qend + 1;
+    };
+    usize buflen = qend - start + 1;
+    if buflen < 2 { buflen = 2; };
+    u8* buf = (u8*)libAether::v0::alloc::arena_alloc_bytes(*lx.arena, buflen, 1);
+    usize blen = 0;
+    let closed = false;
+    while lx.pos < lx.len {
+        u8 c = lx.data[lx.pos];
+        if c == 34 {
+            lx.pos = lx.pos + 1;
+            closed = true;
+            break;
+        };
+        if c == 92 {
+            usize esc_at = lx.pos;
+            lx.pos = lx.pos + 1;
+            if lx.pos >= lx.len { break; };
+            u8 e = lx.data[lx.pos];
+            let ok = false;
+            u8 val = lx_escape(e, ok);
+            lx.pos = lx.pos + 1;
+            if ok {
+                if buf != null { buf[blen] = val; };
+                blen = blen + 1;
+            } else {
+                lx_error_at(lx, 1005, esc_at, lx.pos, "invalid escape sequence", "use \\n \\t \\r \\0 \\\\ \\\" or \\'");
+            };
+        } else {
+            if buf != null { buf[blen] = c; };
+            blen = blen + 1;
+            lx.pos = lx.pos + 1;
+        };
+    };
+    if !closed {
+        lx_error_at(lx, 1003, start, lx.pos, "unterminated string literal", "add the closing `\"`");
+        lx_push(lx, token::TokenKind::Error, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+        return;
+    };
+    libAether::v0::str::StrView dec = lx_empty(lx, lx.pos);
+    if buf != null {
+        dec = libAether::v0::str::StrView { .data = (c8*)buf, .length = blen };
+    };
+    lx_push(lx, token::TokenKind::String, start, lx.pos, trivia_start, dec);
+};
+
+void lx_char(Lexer& lx, usize trivia_start) {
+    usize start = lx.pos;
+    lx.pos = lx.pos + 1; // opening quote
+    if lx.pos >= lx.len {
+        lx_error_at(lx, 1003, start, lx.pos, "unterminated char literal", "add the closing `'`");
+        lx_push(lx, token::TokenKind::Error, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+        return;
+    };
+    u8 c = lx.data[lx.pos];
+    if c == 39 {
+        // empty ''
+        lx.pos = lx.pos + 1;
+        lx_error_at(lx, 1002, start, lx.pos, "empty char literal", "write one character between the quotes");
+        lx_push(lx, token::TokenKind::Error, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+        return;
+    };
+    if c == 10 {
+        lx_error_at(lx, 1003, start, lx.pos, "unterminated char literal", "add the closing `'`");
+        lx_push(lx, token::TokenKind::Error, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+        return;
+    };
+    let ok = true;
+    u8 val = 0;
+    if c == 92 {
+        usize esc_at = lx.pos;
+        lx.pos = lx.pos + 1;
+        if lx.pos >= lx.len {
+            lx_error_at(lx, 1003, start, lx.pos, "unterminated char literal", "add the closing `'`");
+            lx_push(lx, token::TokenKind::Error, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            return;
+        };
+        u8 e = lx.data[lx.pos];
+        val = lx_escape(e, ok);
+        lx.pos = lx.pos + 1;
+        if !ok {
+            lx_error_at(lx, 1005, esc_at, lx.pos, "invalid escape sequence", "use \\n \\t \\r \\0 \\\\ \\\" or \\'");
+        };
+    } else {
+        val = c;
+        lx.pos = lx.pos + 1;
+    };
+    if lx.pos < lx.len && lx.data[lx.pos] == 39 {
+        lx.pos = lx.pos + 1;
+        if !ok {
+            lx_push(lx, token::TokenKind::Error, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            return;
+        };
+        u8* buf = (u8*)libAether::v0::alloc::arena_alloc_bytes(*lx.arena, 1, 1);
+        if buf != null { buf[0] = val; };
+        libAether::v0::str::StrView dec = lx_empty(lx, lx.pos);
+        if buf != null { dec = libAether::v0::str::StrView { .data = (c8*)buf, .length = 1 }; };
+        lx_push(lx, token::TokenKind::Char, start, lx.pos, trivia_start, dec);
+        return;
+    };
+    // Missing closing quote (or too many chars): consume to quote or line end.
+    while lx.pos < lx.len && lx.data[lx.pos] != 39 && lx.data[lx.pos] != 10 {
+        lx.pos = lx.pos + 1;
+    };
+    if lx.pos < lx.len && lx.data[lx.pos] == 39 {
+        lx.pos = lx.pos + 1;
+        lx_error_at(lx, 1002, start, lx.pos, "invalid char literal", "write one character between the quotes");
+    } else {
+        lx_error_at(lx, 1003, start, lx.pos, "unterminated char literal", "add the closing `'`");
+    };
+    lx_push(lx, token::TokenKind::Error, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+};
+
+void lx_number(Lexer& lx, usize trivia_start) {
+    usize start = lx.pos;
+    let is_float = false;
+    while lx.pos < lx.len {
+        u8 c = lx.data[lx.pos];
+        if is_digit(c) {
+            lx.pos = lx.pos + 1;
+        } else if c == 39 && lx.pos + 1 < lx.len && is_digit(lx.data[lx.pos + 1]) {
+            lx.pos = lx.pos + 1; // digit separator
+        } else {
+            break;
+        };
+    };
+    if lx.pos + 1 < lx.len && lx.data[lx.pos] == 46 && is_digit(lx.data[lx.pos + 1]) {
+        is_float = true;
+        lx.pos = lx.pos + 1; // '.'
+        while lx.pos < lx.len {
+            u8 c = lx.data[lx.pos];
+            if is_digit(c) {
+                lx.pos = lx.pos + 1;
+            } else if c == 39 && lx.pos + 1 < lx.len && is_digit(lx.data[lx.pos + 1]) {
+                lx.pos = lx.pos + 1;
+            } else {
+                break;
+            };
+        };
+    };
+    // A number followed directly by identifier characters is one token: the
+    // trailing run is the literal suffix (`10ms`, `1.5f32`). Whitespace ends
+    // the number, so `10 ms` stays two tokens.
+    libAether::v0::str::StrView sfx = lx_empty(lx, lx.pos);
+    if lx.pos < lx.len && is_ident_start(lx.data[lx.pos]) {
+        usize ss = lx.pos;
+        while lx.pos < lx.len && is_ident_char(lx.data[lx.pos]) { lx.pos = lx.pos + 1; };
+        sfx = lx_view(lx, ss, lx.pos);
+    };
+    if is_float {
+        lx_push(lx, token::TokenKind::Float, start, lx.pos, trivia_start, sfx);
+    } else {
+        lx_push(lx, token::TokenKind::Int, start, lx.pos, trivia_start, sfx);
+    };
+};
+
+void lx_ident(Lexer& lx, usize trivia_start) {
+    usize start = lx.pos;
+    while lx.pos < lx.len && is_ident_char(lx.data[lx.pos]) {
+        lx.pos = lx.pos + 1;
+    };
+    lx_push(lx, token::TokenKind::Ident, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+};
+
+void lx_hash_ident(Lexer& lx, usize trivia_start) {
+    usize start = lx.pos;
+    lx.pos = lx.pos + 1;
+    if lx.pos < lx.len && is_ident_start(lx.data[lx.pos]) {
+        lx.pos = lx.pos + 1;
+        while lx.pos < lx.len && is_ident_char(lx.data[lx.pos]) { lx.pos = lx.pos + 1; };
+        lx_push(lx, token::TokenKind::HashIdent, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+    } else {
+        lx_error_at(lx, 1001, start, lx.pos, "invalid character", "use `#name` only for compiler names such as `#res`");
+        lx_push(lx, token::TokenKind::Error, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+    };
+};
+
+void lx_scan(Lexer& lx) {
+    usize trivia_start = 0;
+    // Skip a UTF-8 BOM as trivia.
+    if lx.len >= 3 && lx.data[0] == 239 && lx.data[1] == 187 && lx.data[2] == 191 {
+        lx.pos = 3;
+    };
+    while true {
+        lx_skip_trivia(lx);
+        if lx.pos >= lx.len { break; };
+        usize start = lx.pos;
+        u8 c = lx.data[lx.pos];
+        if is_ident_start(c) {
+            lx_ident(lx, trivia_start);
+        } else if is_digit(c) {
+            lx_number(lx, trivia_start);
+        } else if c == 34 {
+            lx_string(lx, trivia_start);
+        } else if c == 39 {
+            lx_char(lx, trivia_start);
+        } else if c == 35 {
+            lx_hash_ident(lx, trivia_start);
+        } else {
+            let b = 0;
+            if lx.pos + 1 < lx.len { b = u8(lx.data[lx.pos + 1]); };
+            if c == 194 && b == 167 {
+                lx.pos = lx.pos + 2; lx_push(lx, token::TokenKind::Section, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 58 && b == 58 {
+                lx.pos = lx.pos + 2; lx_push(lx, token::TokenKind::ColonColon, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 45 && b == 62 {
+                lx.pos = lx.pos + 2; lx_push(lx, token::TokenKind::Arrow, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 61 && b == 62 {
+                lx.pos = lx.pos + 2; lx_push(lx, token::TokenKind::FatArrow, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 46 && b == 46 {
+                lx.pos = lx.pos + 2; lx_push(lx, token::TokenKind::DotDot, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 61 && b == 61 {
+                lx.pos = lx.pos + 2; lx_push(lx, token::TokenKind::Eq, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 33 && b == 61 {
+                lx.pos = lx.pos + 2; lx_push(lx, token::TokenKind::Ne, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 60 && b == 61 {
+                lx.pos = lx.pos + 2; lx_push(lx, token::TokenKind::Le, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 62 && b == 61 {
+                lx.pos = lx.pos + 2; lx_push(lx, token::TokenKind::Ge, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 43 && b == 61 {
+                lx.pos = lx.pos + 2; lx_push(lx, token::TokenKind::PlusEq, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 45 && b == 61 {
+                lx.pos = lx.pos + 2; lx_push(lx, token::TokenKind::MinusEq, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 42 && b == 61 {
+                lx.pos = lx.pos + 2; lx_push(lx, token::TokenKind::StarEq, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 47 && b == 61 {
+                lx.pos = lx.pos + 2; lx_push(lx, token::TokenKind::SlashEq, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 38 && b == 38 {
+                lx.pos = lx.pos + 2; lx_push(lx, token::TokenKind::AmpAmp, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 124 && b == 124 {
+                lx.pos = lx.pos + 2; lx_push(lx, token::TokenKind::PipePipe, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 43 && b == 43 {
+                lx.pos = lx.pos + 2; lx_push(lx, token::TokenKind::PlusPlus, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 45 && b == 45 {
+                lx.pos = lx.pos + 2; lx_push(lx, token::TokenKind::MinusMinus, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 37 && b == 61 {
+                lx.pos = lx.pos + 2; lx_push(lx, token::TokenKind::PercentEq, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 38 && b == 61 {
+                lx.pos = lx.pos + 2; lx_push(lx, token::TokenKind::AmpEq, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 124 && b == 61 {
+                lx.pos = lx.pos + 2; lx_push(lx, token::TokenKind::PipeEq, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 94 && b == 61 {
+                lx.pos = lx.pos + 2; lx_push(lx, token::TokenKind::CaretEq, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 40 {
+                lx.pos = lx.pos + 1; lx_push(lx, token::TokenKind::LParen, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 41 {
+                lx.pos = lx.pos + 1; lx_push(lx, token::TokenKind::RParen, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 123 {
+                lx.pos = lx.pos + 1; lx_push(lx, token::TokenKind::LBrace, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 125 {
+                lx.pos = lx.pos + 1; lx_push(lx, token::TokenKind::RBrace, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 91 {
+                lx.pos = lx.pos + 1; lx_push(lx, token::TokenKind::LBracket, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 93 {
+                lx.pos = lx.pos + 1; lx_push(lx, token::TokenKind::RBracket, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 59 {
+                lx.pos = lx.pos + 1; lx_push(lx, token::TokenKind::Semi, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 44 {
+                lx.pos = lx.pos + 1; lx_push(lx, token::TokenKind::Comma, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 58 {
+                lx.pos = lx.pos + 1; lx_push(lx, token::TokenKind::Colon, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 46 {
+                lx.pos = lx.pos + 1; lx_push(lx, token::TokenKind::Dot, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 64 {
+                lx.pos = lx.pos + 1; lx_push(lx, token::TokenKind::At, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 61 {
+                lx.pos = lx.pos + 1; lx_push(lx, token::TokenKind::Assign, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 60 {
+                lx.pos = lx.pos + 1; lx_push(lx, token::TokenKind::Lt, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 62 {
+                lx.pos = lx.pos + 1; lx_push(lx, token::TokenKind::Gt, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 43 {
+                lx.pos = lx.pos + 1; lx_push(lx, token::TokenKind::Plus, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 45 {
+                lx.pos = lx.pos + 1; lx_push(lx, token::TokenKind::Minus, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 42 {
+                lx.pos = lx.pos + 1; lx_push(lx, token::TokenKind::Star, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 47 {
+                lx.pos = lx.pos + 1; lx_push(lx, token::TokenKind::Slash, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 37 {
+                lx.pos = lx.pos + 1; lx_push(lx, token::TokenKind::Percent, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 33 {
+                lx.pos = lx.pos + 1; lx_push(lx, token::TokenKind::Bang, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 126 {
+                lx.pos = lx.pos + 1; lx_push(lx, token::TokenKind::Tilde, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 38 {
+                lx.pos = lx.pos + 1; lx_push(lx, token::TokenKind::Amp, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 124 {
+                lx.pos = lx.pos + 1; lx_push(lx, token::TokenKind::Pipe, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 94 {
+                lx.pos = lx.pos + 1; lx_push(lx, token::TokenKind::Caret, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else if c == 63 {
+                lx.pos = lx.pos + 1; lx_push(lx, token::TokenKind::Question, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            } else {
+                lx.pos = lx.pos + 1;
+                lx_error_at(lx, 1001, start, lx.pos, "invalid character", "remove it or use a valid X++ token");
+                lx_push(lx, token::TokenKind::Error, start, lx.pos, trivia_start, lx_empty(lx, lx.pos));
+            };
+        };
+        trivia_start = lx.pos;
+    };
+    // Final Eof token, with trailing trivia attached.
+    lx_push(lx, token::TokenKind::Eof, lx.len, lx.len, trivia_start, lx_empty(lx, lx.len));
+};
+
+// Lexes the text of file `file_id` from the source manager. Always returns a
+// token list that starts with Bof and ends with Eof.
+pub token::TokenList lex_file(source::SourceManager& sm, libAether::v0::alloc::Arena& a, u32 file_id, diag::DiagList& diags) {
+    token::TokenList tl;
+    token::tl_init(tl);
+    libAether::v0::str::StrView text = source::sm_text(sm, file_id);
+    usize tcap = text.length / 2 + 64;
+    if tcap > 500000 { tcap = 500000; };
+    tl.items = libAether::v0::alloc::arena_alloc_type<token::Token>(a, tcap);
+    if tl.items != null { tl.cap = tcap; };
+    Lexer lx;
+    lx.sm = &sm;
+    lx.arena = &a;
+    lx.diags = &diags;
+    lx.out = &tl;
+    lx.data = (u8*)text.data;
+    lx.len = text.length;
+    lx.pos = 0;
+    lx.file = file_id;
+    // Bof token: empty span at offset 0.
+    lx_push(lx, token::TokenKind::Bof, 0, 0, 0, lx_empty(lx, 0));
+    lx_scan(lx);
+    return tl;
+};
+
+pub token::TokenList lex_str(source::SourceManager& sm, libAether::v0::alloc::Arena& a, u32 file_id, diag::DiagList& diags) {
+    return lex_file(sm, a, file_id, diags);
+};
+};

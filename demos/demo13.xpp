@@ -1,0 +1,131 @@
+// Member function-pointer demo: bound `&obj.method` and unbound `&Type::method`,
+// calls with `p->(receiver, args...)`, member-pointer parameters, returns and fields.
+
+struct Counter {
+    u32 value;
+
+    u32 add(u32 n) {
+        return this->value + n;
+    };
+
+    void bump(u32 n) {
+        this->value += n;
+    };
+};
+
+struct Other {
+    u32 base;
+
+    u32 add(u32 n) {
+        return this->base * 10 + n;
+    };
+};
+
+extension CounterExt {
+    define: {
+        u32 twice() {
+            return this->value * 2;
+        };
+    };
+};
+
+extend Counter by CounterExt;
+
+struct Ops {
+    method u32(u32) bound_add;
+    method Counter::u32(u32) unbound_add;
+    method u32() bound_twice;
+};
+
+// Bound member pointers are ordinary values: they can be passed as parameters.
+u32 run_bound(method u32(u32) f, u32 n) {
+    return f(n);
+};
+
+// Unbound member pointers can be passed too, and still need the object at call time.
+u32 run_unbound(method Counter::u32(u32) f, Counter c, u32 n) {
+    return f->(c, n);
+};
+
+// Returning an unbound member pointer from a function.
+method Other::u32(u32) get_other_add() {
+    return &Other::add;
+};
+
+i32 main() {
+    Counter c = Counter { .value = 10 };
+    Counter* p = &c;
+
+    // Binding stores the object pointer, not a copy: later changes are visible.
+    method u32(u32) bound = &c.add;
+    if bound(5) != 15 { return 1; };
+    c.value = 20;
+    if bound(5) != 25 { return 2; };
+
+    // Binding through a pointer with `->`.
+    method u32(u32) via_ptr = &p->add;
+    if via_ptr(1) != 21 { return 3; };
+
+    // Bound method passed as a parameter and reassigned to another type with the same
+    // signature (bound types erase the target type).
+    if run_bound(bound, 2) != 22 { return 4; };
+    Other o = Other { .base = 3 };
+    method u32(u32) other_bound = &o.add;
+    if other_bound(4) != 34 { return 5; };
+    bound = other_bound;
+    if bound(4) != 34 { return 6; };
+
+    // Void bound method changes the object.
+    method void(u32) bump = &c.bump;
+    bump(5);
+    if c.value != 25 { return 7; };
+
+    // Bound extension method.
+    method u32() twice = &c.twice;
+    if twice() != 50 { return 8; };
+
+    // Unbound member pointer, called with a value receiver and a pointer receiver.
+    method Counter::u32(u32) unbound = &Counter::add;
+    if unbound->(c, 1) != 26 { return 9; };
+    if unbound->(p, 2) != 27 { return 10; };
+
+    // Unbound member pointer to an extension method.
+    method Counter::u32() unbound_twice = &Counter::twice;
+    if unbound_twice->(c) != 50 { return 11; };
+
+    // Unbound member pointer passed as parameter and returned from a function.
+    if run_unbound(unbound, c, 3) != 28 { return 12; };
+    method Other::u32(u32) picked = get_other_add();
+    if picked->(o, 7) != 37 { return 13; };
+
+    // Member pointers in struct fields, called with `.` and `->(..)`.
+    Ops ops = Ops {
+        .bound_add = &c.add,
+        .unbound_add = &Counter::add,
+        .bound_twice = &c.twice
+    };
+    if ops.bound_add(1) != 26 { return 14; };
+    if ops.bound_twice() != 50 { return 15; };
+    if ops.unbound_add->(c, 4) != 29 { return 16; };
+    Ops* ops_ptr = &ops;
+    if ops_ptr->bound_add(2) != 27 { return 17; };
+
+    // null is valid and compiles/binds the same assertions as other pointers.
+    method u32(u32) no_bound = null;
+    if no_bound != null { return 18; };
+    if !(no_bound == null) { return 19; };
+    no_bound = bound;
+    if no_bound == null { return 20; };
+
+    method Counter::u32(u32) no_unbound = null;
+    if no_unbound != null { return 21; };
+    if !(no_unbound == null) { return 22; };
+
+    // Uninitialized local member pointers start as null.
+    method u32(u32) unset_bound;
+    if unset_bound != null { return 23; };
+    method Counter::u32(u32) unset_unbound;
+    if unset_unbound != null { return 24; };
+
+    return 0;
+};

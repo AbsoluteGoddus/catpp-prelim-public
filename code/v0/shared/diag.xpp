@@ -1,0 +1,384 @@
+// Catpp v0 shared frontend: diagnostics and plain text rendering.
+// Implicit module of this file: `diag`.
+//
+// Error codes follow spec/drafts/v0/error-catalog.md:
+//   E1001..E1005 lexer, E2001..E2009 parser.
+// Severity: 1 = error, 2 = warning.
+
+// One level of a macro origin chain: the macro definition, the emit scope (or
+// emit call for old-style macros) inside it, and the call site where that
+// macro was called (inside the parent macro's emitted code, or in user code).
+pub module diag {
+    @static_root: true;
+
+pub struct OriginFrame {
+        public:
+    source::Span macro;
+    source::Span emit;
+    source::Span call;
+    libAether::v0::str::StrView name;
+};
+
+pub struct Diagnostic {
+        public:
+    u32 code;
+    u8 severity;
+    source::Span span;
+    libAether::v0::str::StrView message;
+    libAether::v0::str::StrView help;
+    // Macro origin chain for generated code (innermost frame first; null/0
+    // when not applicable).
+    OriginFrame* origins;
+    usize origins_len;
+};
+
+pub struct DiagList {
+        public:
+    Diagnostic* items;
+    usize len;
+    usize cap;
+
+        public:
+    bool push(libAether::v0::alloc::Arena& a, Diagnostic d) {
+        using this;
+        Diagnostic* p = items;
+        usize l = len;
+        usize c = cap;
+        if !libAether::v0::vec::append<Diagnostic>(a, &p, l, c, d, 8) { return false; };
+        items = p;
+        len = l;
+        cap = c;
+        return true;
+    };
+};
+
+pub void dl_init(DiagList& d) {
+    d.items = null;
+    d.len = 0;
+    d.cap = 0;
+};
+
+pub void diag_add(DiagList& d, libAether::v0::alloc::Arena& a, u32 code, u8 severity, source::Span span, libAether::v0::str::StrView message, libAether::v0::str::StrView help) {
+    Diagnostic rec = Diagnostic {
+        .code = code,
+        .severity = severity,
+        .span = span,
+        .message = message,
+        .help = help,
+        .origins = null,
+        .origins_len = 0
+    };
+    d.push(a, rec);
+};
+
+// Attaches a macro origin chain (innermost frame first) to diagnostic `index`
+// (0-based). `frames` must stay alive while diagnostics are rendered (arena).
+pub void diag_set_origin_list(DiagList& d, usize index, OriginFrame* frames, usize n) {
+    if index >= d.len { return; };
+    d.items[index].origins = frames;
+    d.items[index].origins_len = n;
+};
+
+pub void diag_error(DiagList& d, libAether::v0::alloc::Arena& a, u32 code, source::Span span, libAether::v0::str::StrView message, libAether::v0::str::StrView help) {
+    diag_add(d, a, code, u8(1), span, message, help);
+};
+
+pub void diag_warn(DiagList& d, libAether::v0::alloc::Arena& a, u32 code, source::Span span, libAether::v0::str::StrView message, libAether::v0::str::StrView help) {
+    diag_add(d, a, code, u8(2), span, message, help);
+};
+
+// "E1001" .. as text, per the catalog.
+pub libAether::v0::str::StrView diag_code_str(u32 code) {
+    return libAether::v0::str::from_cstr(token::diag_code_cstr(code));
+};
+
+pub libAether::v0::str::StrView diag_empty() {
+    return libAether::v0::str::StrView { .data = "", .length = 0 };
+};
+
+bool diag_has_origins(Diagnostic one) {
+    return one.origins != null && one.origins_len > 0;
+};
+
+void diag_render_note(libAether::v0::alloc::Arena& a, text::TextBuf& out, source::SourceManager& sm, libAether::v0::str::StrView label, source::Span sp) {
+    if sp.end <= sp.start { return; };
+    text::tb_str(a, out, "  = note: ");
+    text::tb_view_add(a, out, label);
+    text::tb_putc(a, out, '\n');
+    libAether::v0::str::StrView src = source::sm_text(sm, sp.file);
+    u32 offset = sp.start;
+    if usize(offset) > src.length { offset = u32(src.length); };
+    source::LineCol lc = source::sm_line_col_at(sm, sp.file, offset);
+    text::tb_str(a, out, "   --> ");
+    text::tb_str(a, out, source::sm_path(sm, sp.file));
+    text::tb_putc(a, out, ':');
+    text::tb_u32(a, out, lc.line);
+    text::tb_putc(a, out, ':');
+    text::tb_u32(a, out, lc.col);
+    text::tb_putc(a, out, '\n');
+    u8* bytes = (u8*)src.data;
+    usize n = src.length;
+    usize at = usize(offset);
+    usize line_start = at;
+    while line_start > 0 {
+        if bytes[line_start - 1] == 10 { break; };
+        line_start = line_start - 1;
+    };
+    usize line_end = at;
+    while line_end < n {
+        if bytes[line_end] == 10 { break; };
+        line_end = line_end + 1;
+    };
+    usize show_end = line_end;
+    if show_end > line_start && bytes[show_end - 1] == 13 { show_end = show_end - 1; };
+    text::TextBuf numbuf;
+    text::tb_init(numbuf);
+    text::tb_u32(a, numbuf, lc.line);
+    usize width = numbuf.len;
+    if width < 2 { width = 2; };
+    text::tb_str(a, out, "   ");
+    for (usize k = 0; k < width - numbuf.len; k = k + 1) { text::tb_putc(a, out, ' '); };
+    text::tb_view_add(a, out, text::tb_view(numbuf));
+    text::tb_str(a, out, " | ");
+    for (usize k = line_start; k < show_end; k = k + 1) { text::tb_putc(a, out, c8(bytes[k])); };
+    text::tb_putc(a, out, '\n');
+    text::tb_str(a, out, "   ");
+    for (usize k = 0; k < width; k = k + 1) { text::tb_putc(a, out, ' '); };
+    text::tb_str(a, out, " | ");
+    for (usize k = line_start; k < at; k = k + 1) {
+        if bytes[k] == 9 { text::tb_putc(a, out, '\t'); } else { text::tb_putc(a, out, ' '); };
+    };
+    u32 len = sp.end - sp.start;
+    if usize(len) > line_end - at { len = u32(line_end - at); };
+    if len == 0 { len = 1; };
+    if len > 40 { len = 40; };
+    for (u32 k = 0; k < len; k = k + 1) { text::tb_putc(a, out, '^'); };
+    text::tb_putc(a, out, '\n');
+};
+
+void diag_agent_origin(libAether::v0::alloc::Arena& a, text::TextBuf& out, source::SourceManager& sm, bool& first, c8* kind, libAether::v0::str::StrView name, source::Span sp) {
+    if sp.end <= sp.start { return; };
+    if !first { text::tb_putc(a, out, ','); };
+    first = false;
+    text::tb_str(a, out, "{\"kind\":");
+    text::tb_json_string(a, out, kind, libAether::v0::str::cstr_len(kind));
+    text::tb_str(a, out, ",\"name\":");
+    text::tb_json_string(a, out, name.data, name.length);
+    text::tb_str(a, out, ",\"file\":");
+    c8* fp = source::sm_path(sm, sp.file);
+    text::tb_json_string(a, out, fp, libAether::v0::str::cstr_len(fp));
+    libAether::v0::str::StrView src = source::sm_text(sm, sp.file);
+    u32 offset = sp.start;
+    if usize(offset) > src.length { offset = u32(src.length); };
+    source::LineCol lc = source::sm_line_col_at(sm, sp.file, offset);
+    text::tb_str(a, out, ",\"line\":");
+    text::tb_u32(a, out, lc.line);
+    text::tb_str(a, out, ",\"col\":");
+    text::tb_u32(a, out, lc.col);
+    text::tb_str(a, out, ",\"start\":");
+    text::tb_u32(a, out, sp.start);
+    text::tb_str(a, out, ",\"end\":");
+    text::tb_u32(a, out, sp.end);
+    text::tb_putc(a, out, '}');
+};
+
+// Renders all diagnostics in the rXPP-like layout (plain text, no color):
+//
+//   error[E2003]: expected `;`
+//    --> path:line:col
+//      |
+//    3 |     return value
+//      |                 ^
+//      = help: add `;`
+//
+// One blank line separates diagnostics; the result ends with a newline.
+pub libAether::v0::str::StrView diag_render(DiagList& d, libAether::v0::alloc::Arena& a, source::SourceManager& sm) {
+    text::TextBuf out;
+    text::tb_init(out);
+    for (usize di = 0; di < d.len; di = di + 1) {
+        Diagnostic one = d.items[di];
+        if di > 0 { text::tb_putc(a, out, '\n'); };
+        if one.severity == u8(2) {
+            text::tb_str(a, out, "warning[");
+        } else if one.code >= 10000 {
+            text::tb_str(a, out, "runtime error[");
+        } else {
+            text::tb_str(a, out, "error[");
+        };
+        text::tb_view_add(a, out, diag_code_str(one.code));
+        text::tb_str(a, out, "]: ");
+        text::tb_view_add(a, out, one.message);
+        text::tb_putc(a, out, '\n');
+
+        u32 file = one.span.file;
+        libAether::v0::str::StrView src = source::sm_text(sm, file);
+        u32 offset = one.span.start;
+        if usize(offset) > src.length { offset = u32(src.length); };
+        source::LineCol lc = source::sm_line_col_at(sm, file, offset);
+        text::tb_str(a, out, " --> ");
+        text::tb_str(a, out, source::sm_path(sm, file));
+        text::tb_putc(a, out, ':');
+        text::tb_u32(a, out, lc.line);
+        text::tb_putc(a, out, ':');
+        text::tb_u32(a, out, lc.col);
+        text::tb_putc(a, out, '\n');
+
+        // Find the full source line that contains `offset`.
+        u8* bytes = (u8*)src.data;
+        usize n = src.length;
+        usize at = usize(offset);
+        usize line_start = at;
+        while line_start > 0 {
+            if bytes[line_start - 1] == 10 { break; };
+            line_start = line_start - 1;
+        };
+        usize line_end = at;
+        while line_end < n {
+            if bytes[line_end] == 10 { break; };
+            line_end = line_end + 1;
+        };
+        usize show_end = line_end;
+        if show_end > line_start && bytes[show_end - 1] == 13 { show_end = show_end - 1; };
+
+        // Line number gutter width.
+        text::TextBuf numbuf;
+        text::tb_init(numbuf);
+        text::tb_u32(a, numbuf, lc.line);
+        usize width = numbuf.len;
+        if width < 2 { width = 2; };
+        for (usize k = 0; k < width + 1; k = k + 1) { text::tb_putc(a, out, ' '); };
+        text::tb_str(a, out, "|\n");
+        // Source line: right-aligned number, " | ", then the line.
+        for (usize k = 0; k < width - numbuf.len; k = k + 1) { text::tb_putc(a, out, ' '); };
+        text::tb_view_add(a, out, text::tb_view(numbuf));
+        text::tb_str(a, out, " | ");
+        for (usize k = line_start; k < show_end; k = k + 1) {
+            text::tb_putc(a, out, c8(bytes[k]));
+        };
+        text::tb_putc(a, out, '\n');
+
+        // Caret line.
+        for (usize k = 0; k < width + 1; k = k + 1) { text::tb_putc(a, out, ' '); };
+        text::tb_str(a, out, "| ");
+        for (usize k = line_start; k < at; k = k + 1) {
+            if bytes[k] == 9 { text::tb_putc(a, out, '\t'); } else { text::tb_putc(a, out, ' '); };
+        };
+        u32 len = one.span.end - one.span.start;
+        if one.span.end < one.span.start { len = 0; };
+        if usize(len) > line_end - at { len = u32(line_end - at); };
+        if len == 0 { len = 1; };
+        if len > 40 { len = 40; };
+        for (u32 k = 0; k < len; k = k + 1) { text::tb_putc(a, out, '^'); };
+        text::tb_putc(a, out, '\n');
+
+        if one.help.length > 0 {
+            for (usize k = 0; k < width + 1; k = k + 1) { text::tb_putc(a, out, ' '); };
+            text::tb_str(a, out, "= help: ");
+            text::tb_view_add(a, out, one.help);
+            text::tb_putc(a, out, '\n');
+        };
+        if diag_has_origins(one) {
+            for (usize fi = 0; fi < one.origins_len; fi = fi + 1) {
+                OriginFrame fr = one.origins[fi];
+                // Macro definition note.
+                text::TextBuf ml;
+                text::tb_init(ml);
+                if fr.name.length > 0 {
+                    text::tb_str(a, ml, "macro `");
+                    text::tb_view_add(a, ml, fr.name);
+                    text::tb_str(a, ml, "` defined here");
+                } else {
+                    text::tb_str(a, ml, "macro defined here");
+                };
+                diag_render_note(a, out, sm, text::tb_view(ml), fr.macro);
+                // Emit scope note.
+                text::TextBuf el;
+                text::tb_init(el);
+                if fr.name.length > 0 {
+                    text::tb_str(a, el, "emit scope inside macro `");
+                    text::tb_view_add(a, el, fr.name);
+                    text::tb_putc(a, el, '`');
+                } else {
+                    text::tb_str(a, el, "emit scope inside the macro");
+                };
+                diag_render_note(a, out, sm, text::tb_view(el), fr.emit);
+                // Call note: an inner frame's call sits in the parent macro's
+                // emitted code; the outermost frame's call is the user call.
+                text::TextBuf cl;
+                text::tb_init(cl);
+                if fi + 1 < one.origins_len {
+                    OriginFrame pfr = one.origins[fi + 1];
+                    if fr.name.length > 0 && pfr.name.length > 0 {
+                        text::tb_str(a, cl, "call to `");
+                        text::tb_view_add(a, cl, fr.name);
+                        text::tb_str(a, cl, "` inside macro `");
+                        text::tb_view_add(a, cl, pfr.name);
+                        text::tb_putc(a, cl, '`');
+                    } else if fr.name.length == 0 && pfr.name.length > 0 {
+                        text::tb_str(a, cl, "call to a macro inside macro `");
+                        text::tb_view_add(a, cl, pfr.name);
+                        text::tb_putc(a, cl, '`');
+                    } else if fr.name.length > 0 && pfr.name.length == 0 {
+                        text::tb_str(a, cl, "call to `");
+                        text::tb_view_add(a, cl, fr.name);
+                        text::tb_str(a, cl, "` inside a macro");
+                    } else {
+                        text::tb_str(a, cl, "call inside a macro");
+                    };
+                } else {
+                    text::tb_str(a, cl, "macro call site");
+                };
+                diag_render_note(a, out, sm, text::tb_view(cl), fr.call);
+            };
+        };
+    };
+    return text::tb_view(out);
+};
+
+// Agent view of diagnostics: one JSON object per line (JSON Lines).
+// Record shape: {"code","severity","file","line","col","start","end","message","hint"}.
+pub libAether::v0::str::StrView diag_render_agent(DiagList& d, libAether::v0::alloc::Arena& a, source::SourceManager& sm) {
+    text::TextBuf out;
+    text::tb_init(out);
+    for (usize di = 0; di < d.len; di = di + 1) {
+        Diagnostic one = d.items[di];
+        text::tb_str(a, out, "{\"code\":");
+        libAether::v0::str::StrView cs = diag_code_str(one.code);
+        text::tb_json_string(a, out, cs.data, cs.length);
+        text::tb_str(a, out, ",\"severity\":");
+        if one.severity == u8(2) { text::tb_str(a, out, "\"warning\""); } else { text::tb_str(a, out, "\"error\""); };
+        text::tb_str(a, out, ",\"file\":");
+        c8* fp = source::sm_path(sm, one.span.file);
+        text::tb_json_string(a, out, fp, libAether::v0::str::cstr_len(fp));
+        libAether::v0::str::StrView src = source::sm_text(sm, one.span.file);
+        u32 offset = one.span.start;
+        if usize(offset) > src.length { offset = u32(src.length); };
+        source::LineCol lc = source::sm_line_col_at(sm, one.span.file, offset);
+        text::tb_str(a, out, ",\"line\":");
+        text::tb_u32(a, out, lc.line);
+        text::tb_str(a, out, ",\"col\":");
+        text::tb_u32(a, out, lc.col);
+        text::tb_str(a, out, ",\"start\":");
+        text::tb_u32(a, out, one.span.start);
+        text::tb_str(a, out, ",\"end\":");
+        text::tb_u32(a, out, one.span.end);
+        text::tb_str(a, out, ",\"message\":");
+        text::tb_json_string(a, out, one.message.data, one.message.length);
+        text::tb_str(a, out, ",\"hint\":");
+        text::tb_json_string(a, out, one.help.data, one.help.length);
+        if diag_has_origins(one) {
+            text::tb_str(a, out, ",\"origins\":[");
+            let first = true;
+            for (usize fi = 0; fi < one.origins_len; fi = fi + 1) {
+                OriginFrame fr = one.origins[fi];
+                diag_agent_origin(a, out, sm, first, "macro", fr.name, fr.macro);
+                diag_agent_origin(a, out, sm, first, "emit", fr.name, fr.emit);
+                diag_agent_origin(a, out, sm, first, "call", fr.name, fr.call);
+            };
+            text::tb_putc(a, out, ']');
+        };
+        text::tb_str(a, out, "}\n");
+    };
+    return text::tb_view(out);
+};
+};

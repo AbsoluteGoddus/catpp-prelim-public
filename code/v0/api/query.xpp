@@ -1,0 +1,1258 @@
+// Document analysis for the X++ language server.
+// Reuses the shared lexer, parser, AST, diagnostics and type text front end.
+
+pub module query {
+    @static_root: true;
+
+pub u32 SK_STRUCT = 1;
+pub u32 SK_CLASS = 2;
+pub u32 SK_ENUM = 3;
+pub u32 SK_MODULE = 4;
+pub u32 SK_FUNCTION = 5;
+pub u32 SK_VARIABLE = 6;
+pub u32 SK_PROPERTY = 7;
+pub u32 SK_PARAM = 8;
+pub u32 SK_EXTENSION = 9;
+pub u32 SK_NAMESPACE = 10;
+pub u32 SK_ENUM_MEMBER = 11;
+pub u32 SK_TYPE_PARAM = 12;
+pub u32 SK_TRAIT = 13;
+pub u32 SK_FIELD = 14;
+
+pub u32 SF_STATIC = 1;
+pub u32 SF_PUB = 2;
+pub u32 SF_PRIVATE = 4;
+pub u32 SF_CONST = 8;
+pub u32 SF_COMPTIME = 16;
+pub u32 SF_DEPRECATED = 32;
+pub u32 SF_INLINE = 64;
+pub u32 SF_EXTERN = 128;
+pub u32 SF_LET = 256;
+pub u32 SF_TRAIT = 512;
+pub u32 SF_SAFE = 1024;
+
+pub struct Symbol {
+        public:
+    libAether::v0::str::StrView name;
+    libAether::v0::str::StrView detail;
+    libAether::v0::str::StrView scope;
+    libAether::v0::str::StrView qname;
+    libAether::v0::str::StrView args;
+    libAether::v0::str::StrView tparams;
+    libAether::v0::str::StrView doc;
+    u32 kind;
+    u32 start;
+    u32 end;
+    u32 full_start;
+    u32 full_end;
+    u32 flags;
+    bool readonly;
+    bool anon_c8;
+};
+
+pub struct Doc {
+        public:
+    libAether::v0::str::StrView uri;
+    libAether::v0::str::StrView path;
+    libAether::v0::str::StrView text;
+    token::TokenList tokens;
+    ast::AstUnit unit;
+    diag::DiagList diags;
+    source::SourceManager sm;
+    Symbol* syms;
+    usize sym_count;
+    bool open;
+    libAether::v0::alloc::Arena arena;
+    u32* line_starts;
+    u32 line_count;
+    u8* line_ascii;
+    u32* name_slots;
+    u32 name_cap;
+    u32* span_slots;
+    u32 span_cap;
+    u32* brace_close;
+    u32* paren_close;
+};
+
+pub struct LspPos {
+        public:
+    u32 line;
+    u32 character;
+};
+
+
+libAether::v0::str::StrView esv() {
+    return libAether::v0::str::StrView { .data = "", .length = 0 };
+};
+
+libAether::v0::str::StrView cstr_view(c8* s) {
+    return libAether::v0::str::from_cstr(s);
+};
+
+libAether::v0::str::StrView join_qname(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView scope, libAether::v0::str::StrView name) {
+    if scope.length == 0 { return name; };
+    text::TextBuf b;
+    text::tb_init(b);
+    text::tb_view_add(a, b, scope);
+    text::tb_str(a, b, "::");
+    text::tb_view_add(a, b, name);
+    return text::tb_view(b);
+};
+
+bool sv_eq(libAether::v0::str::StrView a, libAether::v0::str::StrView b) {
+    return libAether::v0::str::eq(a, b);
+};
+
+bool tok_is_comment_text(libAether::v0::str::StrView s) {
+    return text::sv_starts_with_cstr(s, "//") || text::sv_starts_with_cstr(s, "/*");
+};
+
+// First token index (in the non-EOF range) whose start is >= `start`.
+pub usize token_lower_bound(Doc& d, u32 start) {
+    if d.tokens.len < 3 { return 1; };
+    usize lo = 1;
+    usize hi = d.tokens.len - 1;
+    while lo < hi {
+        usize mid = lo + (hi - lo) / 2;
+        if d.tokens.items[mid].span.start < start { lo = mid + 1; } else { hi = mid; };
+    };
+    return lo;
+};
+
+// Finds the identifier token for a declaration name inside a node span.
+source::Span name_span(Doc& d, source::Span node, libAether::v0::str::StrView name) {
+    usize i = token_lower_bound(d, node.start);
+    while i + 1 < d.tokens.len {
+        token::Token t = d.tokens.items[i];
+        if t.span.start >= node.end { break; };
+        if t.span.end <= node.end && t.kind == token::TokenKind::Ident && sv_eq(t.text, name) { return t.span; };
+        i = i + 1;
+    };
+    // Operator names are composed ("operator+"). Point at the operator keyword.
+    i = token_lower_bound(d, node.start);
+    while i + 1 < d.tokens.len {
+        token::Token t = d.tokens.items[i];
+        if t.span.start >= node.end { break; };
+        if t.span.end <= node.end && t.kind == token::TokenKind::Ident && text::sv_eq_cstr(t.text, "operator") { return t.span; };
+        i = i + 1;
+    };
+    return node;
+};
+
+bool node_has_class_keyword(Doc& d, source::Span sp) {
+    usize i = token_lower_bound(d, sp.start);
+    while i + 1 < d.tokens.len {
+        token::Token t = d.tokens.items[i];
+        if t.span.start >= sp.end { break; };
+        if t.kind == token::TokenKind::Ident && text::sv_eq_cstr(t.text, "class") { return true; };
+        if t.kind == token::TokenKind::Ident && (text::sv_eq_cstr(t.text, "struct") || text::sv_eq_cstr(t.text, "enum")) { break; };
+        i = i + 1;
+    };
+    return false;
+};
+
+bool doc_line_lead_ok(u8* data, usize bstart) {
+    let k = bstart;
+    while k > 0 && data[k - 1] != 10 { k = k - 1; }
+    while k < bstart {
+        if data[k] != 32 && data[k] != 9 && data[k] != 13 { return false; };
+        k = k + 1;
+    };
+    return true;
+};
+
+// Collects Doxygen /** ... */ blocks and /// or //! lines directly above `offset`.
+libAether::v0::str::StrView doc_before(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView text, u32 offset) {
+    u8* data = (u8*)text.data;
+    usize off = usize(offset);
+    if off > text.length { off = text.length; };
+    usize cur = off;
+    while cur > 0 && data[cur - 1] != 10 { cur = cur - 1; }
+    // A Doxygen block comment immediately above the declaration.
+    let pe = cur;
+    let pe2 = pe;
+    if pe2 > 0 && data[pe2 - 1] == 10 { pe2 = pe2 - 1; }
+    if pe2 > 0 && data[pe2 - 1] == 13 { pe2 = pe2 - 1; }
+    let pls = pe2;
+    while pls > 0 && data[pls - 1] != 10 { pls = pls - 1; }
+    let pt = pe2;
+    while pt > pls && (data[pt - 1] == 32 || data[pt - 1] == 9) { pt = pt - 1; }
+    if pt >= pls + 2 && data[pt - 1] == 47 && data[pt - 2] == 42 {
+        // Previous line ends with */. Find its opening /*.
+        let bs = pt - 2;
+        let found = false;
+        let bstart = usize(0);
+        while bs > 0 {
+            bs = bs - 1;
+            if data[bs] == 47 && bs + 1 < pt && data[bs + 1] == 42 {
+                found = true;
+                bstart = bs;
+                break;
+            };
+        };
+        if found && doc_line_lead_ok(data, bstart) && bstart + 2 < pt && data[bstart + 2] == 42 {
+            text::TextBuf bb;
+            text::tb_init(bb);
+            let i2 = bstart + 3;
+            let bend = pt - 2;
+            while i2 < bend {
+                let ls = i2;
+                while i2 < bend && data[i2] != 10 { i2 = i2 + 1; }
+                let le = i2;
+                let s2 = ls;
+                while s2 < le && (data[s2] == 32 || data[s2] == 9) { s2 = s2 + 1; }
+                if s2 < le && data[s2] == 42 {
+                    s2 = s2 + 1;
+                    if s2 < le && data[s2] == 32 { s2 = s2 + 1; };
+                };
+                let e2 = le;
+                while e2 > s2 && data[e2 - 1] == 13 { e2 = e2 - 1; };
+                if s2 < e2 { for (usize k = s2; k < e2; k = k + 1) { text::tb_putc(a, bb, c8(data[k])); } };
+                if i2 < bend { text::tb_putc(a, bb, 10); i2 = i2 + 1; };
+            };
+            let out = text::tb_view(bb);
+            // Trim leading and trailing blank lines.
+            let s3 = usize(0);
+            let e3 = out.length;
+            while s3 < e3 && (out.data[s3] == 10 || out.data[s3] == 13) { s3 = s3 + 1; }
+            while e3 > s3 && (out.data[e3 - 1] == 10 || out.data[e3 - 1] == 13 || out.data[e3 - 1] == 32) { e3 = e3 - 1; }
+            while s3 < e3 && (out.data[s3] == 32) { s3 = s3 + 1; }
+            return libAether::v0::str::slice(out, s3, e3);
+        };
+    };
+    libAether::v0::vec::Vec<libAether::v0::str::StrView> lines;
+    lines.init();
+    let p = cur;
+    let le = p;
+    while true {
+        let start = le;
+        if start > 0 && data[start - 1] == 10 { start = start - 1; };
+        if start > 0 && data[start - 1] == 13 { start = start - 1; };
+        let ls = start;
+        while ls > 0 && data[ls - 1] != 10 { ls = ls - 1; };
+        let s = ls;
+        let e = start;
+        while s < e && (data[s] == 32 || data[s] == 9) { s = s + 1; };
+        let is_doc = false;
+        if e - s >= 3 && data[s] == 47 && data[s + 1] == 47 && (data[s + 2] == 47 || data[s + 2] == 33) {
+            is_doc = true;
+        };
+        if is_doc {
+            let ds = s + 3;
+            while ds < e && (data[ds] == 32 || data[ds] == 9) { ds = ds + 1; };
+            lines.push(a, libAether::v0::str::StrView { .data = (c8*)data + ds, .length = e - ds });
+        } else {
+            let blank = true;
+            for (usize k = s; k < e; k = k + 1) {
+                if data[k] != 32 && data[k] != 9 && data[k] != 13 { blank = false; break; };
+            };
+            break;;
+        };
+        if ls == 0 { break; };
+        le = ls;
+    };
+    if lines.len == 0 { return esv(); };
+    text::TextBuf b;
+    text::tb_init(b);
+    for (usize i = lines.len; i > 0; i = i - 1) {
+        if i != lines.len { text::tb_putc(a, b, '\n'); };
+        text::tb_view_add(a, b, lines.data[i - 1]);
+    };
+    return text::tb_view(b);
+};
+
+void append_sv(libAether::v0::alloc::Arena& a, text::TextBuf& b, libAether::v0::str::StrView s) {
+    text::tb_view_add(a, b, s);
+};
+
+// Reads declaration modifiers from the header tokens before the name.
+u32 decl_flags(Doc& d, u32 full_start, u32 full_end, u32 name_start, bool is_pub, bool is_comptime, bool is_trait) {
+    u32 f = 0;
+    if is_pub { f = f | SF_PUB; };
+    if is_comptime { f = f | SF_COMPTIME; };
+    if is_trait { f = f | SF_TRAIT; };
+    if full_start < name_start {
+        usize i = token_lower_bound(d, full_start);
+        while i + 1 < d.tokens.len {
+            token::Token t = d.tokens.items[i];
+            if t.span.start >= name_start || t.span.start >= full_end { break; };
+            if t.kind == token::TokenKind::Ident {
+                if sv_eq(t.text, cstr_view("static")) { f = f | SF_STATIC; }
+                else if sv_eq(t.text, cstr_view("private")) { f = f | SF_PRIVATE; }
+                else if sv_eq(t.text, cstr_view("const")) { f = f | SF_CONST; }
+                else if sv_eq(t.text, cstr_view("deprecated")) { f = f | SF_DEPRECATED; }
+                else if sv_eq(t.text, cstr_view("inline")) { f = f | SF_INLINE; }
+                else if sv_eq(t.text, cstr_view("extern")) { f = f | SF_EXTERN; }
+                else if sv_eq(t.text, cstr_view("let")) { f = f | SF_LET; }
+                else if sv_eq(t.text, cstr_view("safe")) { f = f | SF_SAFE; };
+            } else if t.kind == token::TokenKind::At && i + 1 < d.tokens.len {
+                if d.tokens.items[i + 1].kind == token::TokenKind::Ident && sv_eq(d.tokens.items[i + 1].text, cstr_view("deprecated")) { f = f | SF_DEPRECATED; };
+            };
+            i = i + 1;
+        };
+    };
+    return f;
+};
+
+void collect_type_params(Doc& d, u32 id, libAether::v0::alloc::Arena& a, libAether::v0::vec::Vec<Symbol>& out, libAether::v0::str::StrView fnq, libAether::v0::str::StrView& tparams) {
+    ast::AstNode* n = ast::ast_get(d.unit, id);
+    if n == null { return; };
+    text::TextBuf tb;
+    text::tb_init(tb);
+    let first = true;
+    u32 ch = n->first_child;
+    while ch != 0 {
+        ast::AstNode* c = ast::ast_get(d.unit, ch);
+        if c == null { break; };
+        if c->kind == ast::NodeKind::TypeParam {
+            if !first { text::tb_str(a, tb, ", "); };
+            first = false;
+            text::tb_view_add(a, tb, c->text);
+            if c->text.length > 0 {
+                source::Span psp = name_span(d, c->span, c->text);
+                Symbol tps = Symbol {
+                    .name = c->text, .detail = cstr_view("type parameter"), .scope = fnq,
+                    .qname = join_qname(a, fnq, c->text), .args = esv(), .tparams = esv(),
+                    .doc = esv(), .kind = SK_TYPE_PARAM, .start = psp.start, .end = psp.end,
+                    .full_start = c->span.start, .full_end = c->span.end, .flags = 0,
+                    .readonly = false, .anon_c8 = false
+                };
+                out.push(a, tps);
+            };
+        };
+        ch = c->next_sibling;
+    };
+    tparams = text::tb_view(tb);
+};
+
+void collect_generic_type_params(Doc& d, ast::AstNode* node, libAether::v0::alloc::Arena& a, libAether::v0::vec::Vec<Symbol>& out, libAether::v0::str::StrView qn) {
+    if node == null || node->text2.length == 0 { return; };
+    let started = false;
+    let depth = 0;
+    let expect = false;
+    usize i = token_lower_bound(d, node->span.start);
+    while i < d.tokens.len {
+        token::Token t = d.tokens.items[i];
+        if t.span.start >= node->span.end { break; };
+        i = i + 1;
+        if !started {
+            if t.kind == token::TokenKind::Lt { started = true; depth = 1; expect = true; };
+            continue;
+        };
+        if t.kind == token::TokenKind::Lt { depth = depth + 1; continue; };
+        if t.kind == token::TokenKind::Gt { depth = depth - 1; if depth <= 0 { break; }; continue; };
+        if depth != 1 { continue; };
+        if t.kind == token::TokenKind::Comma { expect = true; continue; };
+        if expect && t.kind == token::TokenKind::Ident {
+            expect = false;
+            Symbol ps = Symbol {
+                .name = t.text, .detail = cstr_view("type parameter"), .scope = qn,
+                .qname = join_qname(a, qn, t.text), .args = esv(), .tparams = esv(),
+                .doc = esv(), .kind = SK_TYPE_PARAM, .start = t.span.start, .end = t.span.end,
+                .full_start = t.span.start, .full_end = t.span.end, .flags = 0,
+                .readonly = false, .anon_c8 = false
+            };
+            out.push(a, ps);
+        };
+    };
+};
+
+u32 mix32(u32 x) {
+    x = x * u32(2654435761u32);
+    x = x ^ (x / 65536);
+    x = x * u32(2246822519u32);
+    x = x ^ (x / 8192);
+    return x;
+};
+
+pub class StartSet {
+        public:
+    u32* slots;
+    u32 cap;
+    u32 len;
+
+        public:
+    void put(u32 st) {
+        using this;
+        if cap == 0 || slots == null { return; };
+    u32 mask = cap - 1;
+    let h = mix32(st) & mask;
+    for (u32 p = 0; p < cap; p = p + 1) {
+        if slots[h] == 0 { slots[h] = st + 1; return; };
+        if slots[h] == st + 1 { return; };
+        h = (h + 1) & (cap - 1);
+    };
+};
+
+    void init(libAether::v0::alloc::Arena& a, u32 expected) {
+        using this;
+        u32 cap = 16;
+    while cap < expected * 2 + 8 { cap = cap * 2; };
+    slots = libAether::v0::alloc::arena_alloc_type<u32>(a, usize(cap));
+    cap = cap;
+    len = 0;
+    if slots == null { cap = 0; };
+};
+
+    void add(libAether::v0::alloc::Arena& a, u32 st) {
+        using this;
+        if cap == 0 || slots == null { return; };
+    if len * 2 + 2 >= cap {
+        u32 oldcap = cap;
+        u32* old = slots;
+        u32 ncap = oldcap * 2;
+        u32* ns = libAether::v0::alloc::arena_alloc_type<u32>(a, usize(ncap));
+        if ns == null { return; };
+        slots = ns;
+        cap = ncap;
+        len = 0;
+        for (u32 i = 0; i < oldcap; i = i + 1) {
+            u32 v = old[i];
+            if v != 0 { this.put(v - 1); len = len + 1; };
+        };
+    };
+    u32 mask = cap - 1;
+    let h = mix32(st) & mask;
+    for (u32 p = 0; p < cap; p = p + 1) {
+        if slots[h] == 0 { slots[h] = st + 1; len = len + 1; return; };
+        if slots[h] == st + 1 { return; };
+        h = (h + 1) & (cap - 1);
+    };
+};
+
+    bool has(u32 st) {
+        using this;
+        if cap == 0 || slots == null { return false; };
+    u32 mask = cap - 1;
+    let h = mix32(st) & mask;
+    for (u32 p = 0; p < cap; p = p + 1) {
+        if slots[h] == 0 { return false; };
+        if slots[h] == st + 1 { return true; };
+        h = (h + 1) & (cap - 1);
+    };
+    return false;
+};
+};
+
+
+
+
+
+// Token pass for anonymous types, anonymous functions and method pointers.
+void collect_token_symbols(Doc& d, libAether::v0::alloc::Arena& a, libAether::v0::vec::Vec<Symbol>& out, StartSet& ss) {
+    usize n = d.tokens.len;
+    usize i = 1;
+    while i + 2 < n {
+        token::Token t = d.tokens.items[i];
+        if t.kind == token::TokenKind::LBrace {
+            usize close = 0;
+            if d.brace_close != null { close = usize(d.brace_close[i]); };
+            if close != 0 && close + 2 < n {
+                token::Token nm = d.tokens.items[close + 1];
+                token::Token nx = d.tokens.items[close + 2];
+                if nm.kind == token::TokenKind::Ident && !token::token_is_keyword(nm.text) {
+                    if nx.kind == token::TokenKind::LParen {
+                        usize pe = 0;
+                        if d.paren_close != null { pe = usize(d.paren_close[close + 2]); };
+                        if pe == 0 { pe = close + 2; };
+                        libAether::v0::str::StrView arg = esv();
+                        if pe > close + 2 { arg = libAether::v0::str::slice(d.text, d.tokens.items[close + 2].span.end, d.tokens.items[pe].span.start); };
+                        if !ss.has(nm.span.start) {
+                            text::TextBuf db;
+                            text::tb_init(db);
+                            text::tb_str(a, db, "{ ... } ");
+                            append_sv(a, db, nm.text);
+                            text::tb_putc(a, db, '(');
+                            append_sv(a, db, arg);
+                            text::tb_putc(a, db, ')');
+                            Symbol s = Symbol {
+                                .name = nm.text, .detail = text::tb_view(db), .scope = esv(),
+                                .qname = nm.text, .args = arg, .tparams = esv(),
+                                .doc = doc_before(a, d.text, t.span.start), .kind = SK_FUNCTION,
+                                .start = nm.span.start, .end = nm.span.end, .readonly = false, .anon_c8 = false
+                            };
+                            out.push(a, s);
+                            ss.add(a, nm.span.start);
+                        };
+                    } else if nx.kind == token::TokenKind::Semi || nx.kind == token::TokenKind::Assign || nx.kind == token::TokenKind::Comma {
+                        libAether::v0::str::StrView* fnames;
+                        u32* fstarts;
+                        u32* fends;
+                        usize fcap = 64;
+                        fnames = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(a, fcap);
+                        fstarts = libAether::v0::alloc::arena_alloc_type<u32>(a, fcap);
+                        fends = libAether::v0::alloc::arena_alloc_type<u32>(a, fcap);
+                        usize fn = 0;
+                        if fnames != null && fstarts != null && fends != null {
+                            usize k = i + 1;
+                            let have_last = false;
+                            token::Token last = t;
+                            u32 bd = 0;
+                            while k < close {
+                                token::Token ft = d.tokens.items[k];
+                                if ft.kind == token::TokenKind::LBrace { bd = bd + 1; }
+                                else if ft.kind == token::TokenKind::RBrace { if bd > 0 { bd = bd - 1; }; }
+                                else if bd == 0 && ft.kind == token::TokenKind::Semi {
+                                    if have_last && fn < fcap { fnames[fn] = last.text; fstarts[fn] = last.span.start; fends[fn] = last.span.end; fn = fn + 1; };
+                                    have_last = false;
+                                } else if bd == 0 && ft.kind == token::TokenKind::Ident {
+                                    last = ft; have_last = true;
+                                };
+                                k = k + 1;
+                            };
+                        };
+                        {
+                            text::TextBuf db;
+                            text::tb_init(db);
+                            text::tb_str(a, db, "anonymous type ");
+                            append_sv(a, db, nm.text);
+                            Symbol s = Symbol {
+                                .name = nm.text, .detail = text::tb_view(db), .scope = esv(),
+                                .qname = nm.text, .args = esv(), .tparams = esv(),
+                                .doc = doc_before(a, d.text, t.span.start), .kind = SK_VARIABLE,
+                                .start = nm.span.start, .end = nm.span.end, .readonly = false, .anon_c8 = true
+                            };
+                            out.push(a, s);
+                            ss.add(a, nm.span.start);
+                            usize f = 0;
+                            while f < fn {
+                                text::TextBuf fb;
+                                text::tb_init(fb);
+                                append_sv(a, fb, nm.text);
+                                text::tb_str(a, fb, "::");
+                                append_sv(a, fb, fnames[f]);
+                                Symbol ps = Symbol {
+                                    .name = fnames[f], .detail = cstr_view("anonymous field"), .scope = nm.text,
+                                    .qname = text::tb_view(fb), .args = esv(), .tparams = esv(),
+                                    .doc = esv(), .kind = SK_PROPERTY, .start = fstarts[f], .end = fends[f],
+                                    .readonly = false, .anon_c8 = false
+                                };
+                                out.push(a, ps);
+                                ss.add(a, fstarts[f]);
+                                f = f + 1;
+                            };
+                        };
+                    };
+                };
+            };
+        } else if t.kind == token::TokenKind::Ident && text::sv_eq_cstr(t.text, "method") {
+            usize j = i + 1;
+            usize last = 0;
+            u32 depth = 0;
+            while j + 1 < n {
+                token::TokenKind k = d.tokens.items[j].kind;
+                if k == token::TokenKind::LParen || k == token::TokenKind::LBracket || k == token::TokenKind::LBrace { depth = depth + 1; }
+                else if k == token::TokenKind::RParen || k == token::TokenKind::RBracket || k == token::TokenKind::RBrace { if depth > 0 { depth = depth - 1; }; }
+                else if depth == 0 && (k == token::TokenKind::Semi || k == token::TokenKind::Assign || k == token::TokenKind::Comma) { break; }
+                if depth == 0 && k == token::TokenKind::Ident && !token::token_is_keyword(d.tokens.items[j].text) { last = j; };
+                j = j + 1;
+            };
+            if last != 0 && last > i + 1 {
+                token::Token nm = d.tokens.items[last];
+                if !ss.has(nm.span.start) {
+                    text::TextBuf db;
+                    text::tb_init(db);
+                    append_sv(a, db, libAether::v0::str::slice(d.text, t.span.start, nm.span.end));
+                    Symbol s = Symbol {
+                        .name = nm.text, .detail = text::tb_view(db), .scope = esv(),
+                        .qname = nm.text, .args = esv(), .tparams = esv(),
+                        .doc = esv(), .kind = SK_VARIABLE, .start = nm.span.start,
+                        .end = nm.span.end, .readonly = false, .anon_c8 = false
+                    };
+                    out.push(a, s);
+                    ss.add(a, nm.span.start);
+                };
+            };
+        };
+        i = i + 1;
+    };
+};
+
+void collect_params(Doc& d, u32 id, libAether::v0::alloc::Arena& a, libAether::v0::vec::Vec<Symbol>& out, libAether::v0::str::StrView fnq, libAether::v0::str::StrView& args) {
+    ast::AstNode* n = ast::ast_get(d.unit, id);
+    if n == null { return; };
+    text::TextBuf tb;
+    text::tb_init(tb);
+    let first = true;
+    u32 ch = n->first_child;
+    while ch != 0 {
+        ast::AstNode* c = ast::ast_get(d.unit, ch);
+        if c == null { break; };
+        if c->kind == ast::NodeKind::Param {
+            if !first { text::tb_str(a, tb, ", "); };
+            first = false;
+            append_sv(a, tb, c->text2);
+            if c->text.length > 0 {
+                text::tb_putc(a, tb, ' ');
+                text::tb_view_add(a, tb, c->text);
+            };
+            if c->text.length > 0 {
+                source::Span ps = name_span(d, c->span, c->text);
+                let pflags = 0;
+                if text::sv_starts_with_cstr(c->text2, "const ") { pflags = pflags | SF_CONST; };
+                Symbol psym = Symbol {
+                    .name = c->text, .detail = c->text2, .scope = fnq,
+                    .qname = join_qname(a, fnq, c->text), .args = esv(), .tparams = esv(),
+                    .doc = esv(), .kind = SK_PARAM, .start = ps.start, .end = ps.end,
+                    .full_start = c->span.start, .full_end = c->span.end, .flags = pflags,
+                    .readonly = false, .anon_c8 = false
+                };
+                out.push(a, psym);
+            };
+        };
+        ch = c->next_sibling;
+    };
+    args = text::tb_view(tb);
+};
+
+pub libAether::v0::str::StrView dup_sv(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView s) {
+    if s.length == 0 { return esv(); };
+    c8* p = (c8*)libAether::v0::alloc::arena_alloc_bytes(a, s.length + 1, 1);
+    if p == null { return esv(); };
+    for (usize i = 0; i < s.length; i = i + 1) { p[i] = s.data[i]; };
+    p[s.length] = 0;
+    return libAether::v0::str::StrView { .data = p, .length = s.length };
+};
+
+pub void doc_init(Doc& d) {
+    d.uri = esv();
+    d.path = esv();
+    d.text = esv();
+    d.open = false;
+    source::sm_init(d.sm);
+    d.syms = null;
+    d.sym_count = 0;
+    d.arena = libAether::v0::alloc::arena_new();
+    d.line_starts = null;
+    d.line_count = 0;
+    d.line_ascii = null;
+    d.name_slots = null;
+    d.name_cap = 0;
+    d.span_slots = null;
+    d.span_cap = 0;
+    d.brace_close = null;
+    d.paren_close = null;
+};
+
+pub void doc_free(Doc& d) {
+    d.arena.reset();
+    d.uri = esv();
+    d.path = esv();
+    d.text = esv();
+    d.syms = null;
+    d.sym_count = 0;
+    d.line_starts = null;
+    d.line_count = 0;
+    d.line_ascii = null;
+    d.name_slots = null;
+    d.name_cap = 0;
+    d.span_slots = null;
+    d.span_cap = 0;
+    d.brace_close = null;
+    d.paren_close = null;
+};
+
+u32 sv_hash(libAether::v0::str::StrView s) {
+    let h = u32(2166136261u32);
+    for (usize i = 0; i < s.length; i = i + 1) {
+        h = h ^ u32(u8(s.data[i]));
+        h = h * u32(16777619u32);
+    };
+    return h;
+};
+
+pub class StrSet {
+        public:
+    libAether::v0::str::StrView* keys;
+    u32 cap;
+
+        public:
+    void insert(libAether::v0::str::StrView key) {
+        using this;
+        if cap == 0 || keys == null || key.length == 0 { return; };
+    u32 mask = cap - 1;
+    let h = sv_hash(key) & mask;
+    for (u32 p = 0; p < cap; p = p + 1) {
+        if keys[h].length == 0 { keys[h] = key; return; };
+        if sv_eq(keys[h], key) { return; };
+        h = (h + 1) & (cap - 1);
+    };
+};
+
+    bool has(libAether::v0::str::StrView key) {
+        using this;
+        if cap == 0 || keys == null || key.length == 0 { return false; };
+    u32 mask = cap - 1;
+    let h = sv_hash(key) & mask;
+    for (u32 p = 0; p < cap; p = p + 1) {
+        if keys[h].length == 0 { return false; };
+        if sv_eq(keys[h], key) { return true; };
+        h = (h + 1) & (cap - 1);
+    };
+    return false;
+};
+};
+
+
+
+void build_type_set(libAether::v0::alloc::Arena& a, libAether::v0::vec::Vec<Symbol>& out, StrSet& ts) {
+    u32 cap = 16;
+    while cap < u32(out.len) * 2 + 8 { cap = cap * 2; };
+    ts.cap = cap;
+    ts.keys = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(a, usize(cap));
+    if ts.keys == null { ts.cap = 0; return; };
+    for (usize i = 0; i < out.len; i = i + 1) {
+        u32 k = out.data[i].kind;
+        if k == SK_CLASS || k == SK_STRUCT || k == SK_ENUM { ts.insert(out.data[i].name); };
+    };
+};
+
+void build_match_tables(Doc& d) {
+    libAether::v0::alloc::Arena& a = d.arena;
+    usize n = d.tokens.len;
+    if n == 0 { return; };
+    d.brace_close = libAether::v0::alloc::arena_alloc_type<u32>(a, n);
+    d.paren_close = libAether::v0::alloc::arena_alloc_type<u32>(a, n);
+    if d.brace_close == null || d.paren_close == null { d.brace_close = null; d.paren_close = null; return; };
+    for (usize i = 0; i < n; i = i + 1) { d.brace_close[i] = 0; d.paren_close[i] = 0; };
+    libAether::v0::vec::Vec<u32> bs;
+    bs.init();
+    libAether::v0::vec::Vec<u32> ps;
+    ps.init();
+    for (usize i = 0; i < n; i = i + 1) {
+        token::TokenKind k = d.tokens.items[i].kind;
+        if k == token::TokenKind::LBrace { bs.push(a, u32(i)); }
+        else if k == token::TokenKind::RBrace {
+            if bs.len > 0 { bs.len = bs.len - 1; d.brace_close[usize(bs.data[bs.len])] = u32(i); };
+        } else if k == token::TokenKind::LParen { ps.push(a, u32(i)); }
+        else if k == token::TokenKind::RParen {
+            if ps.len > 0 { ps.len = ps.len - 1; d.paren_close[usize(ps.data[ps.len])] = u32(i); };
+        };
+    };
+};
+
+void build_lines(Doc& d) {
+    libAether::v0::alloc::Arena& a = d.arena;
+    u8* data = (u8*)d.text.data;
+    usize n = d.text.length;
+    u32 lines = 1;
+    for (usize i = 0; i < n; i = i + 1) { if data[i] == 10 { lines = lines + 1; } };
+    d.line_starts = libAether::v0::alloc::arena_alloc_type<u32>(a, usize(lines));
+    if d.line_starts == null { d.line_count = 0; return; };
+    d.line_count = lines;
+    d.line_starts[0] = 0;
+    let li = u32(1);
+    for (usize i = 0; i < n; i = i + 1) {
+        if data[i] == 10 { d.line_starts[li] = u32(i + 1); li = li + 1; };
+    };
+    d.line_ascii = (u8*)libAether::v0::alloc::arena_alloc_bytes(a, usize(lines), 1);
+    if d.line_ascii == null { return; };
+    for (u32 k = 0; k < lines; k = k + 1) {
+        let s0 = usize(d.line_starts[k]);
+        let e0 = usize(d.text.length);
+        if k + 1 < lines { e0 = usize(d.line_starts[k + 1]); };
+        let ascii = u8(1);
+        for (usize q = s0; q < e0; q = q + 1) { if data[q] >= 128 { ascii = 0; break; } };
+        d.line_ascii[k] = ascii;
+    };
+};
+
+void build_sym_index(Doc& d) {
+    libAether::v0::alloc::Arena& a = d.arena;
+    u32 n = u32(d.sym_count);
+    u32 cap = 16;
+    while cap < n * 2 + 8 { cap = cap * 2; };
+    d.name_cap = cap;
+    d.name_slots = libAether::v0::alloc::arena_alloc_type<u32>(a, usize(cap));
+    d.span_cap = cap;
+    d.span_slots = libAether::v0::alloc::arena_alloc_type<u32>(a, usize(cap));
+    if d.name_slots == null { d.name_cap = 0; };
+    if d.span_slots == null { d.span_cap = 0; };
+    for (usize i = 0; i < d.sym_count; i = i + 1) {
+        Symbol& sym = d.syms[i];
+        if d.name_cap > 0 {
+            let h = sv_hash(sym.name) & (d.name_cap - 1);
+            for (u32 p = 0; p < d.name_cap; p = p + 1) {
+                u32 v = d.name_slots[h];
+                if v == 0 { d.name_slots[h] = u32(i) + 1; break; };
+                if sv_eq(d.syms[usize(v - 1)].name, sym.name) { break; };
+                h = (h + 1) & (d.name_cap - 1);
+            };
+        };
+        if d.span_cap > 0 {
+            let h = mix32(sym.start) & (d.span_cap - 1);
+            for (u32 p = 0; p < d.span_cap; p = p + 1) {
+                u32 v = d.span_slots[h];
+                if v == 0 { d.span_slots[h] = u32(i) + 1; break; };
+                if d.syms[usize(v - 1)].start == sym.start { break; };
+                h = (h + 1) & (d.span_cap - 1);
+            };
+        };
+    };
+};
+
+pub i64 sym_by_name(Doc& d, libAether::v0::str::StrView name) {
+    if d.name_slots == null || d.name_cap == 0 {
+        for (usize i = 0; i < d.sym_count; i = i + 1) {
+            if sv_eq(d.syms[i].name, name) { return i64(i); };
+        };
+        return -1;
+    };
+    let h = sv_hash(name) & (d.name_cap - 1);
+    for (u32 p = 0; p < d.name_cap; p = p + 1) {
+        u32 v = d.name_slots[h];
+        if v == 0 { return -1; };
+        usize si = usize(v - 1);
+        if si < d.sym_count && sv_eq(d.syms[si].name, name) { return i64(si); };
+        h = (h + 1) & (d.name_cap - 1);
+    };
+    return -1;
+};
+
+pub i64 sym_by_span(Doc& d, u32 st, u32 en, libAether::v0::str::StrView name) {
+    if d.span_slots == null || d.span_cap == 0 { return -1; };
+    let h = mix32(st) & (d.span_cap - 1);
+    for (u32 p = 0; p < d.span_cap; p = p + 1) {
+        u32 v = d.span_slots[h];
+        if v == 0 { return -1; };
+        usize si = usize(v - 1);
+        if si < d.sym_count && d.syms[si].start == st {
+            if d.syms[si].end == en && sv_eq(d.syms[si].name, name) { return i64(si); };
+            return -1;
+        };
+        h = (h + 1) & (d.span_cap - 1);
+    };
+    return -1;
+};
+
+pub void analyze_into(Doc& d, libAether::v0::str::StrView uri, c8* path, libAether::v0::str::StrView text) {
+    doc_init(d);
+    libAether::v0::alloc::Arena& a = d.arena;
+    d.uri = dup_sv(a, uri);
+    let pv = esv();
+    if path != null { pv = cstr_view(path); };
+    d.path = dup_sv(a, pv);
+    d.text = dup_sv(a, text);
+    d.open = false;
+    catpp::Environment env;
+    env.attach(a);
+    catpp::Unit u;
+    env.parse(d.text, (c8*)d.path.data, u);
+    d.tokens = u.tokens;
+    d.unit = u.unit;
+    d.diags = u.diags;
+    build_match_tables(d);
+
+    libAether::v0::vec::Vec<Symbol> out;
+    out.init();
+
+    usize n = d.unit.len;
+    let xs = (libAether::v0::str::StrView*)libAether::v0::alloc::arena_alloc_bytes(a, (n + 1) * sizeof(libAether::v0::str::StrView), 8);
+    if xs != null {
+        for (usize i = 0; i <= n; i = i + 1) { xs[i] = esv(); };
+    };
+    for (usize id = 1; id <= n; id = id + 1) {
+        ast::AstNode* node = ast::ast_get(d.unit, u32(id));
+        if node == null { continue; };
+        let base = esv();
+        if node->parent != 0 && usize(node->parent) <= n && xs != null { base = xs[usize(node->parent)]; };
+        let next_scope = base;
+        if node->kind == ast::NodeKind::Module {
+            if id == 1 {
+                next_scope = esv();
+            } else {
+                let qn = join_qname(a, base, node->text);
+                next_scope = qn;
+                source::Span sp = name_span(d, node->span, node->text);
+                text::TextBuf db;
+                text::tb_init(db);
+                text::tb_str(a, db, "module ");
+                append_sv(a, db, node->text);
+                let sflags = decl_flags(d, node->span.start, node->span.end, sp.start, node->flags.is_pub, node->flags.is_comptime, false);
+                Symbol s = Symbol {
+                    .name = node->text, .detail = text::tb_view(db),
+                    .scope = base, .qname = qn, .args = esv(), .tparams = esv(),
+                    .doc = doc_before(a, text, node->span.start), .kind = SK_MODULE,
+                    .start = sp.start, .end = sp.end, .full_start = node->span.start, .full_end = node->span.end, .flags = sflags,
+                    .readonly = false, .anon_c8 = false
+                };
+                out.push(a, s);
+            };
+        } else if node->kind == ast::NodeKind::Namespace {
+            // `namespace a::b { ... };` gets one symbol per path segment so
+            // hover, go to definition and member lists work for each part.
+            let cur_qn = base;
+            let saw_kw = false;
+            usize ti = token_lower_bound(d, node->span.start);
+            while ti < d.tokens.len {
+                token::Token nt = d.tokens.items[ti];
+                if nt.span.start >= node->span.end { break; };
+                if nt.kind == token::TokenKind::LBrace || nt.kind == token::TokenKind::Semi { break; };
+                if nt.kind == token::TokenKind::Ident {
+                    if !saw_kw && sv_eq(nt.text, cstr_view("namespace")) { saw_kw = true; ti = ti + 1; continue; };
+                    saw_kw = true;
+                    let seg = nt.text;
+                    let sqn = join_qname(a, cur_qn, seg);
+                    text::TextBuf db;
+                    text::tb_init(db);
+                    text::tb_str(a, db, "namespace ");
+                    append_sv(a, db, sqn);
+                    let sflags = decl_flags(d, node->span.start, node->span.end, nt.span.start, node->flags.is_pub, node->flags.is_comptime, false);
+                    Symbol s = Symbol {
+                        .name = seg, .detail = text::tb_view(db),
+                        .scope = cur_qn, .qname = sqn, .args = esv(), .tparams = esv(),
+                        .doc = doc_before(a, text, node->span.start), .kind = SK_NAMESPACE,
+                        .start = nt.span.start, .end = nt.span.end, .full_start = node->span.start, .full_end = node->span.end, .flags = sflags,
+                        .readonly = false, .anon_c8 = false
+                    };
+                    out.push(a, s);
+                    cur_qn = sqn;
+                };
+                ti = ti + 1;
+            };
+            next_scope = cur_qn;
+        } else if node->kind == ast::NodeKind::Struct {
+            let is_class = node_has_class_keyword(d, node->span);
+            let qn = join_qname(a, base, node->text);
+            next_scope = qn;
+            source::Span sp = name_span(d, node->span, node->text);
+            let kind = SK_STRUCT;
+            if is_class { kind = SK_CLASS; };
+            text::TextBuf db;
+            text::tb_init(db);
+            if is_class { text::tb_str(a, db, "class "); } else { text::tb_str(a, db, "struct "); };
+            append_sv(a, db, node->text);
+            if node->text2.length > 0 {
+                text::tb_str(a, db, " <");
+                append_sv(a, db, node->text2);
+                text::tb_str(a, db, ">");
+            };
+            let sflags = decl_flags(d, node->span.start, node->span.end, sp.start, node->flags.is_pub, node->flags.is_comptime, false);
+            Symbol s = Symbol {
+                .name = node->text, .detail = text::tb_view(db), .scope = base, .qname = qn,
+                .args = esv(), .tparams = node->text2, .doc = doc_before(a, text, node->span.start),
+                .kind = kind, .start = sp.start, .end = sp.end, .full_start = node->span.start, .full_end = node->span.end, .flags = sflags,
+                .readonly = false, .anon_c8 = false
+            };
+            out.push(a, s);
+            // Generic type parameters become parameter symbols.
+            collect_generic_type_params(d, node, a, out, qn);
+        } else if node->kind == ast::NodeKind::EnumDecl || node->kind == ast::NodeKind::EnumStruct {
+            let qn = join_qname(a, base, node->text);
+            next_scope = qn;
+            source::Span sp = name_span(d, node->span, node->text);
+            text::TextBuf db;
+            text::tb_init(db);
+            if node->kind == ast::NodeKind::EnumStruct { text::tb_str(a, db, "enum struct "); } else { text::tb_str(a, db, "enum "); };
+            append_sv(a, db, node->text);
+            let sflags = decl_flags(d, node->span.start, node->span.end, sp.start, node->flags.is_pub, node->flags.is_comptime, false);
+            Symbol s = Symbol {
+                .name = node->text, .detail = text::tb_view(db), .scope = base, .qname = qn,
+                .args = esv(), .tparams = node->text2, .doc = doc_before(a, text, node->span.start),
+                .kind = SK_ENUM, .start = sp.start, .end = sp.end, .full_start = node->span.start, .full_end = node->span.end, .flags = sflags,
+                .readonly = false, .anon_c8 = false
+            };
+            out.push(a, s);
+            collect_generic_type_params(d, node, a, out, qn);
+        } else if node->kind == ast::NodeKind::Function {
+            let qn = join_qname(a, base, node->text);
+            next_scope = qn;
+            source::Span sp = name_span(d, node->span, node->text);
+            libAether::v0::str::StrView tps = esv();
+            libAether::v0::str::StrView args = esv();
+            collect_type_params(d, u32(id), a, out, qn, tps);
+            collect_params(d, u32(id), a, out, qn, args);
+            text::TextBuf db;
+            text::tb_init(db);
+            if node->text2.length > 0 {
+                append_sv(a, db, node->text2);
+                text::tb_putc(a, db, ' ');
+            };
+            append_sv(a, db, node->text);
+            if tps.length > 0 {
+                text::tb_putc(a, db, '<');
+                append_sv(a, db, tps);
+                text::tb_putc(a, db, '>');
+            };
+            text::tb_putc(a, db, '(');
+            append_sv(a, db, args);
+            text::tb_putc(a, db, ')');
+            let fkind = SK_FUNCTION;
+            if node->flags.is_trait { fkind = SK_TRAIT; };
+            let sflags = decl_flags(d, node->span.start, node->span.end, sp.start, node->flags.is_pub, node->flags.is_comptime, node->flags.is_trait);
+            Symbol s = Symbol {
+                .name = node->text, .detail = text::tb_view(db), .scope = base, .qname = qn,
+                .args = args, .tparams = tps, .doc = doc_before(a, text, node->span.start),
+                .kind = fkind, .start = sp.start, .end = sp.end, .full_start = node->span.start, .full_end = node->span.end, .flags = sflags,
+                .readonly = false, .anon_c8 = false
+            };
+            out.push(a, s);
+        } else if node->kind == ast::NodeKind::Field {
+            if node->text.length > 0 {
+                source::Span sp = name_span(d, node->span, node->text);
+                text::TextBuf db;
+                text::tb_init(db);
+                append_sv(a, db, node->text2);
+                if node->text2.length > 0 { text::tb_putc(a, db, ' '); };
+                append_sv(a, db, node->text);
+                let anon = text::sv_starts_with_cstr(node->text2, "c8[]");
+                let sflags = decl_flags(d, node->span.start, node->span.end, sp.start, node->flags.is_pub, node->flags.is_comptime, false);
+                Symbol s = Symbol {
+                    .name = node->text, .detail = text::tb_view(db), .scope = base,
+                    .qname = join_qname(a, base, node->text), .args = esv(), .tparams = esv(),
+                    .doc = doc_before(a, text, node->span.start), .kind = SK_FIELD,
+                    .start = sp.start, .end = sp.end, .full_start = node->span.start, .full_end = node->span.end, .flags = sflags,
+                    .readonly = false, .anon_c8 = anon
+                };
+                out.push(a, s);
+            };
+        } else if node->kind == ast::NodeKind::Global || node->kind == ast::NodeKind::Let {
+            if node->text.length > 0 {
+                source::Span sp = name_span(d, node->span, node->text);
+                text::TextBuf db;
+                text::tb_init(db);
+                let ro = false;
+                if node->kind == ast::NodeKind::Let && node->text2.length == 0 {
+                    text::tb_str(a, db, "let ");
+                } else {
+                    if text::sv_starts_with_cstr(node->text2, "const ") { ro = true; };
+                    append_sv(a, db, node->text2);
+                    if node->text2.length > 0 { text::tb_putc(a, db, ' '); };
+                };
+                append_sv(a, db, node->text);
+                let anon = text::sv_starts_with_cstr(node->text2, "c8[]");
+                let sflags = decl_flags(d, node->span.start, node->span.end, sp.start, node->flags.is_pub, node->flags.is_comptime, false);
+                if ro { sflags = sflags | SF_CONST; };
+                Symbol s = Symbol {
+                    .name = node->text, .detail = text::tb_view(db), .scope = base,
+                    .qname = join_qname(a, base, node->text), .args = esv(), .tparams = esv(),
+                    .doc = doc_before(a, text, node->span.start), .kind = SK_VARIABLE,
+                    .start = sp.start, .end = sp.end, .full_start = node->span.start, .full_end = node->span.end, .flags = sflags,
+                    .readonly = ro, .anon_c8 = anon
+                };
+                out.push(a, s);
+            };
+        } else if node->kind == ast::NodeKind::Extension {
+            let qn = join_qname(a, base, node->text);
+            next_scope = qn;
+            source::Span sp = name_span(d, node->span, node->text);
+            text::TextBuf db;
+            text::tb_init(db);
+            text::tb_str(a, db, "extension ");
+            append_sv(a, db, node->text);
+            let sflags = decl_flags(d, node->span.start, node->span.end, sp.start, node->flags.is_pub, node->flags.is_comptime, false);
+            Symbol s = Symbol {
+                .name = node->text, .detail = text::tb_view(db), .scope = base, .qname = qn,
+                .args = esv(), .tparams = esv(), .doc = doc_before(a, text, node->span.start),
+                .kind = SK_EXTENSION, .start = sp.start, .end = sp.end, .full_start = node->span.start, .full_end = node->span.end, .flags = sflags,
+                .readonly = false, .anon_c8 = false
+            };
+            out.push(a, s);
+        } else if node->kind == ast::NodeKind::Variant {
+            if node->text.length > 0 {
+                source::Span sp = name_span(d, node->span, node->text);
+                Symbol s = Symbol {
+                    .name = node->text, .detail = cstr_view("variant"), .scope = base,
+                    .qname = join_qname(a, base, node->text), .args = esv(), .tparams = esv(),
+                    .doc = esv(), .kind = SK_ENUM_MEMBER, .start = sp.start, .end = sp.end,
+                    .full_start = node->span.start, .full_end = node->span.end, .flags = 0,
+                    .readonly = false, .anon_c8 = false
+                };
+                out.push(a, s);
+            };
+        } else if node->kind == ast::NodeKind::TypeAlias {
+            if node->text.length > 0 {
+                source::Span sp = name_span(d, node->span, node->text);
+                let sflags = decl_flags(d, node->span.start, node->span.end, sp.start, node->flags.is_pub, node->flags.is_comptime, false);
+                Symbol s = Symbol {
+                    .name = node->text, .detail = cstr_view("type"), .scope = base,
+                    .qname = join_qname(a, base, node->text), .args = esv(), .tparams = esv(),
+                    .doc = doc_before(a, text, node->span.start), .kind = SK_STRUCT,
+                    .start = sp.start, .end = sp.end, .full_start = node->span.start, .full_end = node->span.end, .flags = sflags,
+                    .readonly = false, .anon_c8 = false
+                };
+                out.push(a, s);
+            };
+        };
+        if xs != null { xs[id] = next_scope; };
+    };
+
+    // Local declarations inside function bodies: typed `Type name = ...;` / `Type name;`
+    // and `let name = ...;`. Skip names already indexed from the AST.
+    StrSet ts;
+    ts.keys = null;
+    ts.cap = 0;
+    build_type_set(a, out, ts);
+    StartSet ss;
+    ss.init(a, u32(out.len) + 64);
+    for (usize si = 0; si < out.len; si = si + 1) { ss.add(a, out.data[si].start); };
+    for (usize ti = 1; ti + 2 < d.tokens.len; ti = ti + 1) {
+        token::Token t = d.tokens.items[ti];
+        if t.kind != token::TokenKind::Ident { continue; };
+        let is_let = text::sv_eq_cstr(t.text, "let");
+        let is_type = token::token_is_type_keyword(t.text);
+        if !is_let && !is_type { is_type = ts.has(t.text); };
+        if !is_let && !is_type { continue; };
+        token::Token name = d.tokens.items[ti + 1];
+        if name.kind != token::TokenKind::Ident { continue; };
+        if token::token_is_keyword(name.text) { continue; };
+        token::Token after = d.tokens.items[ti + 2];
+        if !(after.kind == token::TokenKind::Assign || after.kind == token::TokenKind::Semi) { continue; };
+        if ss.has(name.span.start) { continue; };
+        text::TextBuf db;
+        text::tb_init(db);
+        if is_let {
+            text::tb_str(a, db, "let ");
+        } else {
+            append_sv(a, db, t.text);
+            text::tb_putc(a, db, ' ');
+        };
+        append_sv(a, db, name.text);
+        let uninit = false;
+        let lflags = 0;
+        if is_let { lflags = lflags | SF_LET; };
+        token::Token prev = d.tokens.items[ti - 1];
+        if prev.kind == token::TokenKind::Ident && text::sv_eq_cstr(prev.text, "const") { lflags = lflags | SF_CONST; };
+        if prev.kind == token::TokenKind::Ident && text::sv_eq_cstr(prev.text, "comptime") { lflags = lflags | SF_COMPTIME; };
+        Symbol lsym = Symbol {
+            .name = name.text, .detail = text::tb_view(db), .scope = esv(),
+            .qname = name.text, .args = esv(), .tparams = esv(),
+            .doc = esv(), .kind = SK_VARIABLE, .start = name.span.start,
+            .end = name.span.end, .full_start = name.span.start, .full_end = name.span.end, .flags = lflags,
+            .readonly = false, .anon_c8 = uninit
+        };
+        out.push(a, lsym);
+        ss.add(a, name.span.start);
+    };
+
+    collect_token_symbols(d, a, out, ss);
+    d.syms = out.data;
+    d.sym_count = out.len;
+    // Attach local variables to the innermost enclosing function.
+    for (usize li = 0; li < out.len; li = li + 1) {
+        if out.data[li].kind != SK_VARIABLE || out.data[li].scope.length > 0 || out.data[li].full_end == 0 { continue; };
+        let best = usize(0);
+        let best_len = u32(4294967295);
+        for (usize fi = 0; fi < out.len; fi = fi + 1) {
+            if out.data[fi].kind != SK_FUNCTION && out.data[fi].kind != SK_TRAIT { continue; };
+            if out.data[fi].full_start <= out.data[li].start && out.data[li].start <= out.data[fi].full_end {
+                u32 fe = out.data[fi].full_end;
+                u32 fs = out.data[fi].full_start;
+                u32 rl = fe - fs;
+                if rl < best_len { best_len = rl; best = fi; };
+            };
+        };
+        if best_len != u32(4294967295) {
+            out.data[li].scope = out.data[best].qname;
+            out.data[li].qname = join_qname(a, out.data[best].qname, out.data[li].name);
+        };
+    };
+    d.syms = out.data;
+    d.sym_count = out.len;
+    build_sym_index(d);
+    build_lines(d);
+};
+
+pub Doc analyze(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView uri, c8* path, libAether::v0::str::StrView text) {
+    Doc d;
+    analyze_into(d, uri, path, text);
+    return d;
+};
+
+// Finds the identifier token under a byte offset.
+pub token::Token token_at(Doc& d, u32 off) {
+    if d.tokens.len >= 3 {
+        usize lo = 1;
+        usize hi = d.tokens.len - 2;
+        while lo < hi {
+            usize mid = lo + (hi - lo + 1) / 2;
+            if d.tokens.items[mid].span.start <= off { lo = mid; } else { hi = mid - 1; };
+        };
+        token::Token t = d.tokens.items[lo];
+        if t.span.start <= off && off <= t.span.end { return t; };
+    };
+    token::Token none = token::tl_get(d.tokens, 0);
+    none.kind = token::TokenKind::Eof;
+    none.span = source::span_make(0, 0, 0);
+    none.text = esv();
+    return none;
+};
+
+// ------------------------------------------------------------------ UTF-16 positions
+
+u32 utf16_units(u8 c) {
+    if c < 128 { return 1; };
+    if c >= 194 && c <= 223 { return 1; };
+    if c >= 224 && c <= 239 { return 1; };
+    if c >= 240 { return 2; };
+    return 1;
+};
+
+pub LspPos offset_pos(libAether::v0::str::StrView text, u32 offset) {
+    u8* data = (u8*)text.data;
+    usize n = text.length;
+    usize stop = usize(offset);
+    if stop > n { stop = n; };
+    u32 line = 0;
+    u32 units = 0;
+    usize i = 0;
+    while i < stop {
+        u8 c = data[i];
+        if c == 10 { line = line + 1; units = 0; i = i + 1; }
+        else if c < 128 { units = units + 1; i = i + 1; }
+        else if c < 224 { units = units + 1; i = i + 2; }
+        else if c < 240 { units = units + 1; i = i + 3; }
+        else { units = units + 2; i = i + 4; };
+    };
+    return LspPos { .line = line, .character = units };
+};
+
+pub LspPos doc_pos(Doc& d, u32 offset) {
+    usize stop = usize(offset);
+    if stop > d.text.length { stop = d.text.length; };
+    if d.line_starts == null || d.line_count == 0 { return offset_pos(d.text, offset); };
+    u32 lo = 0;
+    u32 hi = d.line_count - 1;
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2;
+        if usize(d.line_starts[mid]) <= stop { lo = mid; } else { hi = mid - 1; };
+    };
+    u8* data = (u8*)d.text.data;
+    if d.line_ascii != null && d.line_ascii[lo] != 0 {
+        return LspPos { .line = lo, .character = stop - usize(d.line_starts[lo]) };
+    };
+    u32 units = 0;
+    usize i = usize(d.line_starts[lo]);
+    while i < stop {
+        u8 c = data[i];
+        if c < 128 { units = units + 1; i = i + 1; }
+        else if c < 224 { units = units + 1; i = i + 2; }
+        else if c < 240 { units = units + 1; i = i + 3; }
+        else { units = units + 2; i = i + 4; };
+    };
+    return LspPos { .line = lo, .character = units };
+};
+
+pub u32 pos_offset(libAether::v0::str::StrView text, u32 line_want, u32 char_want) {
+    u8* data = (u8*)text.data;
+    usize n = text.length;
+    usize i = 0;
+    u32 line = 0;
+    while i < n && line < line_want {
+        if data[i] == 10 { line = line + 1; };
+        i = i + 1;
+    };
+    u32 units = 0;
+    while i < n && data[i] != 10 && data[i] != 13 {
+        if units >= char_want { break; };
+        u8 c = data[i];
+        if c < 128 { units = units + 1; i = i + 1; }
+        else if c < 224 { units = units + 1; i = i + 2; }
+        else if c < 240 { units = units + 1; i = i + 3; }
+        else { units = units + 2; i = i + 4; };
+    };
+    if i > n { i = n; };
+    return u32(i);
+};
+
+};

@@ -1,0 +1,120 @@
+// APEX compile: finalize and compile entry points.
+pub module libAether {
+    @static_root: true;
+
+    pub module v0 {
+        pub module apex {
+            // ---------------------------------------------------------------- finalize
+            pub ApexDef* find_any_def(ApexProgram& s, libAether::v0::str::StrView name) {
+                usize i = 0;
+                while i < s.defs_len {
+                    if libAether::v0::str::eq(s.defs[i].name, name) { return &s.defs[i]; };
+                    i = i + 1;
+                };
+                i = 0;
+                while i < s.slot_defs_len {
+                    if libAether::v0::str::eq(s.slot_defs[i].name, name) { return &s.slot_defs[i]; };
+                    i = i + 1;
+                };
+                return null;
+            };
+
+            pub bool final_fail(libAether::v0::alloc::Arena& a, ApexProgram& s, u32 code, c8* prefix, libAether::v0::str::StrView name, Span sp) {
+                Buf b;
+                buf_init(b);
+                buf_lit(a, b, prefix);
+                if name.length > 0 {
+                    buf_lit(a, b, "`");
+                    buf_add(a, b, name);
+                    buf_lit(a, b, "`");
+                };
+                s.ok = false;
+                s.err = err_make(code, buf_view(b), sp);
+                return false;
+            };
+
+            pub bool resolve_node(libAether::v0::alloc::Arena& a, ApexContext& ctx, ApexProgram& s, ApexNode* n) {
+                if n == null { return true; };
+                if n->kind == ApexNodeKind::Slot {
+                    if !n->is_backref && n->text2.length > 0 {
+                        if axiom_lookup(n->text2) {
+                            n->is_axiom = true;
+                            n->axiom = axiom_id(n->text2);
+                        } else {
+                            ApexDef* d = find_any_def(s, n->text2);
+                            if d != null {
+                                n->target = d->body;
+                            } else if ctx_find_prim(ctx, n->text2) != null {
+                                n->is_prim = true;
+                            } else if ctx_find_axiom(ctx, n->text2) != null {
+                                n->is_custom = true;
+                            } else {
+                                return final_fail(a, s, ApexCode::Unresolved, "unknown slot type ", n->text2, n->span);
+                            };
+                        };
+                    };
+                } else if n->kind == ApexNodeKind::TypeRef {
+                    if axiom_lookup(n->text) {
+                        n->is_axiom = true;
+                        n->axiom = axiom_id(n->text);
+                    } else {
+                        ApexDef* d = find_any_def(s, n->text);
+                        if d != null {
+                            n->target = d->body;
+                        } else if ctx_find_prim(ctx, n->text) != null {
+                            n->is_prim = true;
+                        } else if ctx_find_axiom(ctx, n->text) != null {
+                            n->is_custom = true;
+                        } else {
+                            return final_fail(a, s, ApexCode::Unresolved, "unknown type ", n->text, n->span);
+                        };
+                    };
+                } else if n->kind == ApexNodeKind::Forward {
+                    ApexDef* d = find_any_def(s, n->text);
+                    if d == null {
+                        return final_fail(a, s, ApexCode::Unresolved, "unresolved forward reference ", n->text, n->span);
+                    };
+                    n->target = d->body;
+                } else if n->kind == ApexNodeKind::Pred {
+                    if ctx_find_pred(ctx, n->text) == null {
+                        return final_fail(a, s, ApexCode::Predicate, "unknown predicate ", n->text, n->span);
+                    };
+                    if n->text2.length > 0 && !libAether::v0::str::eq(n->text2, libAether::v0::str::from_cstr("x")) {
+                        return final_fail(a, s, ApexCode::Predicate, "predicate argument must be `x` or empty", n->text2, n->span);
+                    };
+                };
+                usize i = 0;
+                while i < n->nkids {
+                    if !resolve_node(a, ctx, s, n->kids[i]) { return false; };
+                    i = i + 1;
+                };
+                return true;
+            };
+
+            pub bool finalize_source(libAether::v0::alloc::Arena& a, ApexContext& ctx, ApexProgram& s) {
+                if !s.ok { return false; };
+                usize i = 0;
+                while i < s.defs_len {
+                    if !resolve_node(a, ctx, s, s.defs[i].body) { return false; };
+                    i = i + 1;
+                };
+                i = 0;
+                while i < s.slot_defs_len {
+                    if !resolve_node(a, ctx, s, s.slot_defs[i].body) { return false; };
+                    i = i + 1;
+                };
+                i = 0;
+                while i < s.paths_len {
+                    if !resolve_node(a, ctx, s, s.paths[i].body) { return false; };
+                    i = i + 1;
+                };
+                return true;
+            };
+
+            pub bool compile_source(libAether::v0::alloc::Arena& a, ApexContext& ctx, libAether::v0::str::StrView src, ApexProgram& out) {
+                if !parse_source(a, ctx, src, out) { return false; };
+                return finalize_source(a, ctx, out);
+            };
+        };
+    };
+};

@@ -1,0 +1,107 @@
+// M1 self-test: allocators, mem, str, vec, io, print, argv.
+// Root file for the Catpp build. Run from the repository root:
+//   ./build/catpp.exe code/v0/m1_selftest.xpp -g AetherC --run
+
+@static_include: [
+    "../../include/libAether/v0.xpp"
+];
+
+pub module m1_selftest {
+    @static_root: true;
+
+extern("C") {
+    i32 remove(c8* path);
+};
+
+// Kept at file top level (the implicit root module of this file): rXPP currently
+// fails to find generic library functions when they are called from inside a
+// module block of another file.
+
+i32 main(i32 argc, c8** argv) {
+    // 1. argv
+    if argc < 1 { return 1; };
+    if argv == null || argv[0] == null { return 2; };
+
+    // 2. Arena: alloc, zeroing, resize, retry, reset
+    libAether::v0::alloc::Arena a = libAether::v0::alloc::arena_new();
+
+    u32* nums = libAether::v0::alloc::arena_alloc_type<u32>(a, 4);
+    if nums == null { return 3; };
+    if nums[0] != 0 || nums[3] != 0 { return 4; };
+    nums[0] = 7;
+    nums[3] = 9;
+    if nums[0] != 7 || nums[3] != 9 { return 5; };
+
+    // A raw allocation with an alignment.
+    u8* raw = libAether::v0::alloc::arena_alloc_bytes(a, 32, 8);
+    if raw == null { return 7; };
+    raw[0] = 11;
+    if raw[0] != 11 { return 8; };
+
+    // resize returns true when it succeeds.
+    if !a.resize(raw, 32, 128, 8) { return 10; };
+
+    // Retrying contract: alloc_retry provide method and typed retry helper.
+    let r1 = a.alloc_retry(64, 8);
+    if !libAether::v0::alloc::alloc_result_ok(r1) { return 12; };
+    u8* rr = libAether::v0::alloc::arena_alloc_retry_bytes(a, 64, 8);
+    if rr == null { return 11; };
+    u64* big = libAether::v0::alloc::arena_alloc_type_retry<u64>(a, 2);
+    if big == null { return 13; };
+    big[1] = u64(123);
+    if big[1] != 123 { return 14; };
+
+    // 3. mem helpers
+    libAether::v0::mem::zero((u8*)nums, sizeof(u32) * 4);
+    if nums[0] != 0 || nums[3] != 0 { return 16; };
+    nums[0] = 42;
+    u8* dup = libAether::v0::alloc::arena_alloc_bytes(a, 16, 8);
+    if dup == null { return 18; };
+    libAether::v0::mem::copy(dup, (u8*)nums, 16);
+    if !libAether::v0::mem::eq(dup, (u8*)nums, 16) { return 17; };
+
+    // 4. Vec<T> with Arena
+    libAether::v0::vec::Vec<u32> v;
+    libAether::v0::vec::vec_init<u32>(v);
+    for (u32 i = 0; i < 20; i = i + 1) {
+        if !libAether::v0::vec::vec_push<u32>(a, v, i * 3) { return 19; };
+    };
+    if libAether::v0::vec::vec_len<u32>(v) != 20 { return 20; };
+    if libAether::v0::vec::vec_get<u32>(v, 19) != 57 { return 21; };
+    libAether::v0::vec::vec_set<u32>(v, 19, 99);
+    if libAether::v0::vec::vec_get<u32>(v, 19) != 99 { return 22; };
+
+    // 5. StrView helpers
+    let hello = libAether::v0::str::from_cstr("hello");
+    if hello.length != 5 { return 23; };
+    if libAether::v0::str::is_empty(hello) { return 24; };
+    if !text::sv_eq_cstr(hello, "hello") { return 25; };
+    if text::sv_eq_cstr(hello, "hell") { return 26; };
+    let mid = libAether::v0::str::slice(hello, 1, 3);
+    if !text::sv_eq_cstr(mid, "el") { return 27; };
+    if !text::sv_starts_with_cstr(hello, "he") { return 28; };
+    if text::sv_starts_with_cstr(hello, "lo") { return 29; };
+
+    // 6. io: write and read back a temp file, then remove it
+    let path = "m1_selftest_tmp.txt";
+    let payload = "catpp m1\n";
+    let plen = libAether::v0::str::cstr_len(payload);
+    if !libAether::v0::io::write_file(path, (u8*)payload, plen) { return 30; };
+    let text = libAether::v0::io::read_file(path);
+    if !text.ok { return 31; };
+    if text.len != plen { return 32; };
+    if !libAether::v0::mem::eq(text.data, (u8*)payload, plen) { return 33; };
+    remove(path);
+
+    // 7. reset frees all blocks; the arena works again after reset
+    a.reset();
+    u32* again = libAether::v0::alloc::arena_alloc_type<u32>(a, 2);
+    if again == null { return 34; };
+    if again[0] != 0 { return 35; };
+    a.reset();
+
+    // 8. routed print
+    libAether::v0::print::print("m1_selftest ok argc=%d\n", argc);
+    return 0;
+};
+};

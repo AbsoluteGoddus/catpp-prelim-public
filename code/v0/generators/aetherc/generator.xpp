@@ -1,0 +1,610 @@
+// Catpp v0 generator: AetherC (detached C generator).
+// Implicit module of this file: `aetherc`.
+//
+// Acts only on the shared AST (ast::AstUnit) and the source manager. It does
+// not read compiler or interpreter state. `generate` returns the C source text
+// and records E5001 diagnostics for constructs it cannot emit yet.
+//
+// Supported now: modules/namespaces flattened with mangled C names, structs
+// with fields and methods, plain enums, enum struct variants (tag + inline
+// fields), globals (assigned in __catpp_init_globals), functions, extern("C")
+// prototypes, @c_include, references (lowered to pointers), pointers, locals
+// with explicit types, untyped `let` with basic inference, control flow
+// (if/else, while, for, switch on ints/enums/enum structs, return, break,
+// continue, labels/goto), calls with reference arguments, the builtins
+// sizeof/alignof and scalar conversions.
+//
+// Not supported yet (E5001): generics (type params / type args), extensions
+// and extend, array literals (pointer/count aggregates), tuples, function
+// pointer types, dynamic @include, class/enum class (already rejected by the
+// parser).
+
+// ---------------------------------------------------------------- small helpers
+
+// Catpp v0 aetherc split: generator.
+pub module aetherc {
+    @static_root: true;
+
+// Split output: one shared header plus one C body per loaded source unit.
+pub struct SplitUnit {
+        public:
+    libAether::v0::str::StrView name;
+    libAether::v0::str::StrView c;
+    u32 index;
+};
+
+pub struct SplitResult {
+        public:
+    libAether::v0::str::StrView header;
+    SplitUnit* units;
+    usize count;
+    bool combined;
+};
+
+libAether::v0::str::StrView sv(c8* s) {
+    return libAether::v0::str::from_cstr(s);
+};
+
+libAether::v0::str::StrView emptyv() {
+    return libAether::v0::str::StrView { .data = "", .length = 0 };
+};
+
+// C runtime current-directory lookup (used to make relative @c_include paths
+// absolute, so the generated C compiles from any working directory).
+pub extern("C") {
+    c8* getcwd(c8* buf, usize size);
+};
+
+bool eqc(libAether::v0::str::StrView v, c8* s) {
+    usize i = 0;
+    while i < v.length {
+        c8 c = s[i];
+        if c == 0 || v.data[i] != c { return false; };
+        i = i + 1;
+    };
+    return s[i] == 0;
+};
+
+bool is_space_byte(u8 c) {
+    if c == 32 { return true; };
+    if c == 9 { return true; };
+    if c == 10 { return true; };
+    if c == 13 { return true; };
+    return false;
+};
+
+libAether::v0::str::StrView trimv(libAether::v0::str::StrView v) {
+    usize a = 0;
+    usize b = v.length;
+    while a < b {
+        u8 c = u8(v.data[a]);
+        if c == 32 || c == 9 || c == 10 || c == 13 { a = a + 1; } else { break; };
+    };
+    while b > a {
+        u8 c = u8(v.data[b - 1]);
+        if c == 32 || c == 9 || c == 10 || c == 13 { b = b - 1; } else { break; };
+    };
+    return libAether::v0::str::StrView { .data = v.data + a, .length = b - a };
+};
+
+bool ident_start(u8 c) {
+    if c >= 65 && c <= 90 { return true; };
+    if c >= 97 && c <= 122 { return true; };
+    if c == 95 { return true; };
+    return false;
+};
+
+bool ident_char(u8 c) {
+    if ident_start(c) { return true; };
+    if c >= 48 && c <= 57 { return true; };
+    return false;
+};
+
+libAether::v0::str::StrView trim_if_space(libAether::v0::str::StrView v) {
+    if v.length == 0 { return v; };
+    if is_space_byte(u8(v.data[0])) || is_space_byte(u8(v.data[v.length - 1])) { return trimv(v); };
+    return v;
+};
+
+bool is_param_ellipsis(libAether::v0::str::StrView v) {
+    usize a = 0;
+    usize b = v.length;
+    while a < b && is_space_byte(u8(v.data[a])) { a = a + 1; };
+    while b > a && is_space_byte(u8(v.data[b - 1])) { b = b - 1; };
+    if b - a != 3 { return false; };
+    return u8(v.data[a]) == 46 && u8(v.data[a + 1]) == 46 && u8(v.data[a + 2]) == 46;
+};
+
+bool ends_star(libAether::v0::str::StrView v) {
+    usize b = v.length;
+    while b > 0 && is_space_byte(u8(v.data[b - 1])) { b = b - 1; };
+    if b == 0 { return false; };
+    return u8(v.data[b - 1]) == 42;
+};
+
+
+// ---------------------------------------------------------------- symbol table
+
+enum SymKind {
+    Fn,
+    StructT,
+    EnumT,
+    EnumStructT,
+    GlobalV,
+    ExternT,
+    Method,
+    Field,
+    Variant,
+    ExtT,
+    ExtFn,
+    ExtendB,
+    AliasT
+};
+
+// Function pointer typedef: `sig` is a cache key, `cname` is __catpp_fn_N.
+struct FnPtr {
+    libAether::v0::str::StrView sig;
+    libAether::v0::str::StrView cname;
+    u32 ref_flags;
+    libAether::v0::str::StrView ret_c;
+};
+
+// Generated anonymous function for a lambda expression.
+struct LambdaInfo {
+    u32 node;
+    libAether::v0::str::StrView cname;
+    libAether::v0::str::StrView closure_c;
+    libAether::v0::str::StrView ret_c;
+    libAether::v0::str::StrView args_c;
+    libAether::v0::str::StrView scope;
+    u32 cur_struct;
+    bool has_caps;
+    libAether::v0::str::StrView struct_def;
+};
+
+// One capture of a lambda: its name, closure field/value C types and kind.
+struct LambdaCap {
+    u32 lambda_node;
+    libAether::v0::str::StrView name;
+    libAether::v0::str::StrView field_ctype;
+    libAether::v0::str::StrView value_ctype;
+    u32 type_sym;
+    bool by_ref;
+};
+
+// Member function pointer typedef (bound or unbound).
+struct MPtr {
+    libAether::v0::str::StrView sig;
+    libAether::v0::str::StrView ctype;
+    libAether::v0::str::StrView mfn;
+    libAether::v0::str::StrView target_c;
+    u32 ref_flags;
+    bool bound;
+};
+
+// Array (pointer/count) struct typedef: `{ elem* data; size_t length; }`.
+struct ArrT {
+    libAether::v0::str::StrView elem;
+    libAether::v0::str::StrView length;
+    libAether::v0::str::StrView cname;
+};
+
+// Tuple struct typedef: fields text is the C field declarations.
+struct TupT {
+    libAether::v0::str::StrView fields;
+    libAether::v0::str::StrView cname;
+};
+
+// One instantiated thread entry signature: Thread<F> / thread_create.
+struct ThreadSig {
+    libAether::v0::str::StrView sig;
+    libAether::v0::str::StrView scope;
+    libAether::v0::str::StrView ctx_cname;
+    libAether::v0::str::StrView tramp_cname;
+};
+
+struct SymFlags {
+    process::ProcSection section;
+    bool is_template;
+    bool is_pub;
+    bool has_explicit_value;
+    bool is_comptime;
+    bool is_ctor;
+    bool is_dtor;
+    bool is_variant_method;
+    bool is_generic_instance;
+    bool is_type_emitted;
+};
+
+SymFlags sym_flags_empty() {
+    return SymFlags {
+        .section = process::ProcSection::PSPlain,
+        .is_template = false,
+        .is_pub = false,
+        .has_explicit_value = false,
+        .is_comptime = false,
+        .is_ctor = false,
+        .is_dtor = false,
+        .is_variant_method = false,
+        .is_generic_instance = false,
+        .is_type_emitted = false
+    };
+};
+
+struct Sym {
+    SymKind kind;
+    libAether::v0::str::StrView name;
+    libAether::v0::str::StrView qual;
+    libAether::v0::str::StrView cname;
+    libAether::v0::str::StrView ty;
+    libAether::v0::str::StrView scope;
+    u32 owner;
+    u32 node;
+    u32 unit;
+    SymFlags flags;
+    u64 val;
+};
+
+// Hash index over the generator symbol table. `OwnedIdx` keys members by
+// (owner, name); `QualIdx` keys symbols by qualified name; `NameIdx` keys type
+// names; `CnameIdx` keys C names. Buckets chain entries newest-first.
+enum SymIndexKind {
+    OwnedIdx,
+    QualIdx,
+    NameIdx,
+    CnameIdx
+};
+
+struct SymIndexEntry {
+    u32 sym;
+    u32 key_owner;
+    libAether::v0::str::StrView key;
+    u64 hash;
+    u32 next;
+    u8 table;
+};
+
+struct SymBucketTable {
+    u32* buckets;
+    usize cap;
+    usize len;
+};
+
+struct JoinCacheEntry {
+    libAether::v0::str::StrView path;
+    libAether::v0::str::StrView scope;
+    u32 mask;
+    u32 result;
+    u32 epoch;
+    u32 used;
+};
+
+pub class Generator {
+    ast::AstUnit* unit;
+    source::SourceManager* sm;
+    libAether::v0::alloc::Arena* arena;
+    diag::DiagList* diags;
+    text::TextBuf out;
+    // Typedef lines discovered while generating (fn pointers, array and
+    // tuple structs); they are placed before the body in the final output.
+    text::TextBuf head;
+    FnPtr* fnptrs;
+    usize fnptr_len;
+    usize fnptr_cap;
+    LambdaInfo* lambdas;
+    usize lambda_len;
+    usize lambda_cap;
+    LambdaCap* lcaps;
+    usize lcap_len;
+    usize lcap_cap;
+    MPtr* mptrs;
+    usize mptr_len;
+    usize mptr_cap;
+    // Declared member pointer type text for `&obj.method<T>` selection.
+    libAether::v0::str::StrView expected_mptr;
+    ArrT* arrts;
+    usize arrt_len;
+    usize arrt_cap;
+    TupT* tupts;
+    usize tupt_len;
+    usize tupt_cap;
+    ThreadSig* thread_sigs;
+    usize thread_sig_len;
+    usize thread_sig_cap;
+    bool uses_threads;
+    bool thread_real;
+    Sym* syms;
+    usize sym_len;
+    usize sym_cap;
+    u32 errors;
+    libAether::v0::str::StrView root_name;
+    // Shared monomorphization cache (process::mono_*): generic instances are
+    // cloned AST nodes, emitted like ordinary declarations.
+    process::MonoCache mono;
+    // Generic instance table: template sym, owner sym, argument text, and the
+    // concrete instance sym. Used to reuse one instance per template+args.
+    u32* inst_templ;
+    u32* inst_owner;
+    libAether::v0::str::StrView* inst_args;
+    u32* inst_sym;
+    usize inst_len;
+    usize inst_cap;
+    // Shared processing result (code/v0/compiler/process.xpp). The symbol
+    // table of this generator is built from it (collect_from_program).
+    process::Program* prog;
+    u32* unit_base;
+    usize unit_count;
+    usize unit_total;
+    bool split;
+    text::TextBuf* module_out;
+    usize module_count;
+    // Program symbol index -> generator symbol index (0 = not in the table).
+    u32* prog_to_sym;
+    // Set when a folded generic `if` selected a branch that always returns:
+    // the enclosing block stops emitting statements after it.
+    bool fold_returned;
+    // Symbol lookup index; built lazily from syms by idx_sync.
+    SymBucketTable* idx_tables;
+    SymIndexEntry* idx_entries;
+    usize idx_len;
+    usize idx_cap;
+    usize idx_synced;
+    bool idx_disabled;
+    // `&name` operand texts collected from the AST for fn_addr_taken.
+    libAether::v0::str::StrView* addr_names;
+    usize addr_len;
+    usize addr_cap;
+    usize addr_scanned;
+    bool addr_failed;
+    // Types extended by apex::Axiom; each emits an APEX read/write bridge.
+    u32* axiom_targets;
+    usize axiom_len;
+    usize axiom_cap;
+    // Current source function name for safe traps.
+    libAether::v0::str::StrView cur_fn_name;
+    // Current function node while contract clauses are emitted.
+    u32 contract_fn_node;
+    bool contract_res_active;
+    bool safe_used;
+    bool safe_real;
+    bool has_hard_ctx;
+    bool release;
+    // Emit a checked primitive method (`add`, `sub`, ...).
+    bool prim_checked;
+    // Cached destructor C names by type symbol (0-based).
+    libAether::v0::str::StrView* dtor_cache;
+    usize dtor_cache_len;
+    usize dtor_cache_cap;
+    // Memoized find_qualified results keyed by (path, scope, mask).
+    JoinCacheEntry* join_cache;
+    usize join_cache_cap;
+    u32 join_epoch;
+
+    public:
+    bool push_sym(libAether::v0::alloc::Arena& a, Sym s) {
+        using this;
+        join_epoch = join_epoch + 1;
+        Sym* p = syms;
+        usize l = sym_len;
+        usize c = sym_cap;
+        if !libAether::v0::vec::append<Sym>(a, &p, l, c, s, 128) { return false; };
+        syms = p;
+        sym_len = l;
+        sym_cap = c;
+        return true;
+    };
+
+    bool push_fnptr(libAether::v0::alloc::Arena& a, FnPtr f) {
+        using this;
+        FnPtr* p = fnptrs;
+        usize l = fnptr_len;
+        usize c = fnptr_cap;
+        if !libAether::v0::vec::append<FnPtr>(a, &p, l, c, f, 16) { return false; };
+        fnptrs = p;
+        fnptr_len = l;
+        fnptr_cap = c;
+        return true;
+    };
+
+    bool reserve_lambdas(libAether::v0::alloc::Arena& a, usize need) {
+        using this;
+        LambdaInfo* p = lambdas;
+        usize l = lambda_len;
+        usize c = lambda_cap;
+        LambdaInfo* grown = libAether::v0::vec::grow<LambdaInfo>(a, p, l, c, need, 8);
+        if grown == null { return false; };
+        lambdas = grown;
+        lambda_cap = c;
+        return true;
+    };
+
+    bool push_lcap(libAether::v0::alloc::Arena& a, LambdaCap cap) {
+        using this;
+        LambdaCap* p = lcaps;
+        usize l = lcap_len;
+        usize c = lcap_cap;
+        if !libAether::v0::vec::append<LambdaCap>(a, &p, l, c, cap, 16) { return false; };
+        lcaps = p;
+        lcap_len = l;
+        lcap_cap = c;
+        return true;
+    };
+
+    bool push_mptr(libAether::v0::alloc::Arena& a, MPtr m) {
+        using this;
+        MPtr* p = mptrs;
+        usize l = mptr_len;
+        usize c = mptr_cap;
+        if !libAether::v0::vec::append<MPtr>(a, &p, l, c, m, 16) { return false; };
+        mptrs = p;
+        mptr_len = l;
+        mptr_cap = c;
+        return true;
+    };
+
+    bool push_arrt(libAether::v0::alloc::Arena& a, ArrT t) {
+        using this;
+        ArrT* p = arrts;
+        usize l = arrt_len;
+        usize c = arrt_cap;
+        if !libAether::v0::vec::append<ArrT>(a, &p, l, c, t, 8) { return false; };
+        arrts = p;
+        arrt_len = l;
+        arrt_cap = c;
+        return true;
+    };
+
+    bool push_tupt(libAether::v0::alloc::Arena& a, TupT t) {
+        using this;
+        TupT* p = tupts;
+        usize l = tupt_len;
+        usize c = tupt_cap;
+        if !libAether::v0::vec::append<TupT>(a, &p, l, c, t, 8) { return false; };
+        tupts = p;
+        tupt_len = l;
+        tupt_cap = c;
+        return true;
+    };
+
+    bool push_thread_sig(libAether::v0::alloc::Arena& a, ThreadSig t) {
+        using this;
+        ThreadSig* p = thread_sigs;
+        usize l = thread_sig_len;
+        usize c = thread_sig_cap;
+        if !libAether::v0::vec::append<ThreadSig>(a, &p, l, c, t, 8) { return false; };
+        thread_sigs = p;
+        thread_sig_len = l;
+        thread_sig_cap = c;
+        return true;
+    };
+
+    bool push_instance(libAether::v0::alloc::Arena& a, u32 templ, u32 owner, libAether::v0::str::StrView args, u32 sym) {
+        using this;
+        usize l = inst_len;
+        usize ct = inst_cap;
+        usize co = inst_cap;
+        usize ca = inst_cap;
+        usize cs = inst_cap;
+        u32* nt = libAether::v0::vec::grow<u32>(a, inst_templ, l, ct, l + 1, 16);
+        if nt == null { return false; };
+        u32* no = libAether::v0::vec::grow<u32>(a, inst_owner, l, co, l + 1, 16);
+        if no == null { return false; };
+        libAether::v0::str::StrView* na = libAether::v0::vec::grow<libAether::v0::str::StrView>(a, inst_args, l, ca, l + 1, 16);
+        if na == null { return false; };
+        u32* ns = libAether::v0::vec::grow<u32>(a, inst_sym, l, cs, l + 1, 16);
+        if ns == null { return false; };
+        inst_templ = nt;
+        inst_owner = no;
+        inst_args = na;
+        inst_sym = ns;
+        inst_cap = ct;
+        inst_templ[l] = templ;
+        inst_owner[l] = owner;
+        inst_args[l] = args;
+        inst_sym[l] = sym;
+        inst_len = l + 1;
+        return true;
+    };
+};
+
+struct Local {
+    libAether::v0::str::StrView name;
+    libAether::v0::str::StrView ctype;
+    // C expression text when the variable lives in a closure (`__cl->c_x`).
+    libAether::v0::str::StrView cname;
+    bool is_ref;
+    bool is_ptr;
+    bool is_arr;
+    bool is_safe;
+    u32 type_sym;
+    // Local name hash chain for find_local.
+    u32 hash_prev;
+    u32 hash_bucket;
+};
+
+libAether::v0::str::StrView loc_cexpr(Local l) {
+    if l.cname.length > 0 { return l.cname; };
+    return l.name;
+};
+
+struct DtorRec {
+    libAether::v0::str::StrView name;
+    libAether::v0::str::StrView cname;
+};
+
+struct Env {
+    Local* locals;
+    usize len;
+    usize cap;
+    u32* local_buckets;
+    usize local_bucket_cap;
+    u32 cur_struct;
+    libAether::v0::str::StrView scope;
+    libAether::v0::str::StrView cur_ret;
+    libAether::v0::str::StrView cur_ret_c;
+    u32 cur_ret_sym;
+    DtorRec* dtors;
+    usize dtor_len;
+    usize dtor_cap;
+    usize* scope_base;
+    usize scope_len;
+    usize scope_cap;
+    u32* switch_stack;
+    usize switch_depth;
+    usize switch_cap;
+    u32 switch_next;
+
+    public:
+    bool push(libAether::v0::alloc::Arena& a, Local loc) {
+        using this;
+        Local* p = locals;
+        usize l = len;
+        usize c = cap;
+        if !libAether::v0::vec::append<Local>(a, &p, l, c, loc, 64) { return false; };
+        locals = p;
+        len = l;
+        cap = c;
+        return true;
+    };
+
+    bool push_scope(libAether::v0::alloc::Arena& a) {
+        using this;
+        usize* p = scope_base;
+        usize l = scope_len;
+        usize c = scope_cap;
+        usize base = dtor_len;
+        if !libAether::v0::vec::append<usize>(a, &p, l, c, base, 16) { return false; };
+        scope_base = p;
+        scope_len = l;
+        scope_cap = c;
+        return true;
+    };
+
+    bool dtor_add(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView name, libAether::v0::str::StrView cname) {
+        using this;
+        DtorRec rec = DtorRec { .name = name, .cname = cname };
+        DtorRec* p = dtors;
+        usize l = dtor_len;
+        usize c = dtor_cap;
+        if !libAether::v0::vec::append<DtorRec>(a, &p, l, c, rec, 8) { return false; };
+        dtors = p;
+        dtor_len = l;
+        dtor_cap = c;
+        return true;
+    };
+
+    bool push_switch(libAether::v0::alloc::Arena& a, u32 id) {
+        using this;
+        u32* p = switch_stack;
+        usize l = switch_depth;
+        usize c = switch_cap;
+        if !libAether::v0::vec::append<u32>(a, &p, l, c, id, 8) { return false; };
+        switch_stack = p;
+        switch_depth = l;
+        switch_cap = c;
+        return true;
+    };
+};
+
+
+};

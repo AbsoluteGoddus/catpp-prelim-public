@@ -1,0 +1,1377 @@
+// Catpp v0 interp split: exec.
+pub module interp {
+    @static_root: true;
+
+// ---------------------------------------------------------------- block trait builtins
+
+libAether::v0::str::StrView trait_span_slice(Interp& p, source::Span sp) {
+    if p.sm == null || sp.end <= sp.start { return sve(); };
+    libAether::v0::str::StrView src = source::sm_text(*p.sm, sp.file);
+    if usize(sp.end) > usize(src.length) { return sve(); };
+    return source::sm_slice(src, sp.start, sp.end);
+};
+
+libAether::v0::str::StrView trait_kind_word(ast::NodeKind k) {
+    if k == ast::NodeKind::Block { return sv("block"); };
+    if k == ast::NodeKind::Struct { return sv("struct"); };
+    if k == ast::NodeKind::Namespace { return sv("namespace"); };
+    if k == ast::NodeKind::Module { return sv("module"); };
+return sve(); };
+
+u32 trait_stmt_at(Interp& p, u32 target, i64 idx) {
+    if idx < 0 || target == 0 { return 0; };
+    ast::AstNode* tn = nd(p, target);
+    if tn == null { return 0; };
+    u32 ch = tn->first_child;
+    i64 cur = 0;
+    while ch != 0 {
+        if cur == idx { return ch; };
+        cur = cur + 1;
+        ch = sib(p, ch);
+    };
+return 0; };
+
+pub Value builtin_trait_block_kind(Interp& p) {
+    if !p.trait_active { return val_str(sve()); };
+    ast::AstNode* tn = nd(p, p.trait_target);
+    if tn == null { return val_str(sve()); };
+    return val_str(trait_kind_word(tn->kind));
+};
+
+pub Value builtin_trait_clear(Interp& p) {
+    if p.trait_active { p.trait_clear = true; };
+    return val_void();
+};
+
+pub Value builtin_trait_reject(Interp& p, Value v) {
+    if !p.trait_active { return val_void(); };
+    p.trait_reject = true;
+    if value_is_str(v) {
+        p.trait_reject_msg = libAether::v0::str::StrView { .data = value_str_data(v), .length = value_len(v) };
+    } else {
+        p.trait_reject_msg = sv("rejected by trait");
+    };
+    return val_void();
+};
+
+pub Value builtin_trait_arg_count(Interp& p) {
+    if !p.trait_active { return val_int(0); };
+    return val_int(i64(p.trait_arg_vals_len));
+};
+
+pub Value builtin_trait_args(Interp& p, libAether::v0::alloc::Arena& a, Value v) {
+    if !p.trait_active { return val_void(); };
+    if !value_is_int(v) {
+        p.trait_arg_read_err = true;
+        p.trait_arg_read_msg = sv("trait_args index must be an integer");
+        p.failed = true;
+        p.error_code = 4033;
+        return val_void();
+    };
+    i64 idx = value_i(v);
+    if idx < 0 || usize(idx) >= p.trait_arg_vals_len {
+        text::TextBuf mb;
+        text::tb_init(mb);
+        text::tb_str(a, mb, "read argument ");
+        text::tb_i64(a, mb, idx);
+        text::tb_str(a, mb, " but it has ");
+        text::tb_u32(a, mb, u32(p.trait_arg_vals_len));
+        text::tb_str(a, mb, " value argument(s)");
+        p.trait_arg_read_err = true;
+        p.trait_arg_read_msg = text::tb_view(mb);
+        p.failed = true;
+        p.error_code = 4033;
+        return val_void();
+    };
+    if p.trait_arg_vals == null { return val_void(); };
+    return value_copy(p, a, p.trait_arg_vals[usize(idx)], 0);
+};
+
+pub Value builtin_trait_stmt_text(Interp& p, Value v) {
+    if !p.trait_active || !value_is_int(v) { return val_str(sve()); };
+    u32 st = trait_stmt_at(p, p.trait_target, value_i(v));
+    ast::AstNode* sn = nd(p, st);
+    if sn == null { return val_str(sve()); };
+    return val_str(trait_span_slice(p, sn->span));
+};
+
+pub Value eval_call(Interp& p, libAether::v0::alloc::Arena& a, u32 id) {
+    ast::AstNode* n = nd(p, id);
+    if n == null { return val_void(); };
+    u32 callee = c0(p, id);
+    if callee == 0 { return val_void(); };
+    ast::AstNode* cn = nd(p, callee);
+    if cn == null { return val_void(); };
+    // sizeof(T) / alignof(T): call node children are callee, type_ref.
+    if cn->kind == ast::NodeKind::Ident && (sv_eq(cn->text, "sizeof") || sv_eq(cn->text, "alignof")) {
+        u32 ty = sib(p, callee);
+        ast::AstNode* tn = nd(p, ty);
+        if tn != null {
+            bool am = sv_eq(cn->text, "alignof");
+            return val_int(i64(type_size(p, a, tn->text, am)));
+        };
+        return val_int(0);
+    };
+    // Method call: callee is `base.name` or `base->name`.
+    if cn->kind == ast::NodeKind::Member {
+        return eval_method_call(p, a, id, callee);
+    };
+    // Collect argument nodes (skip explicit type arguments).
+    u32 nargs = count_call_args(p, sib(p, callee));
+    u32* argids = null;
+    interp::Value* vals = null;
+    bool is_tc = (cn->kind == ast::NodeKind::Ident || cn->kind == ast::NodeKind::Path) && interp_is_thread_create_name(p, cn->text);
+    if is_tc && p.policy_on { p.policy_thread_entry_ok = p.policy_thread_entry_ok + 1u32; };
+    if nargs > 0 {
+        argids = libAether::v0::alloc::arena_alloc_type<u32>(a, usize(nargs));
+        vals = libAether::v0::alloc::arena_alloc_type<interp::Value>(a, usize(nargs));
+        if argids == null || vals == null {
+            if is_tc && p.policy_on { p.policy_thread_entry_ok = p.policy_thread_entry_ok - 1u32; };
+            rt(p, a, 10007, n->span, "out of memory"); return val_void();
+        };
+        fill_call_args(p, sib(p, callee), argids);
+        for (u32 k = 0; k < nargs; k = k + 1) {
+            vals[k] = eval_expr(p, a, argids[k]);
+            if p.failed { break; };
+        };
+    };
+    if is_tc && p.policy_on { p.policy_thread_entry_ok = p.policy_thread_entry_ok - 1u32; };
+    if p.failed { return val_void(); };
+    if cn->kind == ast::NodeKind::Ident && sv_eq(cn->text, "catpp_set_overflow_callback") {
+        if nargs == 1 && value_is_fn(vals[0]) { p.overflow_cb_node = u32(value_i(vals[0])); };
+        return val_void();
+    };
+    // Builtin conversions `u32(x)`, `f64(x)`, `bool(x)` ...
+    if cn->kind == ast::NodeKind::Ident && nargs == 1 {
+        libAether::v0::str::StrView tb = type_base(p, cn->text);
+        if is_primitive_name(tb) || sv_eq(tb, "bool") {
+            return convert_to_type(p, a, cn->text, vals[0]);
+        };
+    };
+    if cn->kind == ast::NodeKind::Ident || cn->kind == ast::NodeKind::Path {
+        if apex_api_name_is(cn->text, sv("match")) { return apex_interp_match(p, a, vals, nargs, n->span); };
+        if apex_api_name_is(cn->text, sv("substitute")) { return apex_interp_substitute(p, a, vals, nargs, n->span); };
+        if apex_api_name_is(cn->text, sv("format")) { return apex_interp_format(p, a, vals, nargs, n->span); };
+        if apex_api_name_is(cn->text, sv("text_copy")) {
+            if nargs < 1 { return val_str(apex_copy_sv(a, sve())); };
+            return val_str(apex_copy_sv(a, apex_value_strview(p, vals[0])));
+        };
+        if apex_api_name_is(cn->text, sv("text_number")) {
+            if nargs < 1 { return val_str(apex_copy_sv(a, sv("0"))); };
+            Value nv = apex_deref(vals[0]);
+            text::TextBuf tb;
+            text::tb_init(tb);
+            text::tb_i64(a, tb, value_i(nv));
+            return val_str(text::tb_view(tb));
+        };
+        if apex_api_name_is(cn->text, sv("text_join")) {
+            text::TextBuf tb;
+            text::tb_init(tb);
+            if nargs >= 2 {
+                libAether::v0::str::StrView sa = apex_value_strview(p, vals[0]);
+                libAether::v0::str::StrView sb = apex_value_strview(p, vals[1]);
+                text::tb_view_add(a, tb, sa);
+                text::tb_view_add(a, tb, sb);
+            };
+            return val_str(apex_copy_sv(a, text::tb_view(tb)));
+        };
+    };
+    // Interpreter builtins: exec(...) and its host helpers.
+    if cn->kind == ast::NodeKind::Ident && nargs == 1 {
+        if sv_eq(cn->text, "host_lex") { return builtin_host_lex(p, a, vals[0]); };
+        if sv_eq(cn->text, "host_parse") { return builtin_host_parse(p, a, vals[0], n->span); };
+        if sv_eq(cn->text, "exec") { return builtin_exec(p, a, vals[0], n->span); };
+        if sv_eq(cn->text, "apex_result") { return builtin_apex_result(p, a, vals[0], n->span); };
+        if sv_eq(cn->text, "apex_file") { return builtin_apex_file(p, a, vals[0], n->span); };
+    };
+    if cn->kind == ast::NodeKind::Ident && nargs == 0 {
+        if sv_eq(cn->text, "type_name") {
+            // type_name<T>() returns the source type text of T as a string.
+            u32 nt = count_type_args(p, sib(p, callee));
+            if nt == 0 { rt(p, a, 10007, n->span, "type_name needs a type argument"); return val_void(); };
+            libAether::v0::str::StrView* ta = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(a, usize(nt));
+            if ta == null { rt(p, a, 10007, n->span, "out of memory"); return val_void(); };
+            fill_type_args(p, sib(p, callee), ta);
+            text::TextBuf tb;
+            text::tb_init(tb);
+            for (u32 k = 0; k < nt; k = k + 1) {
+                if k > 0 { text::tb_str(a, tb, ", "); };
+                text::tb_view_add(a, tb, ta[usize(k)]);
+            };
+            return val_str(text::tb_view(tb));
+        };
+        if sv_eq(cn->text, "apex_cache_stats") { return builtin_apex_cache_stats(p, a, n->span); };
+        if sv_eq(cn->text, "trait_block_kind") { return builtin_trait_block_kind(p); };
+        if sv_eq(cn->text, "trait_kind") { return builtin_trait_block_kind(p); };
+        if sv_eq(cn->text, "trait_block_start") {
+            ast::AstNode* tn = nd(p, p.trait_target);
+            if !p.trait_active || tn == null { return val_int(0); };
+            return val_int(i64(tn->span.start));
+        };
+        if sv_eq(cn->text, "trait_block_end") {
+            ast::AstNode* tn = nd(p, p.trait_target);
+            if !p.trait_active || tn == null { return val_int(0); };
+            return val_int(i64(tn->span.end));
+        };
+        if sv_eq(cn->text, "trait_block_text") {
+            ast::AstNode* tn = nd(p, p.trait_target);
+            if !p.trait_active || tn == null { return val_str(sve()); };
+            return val_str(trait_span_slice(p, tn->span));
+        };
+        if sv_eq(cn->text, "trait_block_node") {
+            if !p.trait_active { return val_node(0); };
+            return val_node(p.trait_target);
+        };
+        if sv_eq(cn->text, "trait_stmt_count") {
+            ast::AstNode* tn = nd(p, p.trait_target);
+            if !p.trait_active || tn == null { return val_int(0); };
+            i64 cnt = 0;
+            u32 ch = tn->first_child;
+            while ch != 0 { cnt = cnt + 1; ch = sib(p, ch); };
+            return val_int(cnt);
+        };
+        if sv_eq(cn->text, "trait_clear") { return builtin_trait_clear(p); };
+        if sv_eq(cn->text, "trait_arg_count") { return builtin_trait_arg_count(p); };
+    };
+    if (cn->kind == ast::NodeKind::Ident || cn->kind == ast::NodeKind::Path) && nargs == 0 {
+        libAether::v0::str::StrView lastn = sv_last_segment(cn->text);
+        libAether::v0::str::StrView prefn = sv_last_segment(sv_prefix_before_last(cn->text));
+        if sv_eq(lastn, "table") && (sv_eq(prefn, "Var") || sv_eq(prefn, "SendableVar")) {
+            u64 tid0 = var_box_new(p, a, 5, val_void());
+            if sv_eq(prefn, "SendableVar") { return var_make_value(p, a, sv("SendableVar"), tid0); };
+            return var_make_value(p, a, sv("Var"), tid0);
+        };
+    };
+    if cn->kind == ast::NodeKind::Ident && nargs == 1 {
+        if sv_eq(cn->text, "trait_reject") { return builtin_trait_reject(p, vals[0]); };
+        if sv_eq(cn->text, "trait_stmt_text") { return builtin_trait_stmt_text(p, vals[0]); };
+        if sv_eq(cn->text, "trait_args") { return builtin_trait_args(p, a, vals[0]); };
+    };
+    if cn->kind == ast::NodeKind::Ident && (nargs == 2 || nargs == 3) {
+        if sv_eq(cn->text, "match_tokens") { return builtin_match_tokens(p, a, vals, nargs, n->span); };
+        if sv_eq(cn->text, "match_ast") { return builtin_match_ast(p, a, vals, nargs, n->span); };
+    };
+    if cn->kind == ast::NodeKind::Ident && nargs == 2 {
+        if sv_eq(cn->text, "apex_slot") { return builtin_apex_slot(p, a, vals[0], vals[1], n->span); };
+        if sv_eq(cn->text, "apex_pattern") { return builtin_apex_pattern(p, a, vals, nargs, n->span); };
+    };
+    // Enum-struct variant value constructor: `Error::Bad()` / `Error::Bad(7)`.
+    if cn->kind == ast::NodeKind::Path {
+        libAether::v0::str::StrView vpref = sv_prefix_before_last(cn->text);
+        libAether::v0::str::StrView vlast = sv_last_segment(cn->text);
+        if vpref.length > 0 {
+            libAether::v0::str::StrView vtn = sv_last_segment(process::mono_generic_base(*p.prog, *p.arena, vpref));
+            u32 vtid = find_type(p, vtn);
+            if vtid != 0 && nkind(p, vtid) == ast::NodeKind::EnumStruct && find_variant_node(p, vtid, vlast) != 0 {
+                u32 void0 = create_struct_obj(p, a, vtid, vlast);
+                if void0 == 0 { rt(p, a, 10007, n->span, "out of memory"); return val_void(); };
+                u32 nfields = p.objs[usize(void0 - 1)].nfields;
+                if nargs > nfields { rt(p, a, 10007, n->span, "too many arguments for enum variant"); return val_void(); };
+                u32 k = 0;
+                while k < nargs {
+                    p.objs[usize(void0 - 1)].values[k] = value_copy(p, a, vals[k], 0);
+                    k = k + 1;
+                };
+                return make_enum_struct_value(void0, vtid);
+            };
+        };
+    };
+    // Struct constructor call: `Holder(x, 7)`.
+    if cn->kind == ast::NodeKind::Ident || cn->kind == ast::NodeKind::Path {
+        libAether::v0::str::StrView ctb = type_base(p, cn->text);
+        u32 ctid = find_type(p, ctb);
+        if ctid != 0 {
+            ast::NodeKind ck = nkind(p, ctid);
+            if ck == ast::NodeKind::Struct || ck == ast::NodeKind::EnumStruct {
+                u32 ctor = find_ctor_node(p, ctid, cn->text);
+                if ctor != 0 { return call_struct_ctor(p, a, ctid, ctor, argids, nargs, vals, n->span); };
+            };
+        };
+    };
+    libAether::v0::str::StrView name = cn->text;
+    if (cn->kind == ast::NodeKind::Ident || cn->kind == ast::NodeKind::Path) && interp_is_thread_create_name(p, name) {
+        if p.policy_on {
+            u32 tcnt = count_type_args(p, sib(p, callee));
+            libAether::v0::str::StrView* tc_targs = null;
+            if tcnt > 0 {
+                tc_targs = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(a, usize(tcnt));
+                if tc_targs == null { rt(p, a, 10007, n->span, "out of memory"); return val_void(); };
+                fill_type_args(p, sib(p, callee), tc_targs);
+            };
+            interp::FuncEntry tfe = interp::FuncEntry { .name = sv("thread_create"), .qname = sv("libAether::async::thread_create"), .node_id = 0, .struct_id = 0, .is_extern = 0 };
+            if !policy_symbol_allowed(p, a, &tfe, tc_targs, usize(tcnt), n->span) { return val_void(); };
+        };
+        return eval_thread_create(p, a, vals, nargs, n->span);
+    };
+    if cn->kind != ast::NodeKind::Ident && cn->kind != ast::NodeKind::Path && cn->kind != ast::NodeKind::Error {
+        rt(p, a, 10005, n->span, "unsupported call target");
+        return val_void();
+    };
+    // Indirect call through a function pointer variable or `this` field.
+    if cn->kind == ast::NodeKind::Ident {
+        interp::Value* fcell = lookup(p, cn->text);
+        if fcell == null { fcell = this_field_cell(p, a, cn->text); };
+        if fcell != null && value_is_fn(*fcell) && value_handle(*fcell) != null {
+            return call_member_ptr(p, a, value_handle(*fcell), 0, argids, nargs, vals, n->span);
+        };
+        if fcell != null && value_is_closure(*fcell) {
+            return call_lambda(p, a, u32(value_i(*fcell)), value_ptr(*fcell), value_len(*fcell), argids, nargs, vals, n->span);
+        };
+        if fcell != null && (value_is_fn(*fcell) || value_is_ptr(*fcell)) {
+            if !value_is_fn(*fcell) || value_i(*fcell) == 0 {
+                rt(p, a, 10001, n->span, "call to null function pointer");
+                return val_void();
+            };
+            ast::AstNode* fn_n = nd(p, u32(value_i(*fcell)));
+            if fn_n != null && fn_n->kind == ast::NodeKind::Lambda {
+                return call_lambda(p, a, u32(value_i(*fcell)), null, 0, argids, nargs, vals, n->span);
+            };
+            interp::FuncEntry* ffe = find_func_by_node(p, u32(value_i(*fcell)));
+            if ffe == null { rt(p, a, 10005, n->span, "unknown function pointer"); return val_void(); };
+            return call_user(p, a, ffe, null, argids, nargs, vals, n->span, null, 0);
+        };
+    };
+    // Explicit type/value arguments: `identity<u32>(7)` or `fact<5>()`.
+    u32 ntargs = count_type_args(p, sib(p, callee));
+    libAether::v0::str::StrView* targs = null;
+    if ntargs > 0 {
+        targs = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(a, usize(ntargs));
+        if targs == null { rt(p, a, 10007, n->span, "out of memory"); return val_void(); };
+        fill_type_args(p, sib(p, callee), targs);
+        interp::FuncEntry* gfe = find_generic_free_best(p, name, nargs, vals, targs, ntargs);
+        if p.ambiguous { rt(p, a, 10007, n->span, "ambiguous call to overloaded function"); return val_void(); };
+        if gfe == null {
+            rt(p, a, 10005, n->span, "unknown generic function");
+            return val_void();
+        };
+        if !tmpl_validate_runtime(p, a, gfe->node_id, targs, usize(ntargs), n->span, gfe->name) { return val_void(); };
+        u32 inst = process::mono_fn(*p.unit, a, p.mono, gfe->node_id, targs, usize(ntargs));
+        if inst == 0 { process::tmpl_emit_fallback(*p.unit, a, gfe->node_id, targs, usize(ntargs), *p.diags, n->span, gfe->name); return val_void(); };
+        interp::FuncEntry tmp = interp::FuncEntry { .name = gfe->name, .qname = gfe->qname, .node_id = inst, .struct_id = gfe->struct_id, .is_extern = gfe->is_extern };
+        return call_user(p, a, &tmp, null, argids, nargs, vals, n->span, targs, usize(ntargs));
+    };
+    interp::FuncEntry* fe = find_free_func_best(p, name, nargs, vals);
+    if p.ambiguous { rt(p, a, 10007, n->span, "ambiguous call to overloaded function"); return val_void(); };
+    // `using ns;`: a bare call can name a function in the used namespace.
+    if fe == null && p.usings_len > 0 {
+        fe = find_using_func_best(p, a, name, nargs, vals);
+        if p.ambiguous { rt(p, a, 10007, n->span, "ambiguous call to overloaded function"); return val_void(); };
+    };
+    // Inside a method: a bare name can be a method of `this` (or an extension).
+    if fe == null && p.this_cell != null {
+        interp::Value tv = *p.this_cell;
+        u32 ttid = value_type_code(tv);
+        if value_obj(tv) != 0 && usize(value_obj(tv)) <= p.objs_len { ttid = p.objs[usize(value_obj(tv) - 1)].type_id; };
+        interp::FuncEntry* mfe = find_method_best(p, ttid, sv_last_segment(name), nargs, vals);
+        if mfe == null { mfe = find_ext_method_best(p, ttid, sv_last_segment(name), nargs, vals); };
+        if mfe != null { return call_user(p, a, mfe, p.this_cell, argids, nargs, vals, n->span, null, 0); };
+    };
+    if fe == null {
+        rt(p, a, 10005, n->span, "unknown function");
+        return val_void();
+    };
+    if fe->is_extern != 0 {
+        if p.policy_on {
+            ast::AstNode* ef = nd(p, fe->node_id);
+            if ef != null && (type_is_ptr(p, ef->text2) || pol_type_is_fnptr(p, ef->text2)) {
+                pol_ptr_deny(p, a, n->span, "return from extern(\"C\")");
+                return val_void();
+            };
+        };
+        return router_extern(p, a, fe->name, vals, nargs, n->span);
+    };
+    return call_user(p, a, fe, null, argids, nargs, vals, n->span, null, 0);
+};
+
+libAether::v0::str::StrView prim_code_name(u32 c) {
+    if c == 1 { return sv("u8"); };
+    if c == 2 { return sv("i8"); };
+    if c == 3 { return sv("u16"); };
+    if c == 4 { return sv("i16"); };
+    if c == 5 { return sv("u32"); };
+    if c == 6 { return sv("i32"); };
+    if c == 7 { return sv("u64"); };
+    if c == 8 { return sv("i64"); };
+    return sv("u8");
+};
+
+i64 prim_max_val(u32 c) {
+    if c == 1 || c == 9 { return 255; };
+    if c == 3 { return 65535; };
+    if c == 5 { return 4294967295; };
+    if c == 7 { return 9223372036854775807; };
+    if c == 2 { return 127; };
+    if c == 4 { return 32767; };
+    if c == 6 { return 2147483647; };
+    return 9223372036854775807;
+};
+
+i64 prim_min_val(u32 c) {
+    if c == 2 { return -128; };
+    if c == 4 { return -32768; };
+    if c == 6 { return (-2147483647 - 1); };
+    if c == 8 { return -9223372036854775807 - 1; };
+    return 0;
+};
+
+i64 prim_checked_bin(u32 c, bool is_add, i64 x, i64 y, bool& ov) {
+    ov = false;
+    i64 ax = prim_wrap(c, x);
+    i64 ay = prim_wrap(c, y);
+    if !prim_signed(c) {
+        u64 ua = u64(ax);
+        u64 ub = u64(ay);
+        if is_add {
+            u64 ur = ua + ub;
+            if prim_width(c) == 8 { if ur < ua { ov = true; return 0; }; }
+            else { if !prim_fits(c, i64(ur)) { ov = true; return 0; }; };
+            return prim_wrap(c, i64(ur));
+        };
+        if ua < ub { ov = true; return 0; };
+        return prim_wrap(c, i64(ua - ub));
+    };
+    if prim_width(c) == 8 {
+        u64 ua = u64(ax);
+        u64 ub = u64(ay);
+        u64 ur = 0;
+        u64 sb = 9223372036854775808u64;
+        if is_add {
+            ur = ua + ub;
+            if ((ua ^ ub) & sb) == 0 && ((ur ^ ua) & sb) != 0 { ov = true; return 0; };
+        } else {
+            ur = ua - ub;
+            if ((ua ^ ub) & sb) != 0 && ((ur ^ ua) & sb) != 0 { ov = true; return 0; };
+        };
+        return i64(ur);
+    };
+    i64 rr = 0;
+    if is_add { rr = ax + ay; } else { rr = ax - ay; };
+    if !prim_fits(c, rr) { ov = true; return 0; };
+    return prim_wrap(c, rr);
+};
+
+i64 prim_wrap_bin(u32 c, bool is_add, i64 x, i64 y) {
+    i64 ax = prim_wrap(c, x);
+    i64 ay = prim_wrap(c, y);
+    u64 ua = u64(ax);
+    u64 ub = u64(ay);
+    if is_add { return prim_wrap(c, i64(ua + ub)); };
+    return prim_wrap(c, i64(ua - ub));
+};
+
+i64 prim_sat_bin(u32 c, bool is_add, i64 x, i64 y) {
+    bool ov = false;
+    i64 r = prim_checked_bin(c, is_add, x, y, ov);
+    if !ov { return r; };
+    i64 ay = prim_wrap(c, y);
+    if !prim_signed(c) {
+        if is_add {
+            if prim_width(c) == 8 { return i64(18446744073709551615u64); };
+            return prim_max_val(c);
+        };
+        return 0;
+    };
+    if is_add { if ay > 0 { return prim_max_val(c); }; return prim_min_val(c); };
+    if ay < 0 { return prim_max_val(c); };
+    return prim_min_val(c);
+};
+
+Value interp_prim_result(Interp& p, libAether::v0::alloc::Arena& a, u32 code, bool safe, bool ok, Value payload, i64 errcode, source::Span sp) {
+    text::TextBuf tb;
+    text::tb_init(tb);
+    text::tb_str(a, tb, "Result<");
+    text::tb_view_add(a, tb, prim_code_name(code));
+    text::tb_str(a, tb, ", u32>");
+    libAether::v0::str::StrView full = sv_trim(text::tb_view(tb));
+    u32 rtid = find_type(p, full);
+    if rtid == 0 { rtid = instantiate_struct_type(p, a, full); };
+    if rtid == 0 {
+        rt(p, a, 10005, sp, "Result type for primitive method is not available");
+        return val_void();
+    };
+    let variant = sv("Error");
+    if ok { variant = sv("Success"); };
+    u32 oid = create_struct_obj(p, a, rtid, variant);
+    if oid == 0 { rt(p, a, 10007, sp, "out of memory"); return val_void(); };
+    Obj* o = &p.objs[usize(oid - 1)];
+    if o->nfields > 0 {
+        if ok { o->values[0] = payload; }
+        else { o->values[0] = val_int_typed(errcode, 5); };
+    };
+    return make_enum_struct_value(oid, rtid);
+};
+
+Value eval_prim_method(Interp& p, libAether::v0::alloc::Arena& a, Value rv, libAether::v0::str::StrView nm, u32 id, u32 mem_id, source::Span sp, bool& handled) {
+    handled = false;
+    u32 code = value_type_code(rv);
+    if !value_is_int(rv) || code < 1 || code > 9 { return val_void(); };
+    let kind = 0;
+    let is_add = false;
+    if sv_eq(nm, "add") { kind = 1; is_add = true; }
+    else if sv_eq(nm, "sub") { kind = 1; is_add = false; }
+    else if sv_eq(nm, "wrapping_add") { kind = 2; is_add = true; }
+    else if sv_eq(nm, "wrapping_sub") { kind = 2; is_add = false; }
+    else if sv_eq(nm, "saturating_add") { kind = 3; is_add = true; }
+    else if sv_eq(nm, "saturating_sub") { kind = 3; is_add = false; }
+    else { return val_void(); };
+    handled = true;
+    u32 nargs = count_call_args(p, sib(p, mem_id));
+    if nargs != 1 { rt(p, a, 10007, sp, "primitive method needs exactly one integer argument"); return val_void(); };
+    u32 argid = 0;
+    fill_call_args(p, sib(p, mem_id), &argid);
+    Value av = eval_expr(p, a, argid);
+    if p.failed { return val_void(); };
+    if !value_is_int(av) { rt(p, a, 10007, sp, "primitive method argument must be an integer"); return val_void(); };
+    bool safe = value_is_safe_int(rv);
+    i64 r = 0;
+    if kind == 2 { r = prim_wrap_bin(code, is_add, value_i(rv), value_i(av)); return val_int_safe(r, code, safe); };
+    if kind == 3 { r = prim_sat_bin(code, is_add, value_i(rv), value_i(av)); return val_int_safe(r, code, safe); };
+    bool ov = false;
+    r = prim_checked_bin(code, is_add, value_i(rv), value_i(av), ov);
+    if ov {
+        let errc = 2;
+        if is_add { errc = 1; };
+        return interp_prim_result(p, a, code, safe, false, val_void(), i64(errc), sp);
+    };
+    return interp_prim_result(p, a, code, safe, true, val_int_safe(r, code, safe), 0, sp);
+};
+
+pub Value eval_method_call(Interp& p, libAether::v0::alloc::Arena& a, u32 id, u32 mem_id) {
+    ast::AstNode* m = nd(p, mem_id);
+    ast::AstNode* n = nd(p, id);
+    if m == null || n == null { return val_void(); };
+    u32 base = c0(p, mem_id);
+    interp::Value* recv = null;
+    if m->payload == 1 {
+        Value bv = eval_expr(p, a, base);
+        if p.failed { return val_void(); };
+        if value_is_ptr(bv) {
+            if value_ptr(bv) == null {
+                rt(p, a, 10001, m->span, "null pointer dereference");
+                return val_void();
+            };
+            recv = value_ptr(bv);
+        } else if value_is_struct(bv) || value_is_enum_struct(bv) {
+            interp::Value* bc = try_lvalue(p, a, base);
+            if bc == null { bc = tmp_cell(p, a, bv); };
+            recv = follow_operator_arrow_cell(p, a, bc, m->span);
+            if recv == null { return val_void(); };
+        } else {
+            rt(p, a, 10007, m->span, "`->` needs a pointer or a value with operator->");
+            return val_void();
+        };
+    } else {
+        recv = try_lvalue(p, a, base);
+        if recv == null {
+            if p.failed { return val_void(); };
+            Value bv = eval_expr(p, a, base);
+            if p.failed { return val_void(); };
+            recv = tmp_cell(p, a, bv);
+        };
+    };
+    if recv == null { rt(p, a, 10007, m->span, "out of memory"); return val_void(); };
+    Value rv = *recv;
+    if value_is_var(p, rv) && sv_eq(m->text, "as") {
+        u32 nta = count_type_args(p, sib(p, mem_id));
+        if nta != 1 { rt(p, a, 10007, n->span, "as<T>() needs one type argument"); return val_void(); };
+        libAether::v0::str::StrView* ta = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(a, 1);
+        fill_type_args(p, sib(p, mem_id), ta);
+        return var_as_result(p, a, ta[0], rv, n->span);
+    };
+    let was_prim = false;
+    Value pv = eval_prim_method(p, a, rv, m->text, id, mem_id, n->span, was_prim);
+    if was_prim { return pv; };
+    if !value_is_struct(rv) && !value_is_enum_struct(rv) {
+        rt(p, a, 10005, m->span, "method call on a non-struct value");
+        return val_void();
+    };
+    if value_is_struct(rv) && value_handle(rv) != null {
+        interp::ThreadRec* trm = value_handle(rv);
+        if trm->magic == 1129395284 {
+            if sv_eq(m->text, "launch") || sv_eq(m->text, "wait") || sv_eq(m->text, "pause") || sv_eq(m->text, "resume") || sv_eq(m->text, "terminate") || sv_eq(m->text, "yield") {
+                return eval_thread_method(p, a, trm, m->text, n->span);
+            };
+        };
+    };
+    u32 tid = value_type_code(rv);
+    if value_obj(rv) != 0 && usize(value_obj(rv)) <= p.objs_len {
+        tid = p.objs[usize(value_obj(rv) - 1)].type_id;
+    };
+    u32 nargs = count_call_args(p, sib(p, mem_id));
+    u32* argids = null;
+    interp::Value* vals = null;
+    if nargs > 0 {
+        argids = libAether::v0::alloc::arena_alloc_type<u32>(a, usize(nargs));
+        vals = libAether::v0::alloc::arena_alloc_type<interp::Value>(a, usize(nargs));
+        if argids == null || vals == null { rt(p, a, 10007, n->span, "out of memory"); return val_void(); };
+        fill_call_args(p, sib(p, mem_id), argids);
+        for (u32 k = 0; k < nargs; k = k + 1) {
+            vals[k] = eval_expr(p, a, argids[k]);
+            if p.failed { return val_void(); };
+        };
+    };
+    u32 ntargs = count_type_args(p, sib(p, mem_id));
+    libAether::v0::str::StrView* targs = null;
+    if ntargs > 0 {
+        targs = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(a, usize(ntargs));
+        if targs == null { rt(p, a, 10007, n->span, "out of memory"); return val_void(); };
+        fill_type_args(p, sib(p, mem_id), targs);
+    };
+    libAether::v0::str::StrView rtname = interp_type_name_by_node(p, tid);
+    if sv_eq(rtname, "AtomicI32") || sv_eq(rtname, "AtomicI64") {
+        if sv_eq(m->text, "load") || sv_eq(m->text, "store") || sv_eq(m->text, "add") {
+            return eval_atomic_method(p, a, recv, rtname, m->text, vals, nargs, n->span);
+        };
+    };
+    if sv_eq(rtname, "Mutex") && (sv_eq(m->text, "lock") || sv_eq(m->text, "unlock")) {
+        if p.ct_mode { rt(p, a, 4005, n->span, "thread work is not allowed at compile time"); return val_void(); };
+        // Interpreter threads run deferred and sequentially, so locks are no-ops.
+        return val_void();
+    };
+    let variant_node = 0;
+    if nkind(p, tid) == ast::NodeKind::EnumStruct && value_obj(rv) != 0 && usize(value_obj(rv)) <= p.objs_len {
+        libAether::v0::str::StrView vname = p.objs[usize(value_obj(rv) - 1)].variant;
+        variant_node = find_variant_node(p, tid, vname);
+    };
+    interp::FuncEntry* fe = null;
+    if ntargs > 0 {
+        if variant_node != 0 { fe = find_generic_method_best(p, variant_node, m->text, nargs, vals, targs, ntargs); };
+        if fe == null { fe = find_generic_method_best(p, tid, m->text, nargs, vals, targs, ntargs); };
+        if p.ambiguous { rt(p, a, 10007, m->span, "ambiguous call to overloaded method"); return val_void(); };
+    } else {
+        if variant_node != 0 { fe = find_method_best(p, variant_node, m->text, nargs, vals); };
+        if fe == null { fe = find_method_best(p, tid, m->text, nargs, vals); };
+        if p.ambiguous { rt(p, a, 10007, m->span, "ambiguous call to overloaded method"); return val_void(); };
+        if fe == null {
+            fe = find_ext_method_best(p, tid, m->text, nargs, vals);
+            if p.ambiguous { rt(p, a, 10007, m->span, "ambiguous call to overloaded method"); return val_void(); };
+        };
+    };
+    if fe != null && ntargs > 0 {
+        if !tmpl_validate_runtime(p, a, fe->node_id, targs, usize(ntargs), n->span, fe->name) { return val_void(); };
+        u32 inst = process::mono_fn(*p.unit, a, p.mono, fe->node_id, targs, usize(ntargs));
+        if inst == 0 { process::tmpl_emit_fallback(*p.unit, a, fe->node_id, targs, usize(ntargs), *p.diags, n->span, fe->name); return val_void(); };
+        interp::FuncEntry tmpm = interp::FuncEntry { .name = fe->name, .qname = fe->qname, .node_id = inst, .struct_id = fe->struct_id, .is_extern = fe->is_extern };
+        return call_user(p, a, &tmpm, recv, argids, nargs, vals, n->span, targs, usize(ntargs));
+    };
+    u32 indirect_fn = 0;
+    if fe == null {
+        // A struct field holding a function pointer: `s.fp(args)`.
+        interp::Value* fcell = member_cell(p, a, recv, m->text, m->span);
+        if fcell == null && m->payload == 0 {
+            // Method call through operator. fallback: `obj.missing(args)`.
+            interp::Value* opc = call_operator_dot_cell(p, a, recv, m->text, m->span);
+            if opc != null && !p.failed {
+                if value_is_closure(*opc) {
+                    return call_lambda(p, a, u32(value_i(*opc)), value_ptr(*opc), value_len(*opc), argids, nargs, vals, n->span);
+                };
+                if value_is_fn(*opc) && value_i(*opc) != 0 {
+                    if value_i(*opc) == 1 && value_handle(*opc) != null {
+                        return call_member_ptr(p, a, value_handle(*opc), 1, argids, nargs, vals, n->span);
+                    };
+                    indirect_fn = u32(value_i(*opc));
+                } else if value_is_struct(*opc) || value_is_enum_struct(*opc) {
+                    u32 otid = value_type_id(p, opc);
+                    interp::FuncEntry* ofe = find_method_best(p, otid, m->text, nargs, vals);
+                    if p.ambiguous { rt(p, a, 10007, m->span, "ambiguous call to overloaded method"); return val_void(); };
+                    if ofe == null {
+                        ofe = find_ext_method_best(p, otid, m->text, nargs, vals);
+                        if p.ambiguous { rt(p, a, 10007, m->span, "ambiguous call to overloaded method"); return val_void(); };
+                    };
+                    if ofe != null {
+                        return call_user(p, a, ofe, opc, argids, nargs, vals, n->span, null, 0);
+                    };
+                    interp::Value* pf = member_cell(p, a, opc, m->text, m->span);
+                    if pf != null {
+                        if value_is_closure(*pf) {
+                            return call_lambda(p, a, u32(value_i(*pf)), value_ptr(*pf), value_len(*pf), argids, nargs, vals, n->span);
+                        };
+                        if value_is_fn(*pf) && value_i(*pf) != 0 {
+                            indirect_fn = u32(value_i(*pf));
+                        };
+                    };
+                };
+            };
+        };
+        if fcell == null && indirect_fn == 0 {
+            rt(p, a, 10005, m->span, "unknown method");
+            return val_void();
+        };
+        if fcell != null && indirect_fn == 0 {
+            if value_is_closure(*fcell) {
+                return call_lambda(p, a, u32(value_i(*fcell)), value_ptr(*fcell), value_len(*fcell), argids, nargs, vals, n->span);
+            };
+            if !value_is_fn(*fcell) || value_i(*fcell) == 0 {
+                rt(p, a, 10001, m->span, "call to null function pointer");
+                return val_void();
+            };
+            indirect_fn = u32(value_i(*fcell));
+        };
+    };
+    if indirect_fn != 0 {
+        ast::AstNode* fn_m = nd(p, indirect_fn);
+        if fn_m != null && fn_m->kind == ast::NodeKind::Lambda {
+            return call_lambda(p, a, indirect_fn, null, 0, argids, nargs, vals, n->span);
+        };
+        interp::FuncEntry* ife = find_func_by_node(p, indirect_fn);
+        if ife == null { rt(p, a, 10005, n->span, "unknown function pointer"); return val_void(); };
+        return call_user(p, a, ife, null, argids, nargs, vals, n->span, null, 0);
+    };
+    return call_user(p, a, fe, recv, argids, nargs, vals, n->span, null, 0);
+};
+
+// ---------------------------------------------------------------- member function pointers
+
+// Deferred descriptor for `&Type::method<T>` and `&obj.method<T>`.
+pub struct MemberPtrDesc {
+    libAether::v0::str::StrView base;
+    libAether::v0::str::StrView* targs;
+    usize ntargs;
+    bool bound;
+    bool from_path;
+    interp::Value receiver;
+    // `method T::R(args)` text of the declaring variable, when known; its
+    // parameter list selects the overload for `&Type::overloaded<T>`.
+    libAether::v0::str::StrView expected;
+};
+
+pub Value val_mptr(MemberPtrDesc* d) {
+    return Value::Fn { .fn_node = 1, .fn_handle = (void*)d };
+};
+
+// `method ...(...)` type text of the declaration around the `&` expression.
+pub libAether::v0::str::StrView mptr_expected_type(Interp& p, u32 gid) {
+    ast::AstNode* gn = nd(p, gid);
+    if gn == null { return sve(); };
+    u32 par = gn->parent;
+    ast::AstNode* pn = nd(p, par);
+    if pn != null && pn->kind == ast::NodeKind::Unary { par = pn->parent; pn = nd(p, par); };
+    if pn != null && pn->kind == ast::NodeKind::Let {
+        libAether::v0::str::StrView t = sv_trim(pn->text2);
+        if libAether::v0::str::starts_with(t, sv("method ")) { return t; };
+    };
+    return sve();
+};
+
+// Splits the parameter list of a `method ...R(a, b)` text into type names.
+pub u32 mptr_expected_params(libAether::v0::str::StrView ex, libAether::v0::str::StrView* out, u32 cap) {
+    libAether::v0::str::StrView s = sv_trim(ex);
+    usize lp = s.length;
+    for (usize i = 0; i < s.length; i = i + 1) {
+        if u8(s.data[i]) == 40 { lp = i; break; };
+    };
+    if lp >= s.length { return 0; };
+    usize rp = s.length;
+    while rp > lp && u8(s.data[rp - 1]) != 41 { rp = rp - 1; };
+    if rp == 0 || rp <= lp + 1 { return 0; };
+    libAether::v0::str::StrView inner = libAether::v0::str::slice(s, lp + 1, rp - 1);
+    if sv_trim(inner).length == 0 { return 0; };
+    u32 n = 0;
+    usize seg = 0;
+    i32 depth = 0;
+    for (usize i = 0; i <= inner.length; i = i + 1) {
+        let sep = false;
+        if i == inner.length { sep = true; }
+        else {
+            u8 c = u8(inner.data[i]);
+            if c == 40 || c == 60 { depth = depth + 1; }
+            else if c == 41 || c == 62 { if depth > 0 { depth = depth - 1; }; }
+            else if c == 44 && depth == 0 { sep = true; };
+        };
+        if sep {
+            if n < cap { out[n] = sv_trim(libAether::v0::str::slice(inner, seg, i)); n = n + 1; };
+            seg = i + 1;
+        };
+    };
+    return n;
+};
+
+pub Value make_member_ptr(Interp& p, libAether::v0::alloc::Arena& a, u32 gid) {
+    u32 base = c0(p, gid);
+    ast::AstNode* root = nd(p, gid);
+    // A direct path (`&Type::method`) is its own base; a GenericExpr wraps it.
+    if root != null && root->kind != ast::NodeKind::GenericExpr { base = gid; };
+    ast::AstNode* bn = nd(p, base);
+    if bn == null { return val_void(); };
+    MemberPtrDesc* d = libAether::v0::alloc::arena_alloc_type<MemberPtrDesc>(a, 1);
+    if d == null { return val_void(); };
+    usize nt = 0;
+    u32 ac = sib(p, base);
+    while ac != 0 {
+        if nkind(p, ac) == ast::NodeKind::TypeArg { nt = nt + 1; };
+        ac = sib(p, ac);
+    };
+    libAether::v0::str::StrView* ta = null;
+    if nt > 0 {
+        ta = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(a, nt);
+        if ta == null { return val_void(); };
+        usize k = 0;
+        ac = sib(p, base);
+        while ac != 0 {
+            if nkind(p, ac) == ast::NodeKind::TypeArg {
+                ast::AstNode* tn = nd(p, ac);
+                if tn != null && k < nt { ta[k] = sv_trim(tn->text); k = k + 1; };
+            };
+            ac = sib(p, ac);
+        };
+    };
+    if bn->kind == ast::NodeKind::Member {
+        // `&b.run<T>`: bound receiver.
+        u32 inner = c0(p, base);
+        interp::Value* rc = null;
+        if bn->payload == 1 {
+            Value bv = eval_expr(p, a, inner);
+            if p.failed { return val_void(); };
+            if value_is_ptr(bv) && value_ptr(bv) != null { rc = value_ptr(bv); } else { rc = tmp_cell(p, a, bv); };
+        } else {
+            rc = try_lvalue(p, a, inner);
+            if rc == null {
+                Value bv = eval_expr(p, a, inner);
+                if p.failed { return val_void(); };
+                rc = tmp_cell(p, a, bv);
+            };
+        };
+        if rc == null { return val_void(); };
+        d->base = bn->text;
+        d->targs = ta;
+        d->ntargs = nt;
+        d->bound = true;
+        d->from_path = false;
+        d->receiver = *rc;
+        d->expected = mptr_expected_type(p, gid);
+        return val_mptr(d);
+    };
+    if bn->kind == ast::NodeKind::Path || bn->kind == ast::NodeKind::Ident {
+        // `&Box<u32>::run<u64>`: type path, receiver passed at the call.
+        d->base = bn->text;
+        d->targs = ta;
+        d->ntargs = nt;
+        d->bound = false;
+        d->from_path = true;
+        d->receiver = val_void();
+        d->expected = mptr_expected_type(p, gid);
+        return val_mptr(d);
+    };
+    return val_void();
+};
+
+pub Value call_member_ptr(Interp& p, libAether::v0::alloc::Arena& a, void* h, u32 skip, u32* argids, u32 nargs, Value* vals, source::Span sp) {
+    MemberPtrDesc* d = h;
+    if d == null { rt(p, a, 10005, sp, "bad function pointer"); return val_void(); };
+    if nargs < skip { rt(p, a, 10007, sp, "too few arguments"); return val_void(); };
+    Value recv = d->receiver;
+    u32 start = skip;
+    if !d->bound {
+        if nargs <= skip { rt(p, a, 10007, sp, "member function pointer needs a receiver"); return val_void(); };
+        recv = vals[skip];
+        start = skip + 1;
+    };
+    u32 tid = value_type_code(recv);
+    if (value_is_struct(recv) || value_is_enum_struct(recv)) && value_obj(recv) != 0 && usize(value_obj(recv)) <= p.objs_len {
+        tid = p.objs[usize(value_obj(recv) - 1)].type_id;
+    };
+    libAether::v0::str::StrView mname = d->base;
+    if d->from_path {
+        // Split `Type::method` at the last `::`.
+        libAether::v0::str::StrView full = d->base;
+        i32 cut = -1;
+        for (usize i = 0; i + 1 < full.length; i = i + 1) {
+            if u8(full.data[i]) == 58 && u8(full.data[i + 1]) == 58 { cut = i32(i); };
+        };
+        if cut >= 0 {
+            libAether::v0::str::StrView prefix = sv_trim(libAether::v0::str::slice(full, 0, usize(cut)));
+            mname = sv_trim(libAether::v0::str::slice(full, usize(cut) + 2, full.length));
+            tid = find_type(p, prefix);
+            if tid == 0 { tid = instantiate_struct_type(p, a, prefix); };
+        };
+    };
+    if tid == 0 { rt(p, a, 10005, sp, "unknown method type in function pointer"); return val_void(); };
+    u32 na = nargs - start;
+    interp::Value* av = null;
+    u32* aid = null;
+    if na > 0 {
+        av = libAether::v0::alloc::arena_alloc_type<interp::Value>(a, usize(na));
+        aid = libAether::v0::alloc::arena_alloc_type<u32>(a, usize(na));
+        if av == null || aid == null { rt(p, a, 10007, sp, "out of memory"); return val_void(); };
+        for (u32 k = 0; k < na; k = k + 1) {
+            av[k] = vals[start + k];
+            aid[k] = 0;
+            if argids != null { aid[k] = argids[start + k]; };
+        };
+    };
+    interp::FuncEntry* fe = null;
+    // Expected signature from `method ...` selects the overload first.
+    libAether::v0::str::StrView* exp = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(a, 8);
+    u32 nexp = 0;
+    if exp != null && d->expected.length > 0 { nexp = mptr_expected_params(d->expected, exp, 8); };
+    if nexp > 0 && d->ntargs > 0 {
+        i32 best = 100000;
+        for (usize i = 0; i < p.funcs_len; i = i + 1) {
+            if p.funcs[i].struct_id != tid { continue; };
+            if !libAether::v0::str::eq(p.funcs[i].name, mname) { continue; };
+            if !fn_is_generic(p, p.funcs[i].node_id) { continue; };
+            if !fn_generic_kinds_ok(p, p.funcs[i].node_id, d->targs, u32(d->ntargs)) { continue; };
+            if fixed_param_count(p, p.funcs[i].node_id) != nexp { continue; };
+            i32 sc = 0;
+            for (u32 j = 0; j < nexp; j = j + 1) {
+                libAether::v0::str::StrView pt = param_type_at(p, p.funcs[i].node_id, j);
+                libAether::v0::str::StrView st = subst_fn_param_type(p, p.funcs[i].node_id, pt, d->targs, u32(d->ntargs));
+                if !libAether::v0::str::eq(sv_trim(st), sv_trim(exp[j])) { sc = sc + 20; };
+            };
+            if sc < best { best = sc; fe = &p.funcs[i]; };
+        };
+        for (usize e = 0; e < p.exts_len; e = e + 1) {
+            if !ext_type_matches(p, tid, p.exts[e].type_node) { continue; };
+            for (usize i = 0; i < p.funcs_len; i = i + 1) {
+                if p.funcs[i].struct_id != p.exts[e].ext_node { continue; };
+                if !libAether::v0::str::eq(p.funcs[i].name, mname) { continue; };
+                if !fn_is_generic(p, p.funcs[i].node_id) { continue; };
+                if !fn_generic_kinds_ok(p, p.funcs[i].node_id, d->targs, u32(d->ntargs)) { continue; };
+                if fixed_param_count(p, p.funcs[i].node_id) != nexp { continue; };
+                i32 sc = 0;
+                for (u32 j = 0; j < nexp; j = j + 1) {
+                    libAether::v0::str::StrView pt = param_type_at(p, p.funcs[i].node_id, j);
+                    libAether::v0::str::StrView st = subst_fn_param_type(p, p.funcs[i].node_id, pt, d->targs, u32(d->ntargs));
+                    if !libAether::v0::str::eq(sv_trim(st), sv_trim(exp[j])) { sc = sc + 20; };
+                };
+                if sc < best { best = sc; fe = &p.funcs[i]; };
+            };
+        };
+    };
+    if fe == null && d->ntargs > 0 {
+        fe = find_generic_method_best(p, tid, mname, na, av, d->targs, u32(d->ntargs));
+        if p.ambiguous { rt(p, a, 10007, sp, "ambiguous call to overloaded method"); return val_void(); };
+    };
+    if fe == null {
+        fe = find_method_best(p, tid, mname, na, av);
+        if fe == null { fe = find_ext_method_best(p, tid, mname, na, av); };
+    };
+    if fe == null { rt(p, a, 10005, sp, "unknown method for function pointer"); return val_void(); };
+    interp::Value* recv_cell = tmp_cell(p, a, recv);
+    if recv_cell == null { rt(p, a, 10007, sp, "out of memory"); return val_void(); };
+    if d->ntargs > 0 {
+        if !tmpl_validate_runtime(p, a, fe->node_id, d->targs, d->ntargs, sp, fe->name) { return val_void(); };
+        u32 inst = process::mono_fn(*p.unit, a, p.mono, fe->node_id, d->targs, d->ntargs);
+        if inst == 0 { process::tmpl_emit_fallback(*p.unit, a, fe->node_id, d->targs, d->ntargs, *p.diags, sp, fe->name); return val_void(); };
+        interp::FuncEntry tmpf = interp::FuncEntry { .name = fe->name, .qname = fe->qname, .node_id = inst, .struct_id = fe->struct_id, .is_extern = fe->is_extern };
+        return call_user(p, a, &tmpf, recv_cell, aid, na, av, sp, d->targs, d->ntargs);
+    };
+    return call_user(p, a, fe, recv_cell, aid, na, av, sp, null, 0);
+};
+
+// `m1->(b, 5)`: callee is the first child, the rest are receiver + arguments.
+pub Value eval_arrow_call(Interp& p, libAether::v0::alloc::Arena& a, u32 id) {
+    ast::AstNode* n = nd(p, id);
+    if n == null { return val_void(); };
+    u32 callee = c0(p, id);
+    Value fv = eval_expr(p, a, callee);
+    if p.failed { return val_void(); };
+    u32 nargs = count_call_args(p, sib(p, callee));
+    u32* argids = null;
+    interp::Value* vals = null;
+    if nargs > 0 {
+        argids = libAether::v0::alloc::arena_alloc_type<u32>(a, usize(nargs));
+        vals = libAether::v0::alloc::arena_alloc_type<interp::Value>(a, usize(nargs));
+        if argids == null || vals == null { rt(p, a, 10007, n->span, "out of memory"); return val_void(); };
+        fill_call_args(p, sib(p, callee), argids);
+        for (u32 k = 0; k < nargs; k = k + 1) {
+            vals[k] = eval_expr(p, a, argids[k]);
+            if p.failed { return val_void(); };
+        };
+    };
+    if value_is_fn(fv) && value_handle(fv) != null {
+        return call_member_ptr(p, a, value_handle(fv), 0, argids, nargs, vals, n->span);
+    };
+    if value_is_fn(fv) && value_i(fv) != 0 {
+        interp::FuncEntry* fe = find_func_by_node(p, u32(value_i(fv)));
+        if fe != null { return call_user(p, a, fe, null, argids, nargs, vals, n->span, null, 0); };
+    };
+    rt(p, a, 10001, n->span, "call to null function pointer");
+    return val_void();
+};
+
+pub Value eval_array_init(Interp& p, libAether::v0::alloc::Arena& a, u32 id) {
+    u32 n = 0;
+    u32 ch = c0(p, id);
+    while ch != 0 { n = n + 1; ch = sib(p, ch); };
+    if n == 0 { return val_array(null, 0); };
+    interp::Value* cells = libAether::v0::alloc::arena_alloc_type<interp::Value>(a, usize(n));
+    if cells == null { rt(p, a, 10007, nspan(p, id), "out of memory"); return val_void(); };
+    u32 k = 0;
+    ch = c0(p, id);
+    while ch != 0 {
+        cells[k] = eval_expr(p, a, ch);
+        if p.failed { return val_void(); };
+        k = k + 1;
+        ch = sib(p, ch);
+    };
+    return val_array(cells, usize(n));
+};
+
+pub Value eval_expr(Interp& p, libAether::v0::alloc::Arena& a, u32 id) {
+    ast::AstNode* n = nd(p, id);
+    if n == null { return val_void(); };
+    p.cur_node = id;
+    // Comptime-folded call: the value was computed at compile time.
+    if n->kind == ast::NodeKind::Call && ast::folded_is_int(n->folded) { return val_int(ast::folded_get_int(n->folded)); };
+    if n->kind == ast::NodeKind::Call && ast::folded_is_float(n->folded) { return val_float(ast::folded_get_float(n->folded)); };
+    if n->kind == ast::NodeKind::Call && ast::folded_is_str(n->folded) { return val_str(ast::folded_get_str(n->folded)); };
+    if n->kind == ast::NodeKind::Call && n->flags.folded_void { return val_void(); };
+    switch (n->kind) {
+        ast::NodeKind::IntLit: { return val_int(i64(n->payload)); };
+        ast::NodeKind::FloatLit: { return val_float(parse_f64_text(n->text)); };
+        ast::NodeKind::StringLit: { return val_str(n->text2); };
+        ast::NodeKind::CharLit: { return val_int(i64(n->payload)); };
+        ast::NodeKind::BoolLit: {
+            if n->payload != 0 { return val_int_typed(1, prim_code(sv("bool"))); };
+            return val_int_typed(0, prim_code(sv("bool")));
+        };
+        ast::NodeKind::NullLit: {
+            if p.policy_on {
+                pol_ptr_deny(p, a, n->span, "null");
+                return val_void();
+            };
+            return val_null();
+        };
+        ast::NodeKind::This: {
+            if p.this_cell != null { return val_ptr(p.this_cell); };
+            rt(p, a, 10007, n->span, "`this` used outside a method");
+            return val_void();
+        };
+        ast::NodeKind::Ident: {
+            interp::Value* cell = lookup(p, n->text);
+            if cell == null { cell = this_field_cell(p, a, n->text); };
+            if cell != null { return *cell; };
+            rt(p, a, 10005, n->span, "unknown name");
+            return val_void();
+        };
+        ast::NodeKind::Path: { return eval_path(p, a, id); };
+        ast::NodeKind::Binary: { return eval_binary(p, a, id); };
+        ast::NodeKind::Unary: { return eval_unary(p, a, id); };
+        ast::NodeKind::Assign: { return eval_assign(p, a, id); };
+        ast::NodeKind::Cast: { return eval_cast(p, a, id); };
+        ast::NodeKind::Call: { return eval_call(p, a, id); };
+        ast::NodeKind::Member: { return eval_member(p, a, id); };
+        ast::NodeKind::ArrowCall: { return eval_arrow_call(p, a, id); };
+        ast::NodeKind::Index: { return eval_index(p, a, id); };
+        ast::NodeKind::StructInit: { return eval_struct_init(p, a, id); };
+        ast::NodeKind::ArrayInit: { return eval_array_init(p, a, id); };
+        ast::NodeKind::TupleInit: { return eval_array_init(p, a, id); };
+        ast::NodeKind::Lambda: { return eval_lambda(p, a, id); };
+        ast::NodeKind::Emit: {
+            if p.ct_mode {
+                u32 cs = u32(n->payload);
+                u32 ce = cs + u32(n->text.length);
+                EmitRecord rec = EmitRecord { .emit_span = source::Span { .file = n->span.file, .start = cs, .end = ce }, .content = n->text, .content_off = cs, .file = n->span.file, .is_expr = true };
+                p.push_emit(a, rec);
+            };
+            return val_int(0);
+        };
+        ast::NodeKind::Error: { return val_void(); };
+        default: {
+            rt(p, a, 10005, n->span, "unsupported expression");
+            return val_void();
+        };
+    };
+    return val_void();
+};
+
+// ---------------------------------------------------------------- statements
+
+pub bool case_label_matches(Interp& p, libAether::v0::str::StrView label, Value v) {
+    if value_is_enum_struct(v) {
+        libAether::v0::str::StrView want = sv_last_segment(label);
+        if value_obj(v) != 0 && usize(value_obj(v)) <= p.objs_len {
+            return libAether::v0::str::eq(p.objs[usize(value_obj(v) - 1)].variant, want);
+        };
+        return false;
+    };
+    // integer / plain enum tag
+    i64 lv = 0;
+    bool has_enum = false;
+    libAether::v0::str::StrView prefix = sv_prefix_before_last(label);
+    if prefix.length > 0 {
+        libAether::v0::str::StrView ename = sv_last_segment(prefix);
+        u32 eid = find_type(p, ename);
+        if eid != 0 && nkind(p, eid) == ast::NodeKind::EnumDecl {
+            lv = enum_variant_value(p, eid, sv_last_segment(label));
+            has_enum = true;
+        };
+    };
+    if !has_enum { lv = parse_i64_text(label); };
+    if value_is_int(v) { return value_i(v) == lv; };
+    if value_is_float(v) { return value_f(v) == f64(lv); };
+    return false;
+};
+
+pub Ctl exec_block(Interp& p, libAether::v0::alloc::Arena& a, u32 id) {
+    u32 saved_traits = p.policy_traits;
+    ast::AstNode* bn = nd(p, id);
+    if bn != null {
+        if bn->flags.is_safe { p.policy_traits = p.policy_traits | 5u32; };
+        if bn->flags.is_proof { p.policy_traits = p.policy_traits | 2u32; };
+    };
+    scope_push(p, a);
+    usize saved_usings = p.usings_len;
+    Ctl r = ctl_normal();
+    u32 ch = c0(p, id);
+    while ch != 0 {
+        r = exec_stmt(p, a, ch);
+        if r.kind != CtlKind::Normal { break; };
+        if p.failed { break; };
+        ch = sib(p, ch);
+    };
+    p.usings_len = saved_usings;
+    scope_pop(p);
+    p.policy_traits = saved_traits;
+    return r;
+};
+
+u64 interp_loop_max(libAether::v0::str::StrView t) {
+    u64 v = 0;
+    usize i = 0;
+    while i < t.length {
+        u8 c = u8(t.data[i]);
+        if c < 48 || c > 57 { break; };
+        v = v * 10 + u64(c - 48);
+        i = i + 1;
+    };
+    return v;
+};
+
+pub Ctl exec_while(Interp& p, libAether::v0::alloc::Arena& a, u32 id) {
+    u32 cond = c0(p, id);
+    u32 body = sib(p, cond);
+    ast::AstNode* wn = nd(p, id);
+    let has_max = false;
+    u64 maxn = 0;
+    if wn != null && wn->text2.length > 0 { has_max = true; maxn = interp_loop_max(wn->text2); };
+    u64 guard = 0;
+    Ctl r = ctl_normal();
+    while true {
+        Value cv = eval_expr(p, a, cond);
+        if p.failed { break; };
+        if p.try_unwind { return ctl_return(p.try_value); };
+        if !val_truthy(cv) { break; };
+        guard = guard + 1;
+        if has_max && guard > maxn { rt(p, a, 10005, nspan(p, id), "loop exceeded its max limit"); break; };
+        if p.ct_mode && guard > 100000 { rt(p, a, 4004, nspan(p, id), "comptime step limit reached"); break; };
+        if guard > 100000000 { rt(p, a, 10005, nspan(p, id), "loop limit reached"); break; };
+        if body != 0 {
+            r = exec_stmt(p, a, body);
+            if p.failed { break; };
+            if r.kind == CtlKind::Return { return r; };
+            if r.kind == CtlKind::Break { break; };
+        };
+    };
+    return ctl_normal();
+};
+
+pub Ctl exec_for(Interp& p, libAether::v0::alloc::Arena& a, u32 id) {
+    ast::AstNode* n = nd(p, id);
+    if n == null { return ctl_normal(); };
+    u64 flags = n->payload;
+    u32 cur = c0(p, id);
+    u32 init = 0;
+    u32 cond = 0;
+    u32 step = 0;
+    u32 body = 0;
+    if (flags & 1) != 0 { init = cur; cur = sib(p, cur); };
+    if (flags & 2) != 0 { cond = cur; cur = sib(p, cur); };
+    if (flags & 4) != 0 { step = cur; cur = sib(p, cur); };
+    body = cur;
+    scope_push(p, a);
+    if init != 0 {
+        Ctl ir = exec_stmt(p, a, init);
+        if p.failed || ir.kind != CtlKind::Normal { scope_pop(p); return ir; };
+    };
+    let has_max = false;
+    u64 maxn = 0;
+    if n->text2.length > 0 { has_max = true; maxn = interp_loop_max(n->text2); };
+    u64 guard = 0;
+    while true {
+        if cond != 0 {
+            Value cv = eval_expr(p, a, cond);
+            if p.failed { break; };
+            if p.try_unwind { scope_pop(p); return ctl_return(p.try_value); };
+            if !val_truthy(cv) { break; };
+        };
+        guard = guard + 1;
+        if has_max && guard > maxn { rt(p, a, 10005, n->span, "loop exceeded its max limit"); break; };
+        if p.ct_mode && guard > 100000 { rt(p, a, 4004, n->span, "comptime step limit reached"); break; };
+        if guard > 100000000 { rt(p, a, 10005, n->span, "loop limit reached"); break; };
+        if body != 0 {
+            Ctl br = exec_stmt(p, a, body);
+            if p.failed { break; };
+            if br.kind == CtlKind::Return { scope_pop(p); return br; };
+            if br.kind == CtlKind::Break { break; };
+        };
+        if step != 0 {
+            eval_expr(p, a, step);
+            if p.failed { break; };
+        };
+    };
+    scope_pop(p);
+    return ctl_normal();
+};
+
+pub Ctl exec_switch(Interp& p, libAether::v0::alloc::Arena& a, u32 id) {
+    u32 val_id = c0(p, id);
+    Value v = eval_expr(p, a, val_id);
+    if p.failed { return ctl_normal(); };
+    u32 chosen = 0;
+    u32 def = 0;
+    u32 cs = sib(p, val_id);
+    while cs != 0 {
+        ast::AstNode* cn = nd(p, cs);
+        if cn != null {
+            if cn->kind == ast::NodeKind::DefaultCase {
+                def = cs;
+            } else if cn->kind == ast::NodeKind::Case {
+                if chosen == 0 && case_label_matches(p, cn->text, v) { chosen = cs; };
+            };
+        };
+        cs = sib(p, cs);
+    };
+    if chosen == 0 { chosen = def; };
+    if chosen == 0 { return ctl_normal(); };
+    u32 body = c0(p, chosen);
+    if body == 0 { return ctl_normal(); };
+    Ctl r = exec_stmt(p, a, body);
+    if p.failed { return ctl_normal(); };
+    if r.kind == CtlKind::Break { return ctl_normal(); };
+    return r;
+};
+
+pub Ctl exec_stmt(Interp& p, libAether::v0::alloc::Arena& a, u32 id) {
+    if p.try_unwind { return ctl_return(p.try_value); };
+    ast::AstNode* n = nd(p, id);
+    if n == null { return ctl_normal(); };
+    p.cur_node = id;
+    if p.rt != null {
+        p.rt->steps = p.rt->steps + 1;
+        if p.rt->max_steps > 0 && p.rt->steps > p.rt->max_steps {
+            rt(p, a, 10007, n->span, "step limit exceeded");
+            return ctl_normal();
+        };
+    };
+    switch (n->kind) {
+        ast::NodeKind::Block: { return exec_block(p, a, id); };
+        ast::NodeKind::Contract: { return ctl_normal(); };
+        ast::NodeKind::Let: {
+            libAether::v0::str::StrView typetext = n->text2;
+            u32 init = c0(p, id);
+            // An untyped local `let` initialized by an integer literal takes the
+            // smallest fitting type, the same as the generator's declaration.
+            if typetext.length == 0 && init != 0 {
+                ast::AstNode* in0 = nd(p, init);
+                if in0 != null && (in0->kind == ast::NodeKind::IntLit || (in0->kind == ast::NodeKind::Unary && sv_eq(in0->text, "-"))) {
+                    typetext = process::infer_let_type(*p.unit, init);
+                };
+            };
+            libAether::v0::str::StrView tb0 = type_base(p, typetext);
+            if sv_is_var_name(tb0) {
+                let vv = val_void();
+                if init != 0 {
+                    vv = eval_expr(p, a, init);
+                    if p.failed { return ctl_normal(); };
+                    if p.try_unwind { return ctl_return(p.try_value); };
+                };
+                u64 id0 = 0;
+                if value_is_var(p, vv) {
+                    id0 = var_id_of(p, vv);
+                    interp::Value* sc = try_lvalue(p, a, init);
+                    if sc != null { var_set_id(p, sc, 0); };
+                } else if init != 0 {
+                    id0 = var_box_from_value(p, a, vv);
+                };
+                bind_new(p, a, n->text, var_make_value(p, a, tb0, id0));
+                return ctl_normal();
+            };
+            Value v = default_value(p, a, typetext, 0);
+            if ast::folded_is_int(n->folded) {
+                v = val_int(ast::folded_get_int(n->folded));
+            } else if ast::folded_is_float(n->folded) {
+                v = val_float(ast::folded_get_float(n->folded));
+            } else if ast::folded_is_str(n->folded) {
+                v = val_str(ast::folded_get_str(n->folded));
+            } else if init != 0 {
+                v = eval_expr(p, a, init);
+                if p.failed { return ctl_normal(); };
+                if p.try_unwind { return ctl_return(p.try_value); };
+            };
+            if typetext.length > 0 {
+                if value_is_var(p, v) {
+                    let okv = true;
+                    v = var_coerce_decl(p, a, typetext, v, okv);
+                    if !okv { return ctl_normal(); };
+                } else {
+                    v = coerce_decl(p, a, typetext, v);
+                };
+            };
+            bind_new(p, a, n->text, v);
+            return ctl_normal();
+        };
+        ast::NodeKind::If: {
+            u32 cond = c0(p, id);
+            u32 then_id = sib(p, cond);
+            u32 else_id = sib(p, then_id);
+            Value cv = eval_expr(p, a, cond);
+            if p.failed { return ctl_normal(); };
+            if p.try_unwind { return ctl_return(p.try_value); };
+            if val_truthy(cv) {
+                if then_id != 0 { return exec_stmt(p, a, then_id); };
+                return ctl_normal();
+            };
+            if else_id != 0 { return exec_stmt(p, a, else_id); };
+            return ctl_normal();
+        };
+        ast::NodeKind::While: { return exec_while(p, a, id); };
+        ast::NodeKind::For: { return exec_for(p, a, id); };
+        ast::NodeKind::Switch: { return exec_switch(p, a, id); };
+        ast::NodeKind::Return: {
+            u32 ex = c0(p, id);
+            if ex != 0 {
+                if p.ref_capture && p.depth == p.ref_capture_depth {
+                    interp::Value* rc = try_lvalue(p, a, ex);
+                    if rc != null {
+                        p.ref_captured = rc;
+                        return ctl_return(val_void());
+                    };
+                };
+                Value v = eval_expr(p, a, ex);
+                if p.try_unwind { return ctl_return(p.try_value); };
+                return ctl_return(v);
+            };
+            return ctl_return(val_void());
+        };
+        ast::NodeKind::Break: { return ctl_kind(CtlKind::Break); };
+        ast::NodeKind::Continue: { return ctl_kind(CtlKind::Continue); };
+        ast::NodeKind::Using: {
+            if !sv_eq(n->text, "this") && n->text.length > 0 { push_using(p, a, n->text); };
+            return ctl_normal();
+        };
+        ast::NodeKind::Label: { return ctl_normal(); };
+        ast::NodeKind::Goto: { return ctl_normal(); };
+        ast::NodeKind::Global: { return ctl_normal(); };
+        ast::NodeKind::Emit: {
+            if p.ct_mode {
+                u32 cs = u32(n->payload);
+                u32 ce = cs + u32(n->text.length);
+                EmitRecord rec = EmitRecord { .emit_span = source::Span { .file = n->span.file, .start = cs, .end = ce }, .content = n->text, .content_off = cs, .file = n->span.file, .is_expr = n->flags.is_expr_emit };
+                p.push_emit(a, rec);
+            };
+            return ctl_normal();
+        };
+        ast::NodeKind::Error: { return ctl_normal(); };
+        default: {
+            eval_expr(p, a, id);
+            if p.try_unwind { return ctl_return(p.try_value); };
+            return ctl_normal();
+        };
+    };
+    return ctl_normal();
+};
+
+
+};

@@ -1,0 +1,485 @@
+// Catpp v0 interp split: var.
+pub module interp {
+    @static_root: true;
+
+// ---------------------------------------------------------------- Var runtime
+
+bool sv_is_var_name(libAether::v0::str::StrView b) {
+    return sv_eq(b, "Var") || sv_eq(b, "SendableVar");
+};
+
+bool value_is_var(Interp& p, Value v) {
+    if !value_is_struct(v) { return false; };
+    if value_obj(v) == 0 || usize(value_obj(v)) > p.objs_len { return false; };
+    u32 tid = p.objs[usize(value_obj(v) - 1)].type_id;
+    ast::AstNode* tn = nd(p, tid);
+    if tn == null { return false; };
+    return sv_is_var_name(sv_last_segment(tn->text));
+};
+
+libAether::v0::str::StrView var_type_name_of(Interp& p, Value v) {
+    if value_is_struct(v) && value_obj(v) != 0 && usize(value_obj(v)) <= p.objs_len {
+        u32 tid = p.objs[usize(value_obj(v) - 1)].type_id;
+        ast::AstNode* tn = nd(p, tid);
+        if tn != null && sv_eq(sv_last_segment(tn->text), "SendableVar") { return sv("SendableVar"); };
+    };
+    return sv("Var");
+};
+
+u64 var_id_of(Interp& p, Value v) {
+    if !value_is_struct(v) { return 0; };
+    if value_obj(v) == 0 || usize(value_obj(v)) > p.objs_len { return 0; };
+    Obj* o = &p.objs[usize(value_obj(v) - 1)];
+    if o->nfields < 1 { return 0; };
+    return u64(value_i(o->values[0]));
+};
+
+void var_set_id(Interp& p, Value* cell, u64 id) {
+    if cell == null || !value_is_struct(*cell) { return; };
+    if value_obj(*cell) == 0 || usize(value_obj(*cell)) > p.objs_len { return; };
+    Obj* o = &p.objs[usize(value_obj(*cell) - 1)];
+    if o->nfields >= 1 { o->values[0] = val_int(i64(id)); };
+};
+
+VarBox* var_box(Interp& p, u64 id) {
+    if id == 0 || usize(id) > p.vboxes_len { return null; };
+    return &p.vboxes[usize(id - 1)];
+};
+
+u64 var_box_new_typed(Interp& p, libAether::v0::alloc::Arena& a, u8 kind, Value val, libAether::v0::str::StrView tname, libAether::v0::str::StrView qname, u64 type_id) {
+    VarBox b = VarBox {
+        .kind = kind,
+        .val = val,
+        .tname = tname,
+        .qname = qname,
+        .type_id = type_id,
+        .entries = null,
+        .len = 0,
+        .cap = 0
+    };
+    if !p.push_vbox(a, b) { return 0; };
+    return u64(p.vboxes_len);
+};
+
+u64 var_box_new(Interp& p, libAether::v0::alloc::Arena& a, u8 kind, Value val) {
+    return var_box_new_typed(p, a, kind, val, sve(), sve(), 0);
+};
+
+libAether::v0::str::StrView var_prim_name(u32 code) {
+    if code == 1 { return sv("u8"); };
+    if code == 2 { return sv("i8"); };
+    if code == 3 { return sv("u16"); };
+    if code == 4 { return sv("i16"); };
+    if code == 5 { return sv("u32"); };
+    if code == 6 { return sv("i32"); };
+    if code == 7 { return sv("u64"); };
+    if code == 8 { return sv("i64"); };
+    if code == 9 { return sv("c8"); };
+    if code == 10 { return sv("bool"); };
+    if code == 11 { return sv("usize"); };
+    if code == 12 { return sv("isize"); };
+    return sv("i64");
+};
+
+bool var_prim_unsigned(u32 code) {
+    return code == 1 || code == 3 || code == 5 || code == 7 || code == 9 || code == 11;
+};
+
+u64 var_box_clone(Interp& p, libAether::v0::alloc::Arena& a, u64 id, u32 depth) {
+    VarBox* b = var_box(p, id);
+    if b == null || depth > 32 { return 0; };
+    u64 nid = var_box_new_typed(p, a, b->kind, value_copy(p, a, b->val, 0), b->tname, b->qname, b->type_id);
+    if b->kind == 5 {
+        VarBox* nb = var_box(p, nid);
+        for (usize i = 0; i < b->len; i = i + 1) {
+            u64 cid = var_box_clone(p, a, b->entries[i].id, depth + 1);
+            var_table_set(p, a, nb, b->entries[i].key, cid);
+        };
+    };
+    return nid;
+};
+
+bool var_try_strview(Interp& p, Value v, Value& out, libAether::v0::str::StrView& tname) {
+    if !value_is_struct(v) && !value_is_enum_struct(v) { return false; };
+    if value_obj(v) == 0 || usize(value_obj(v)) > p.objs_len { return false; };
+    Obj* o = &p.objs[usize(value_obj(v) - 1)];
+    libAether::v0::str::StrView nm = interp_type_name_by_node(p, o->type_id);
+    if !sv_eq(nm, "StrView") && !sv_eq(nm, "str") { return false; };
+    u32 di = field_index_by_name(p, o->type_id, o->variant, sv("data"));
+    u32 li = field_index_by_name(p, o->type_id, o->variant, sv("length"));
+    if di == 0 || li == 0 { return false; };
+    Value dv = o->values[di - 1];
+    Value lv = o->values[li - 1];
+    if !value_is_str(dv) { return false; };
+    usize len = value_len(dv);
+    if value_is_int(lv) && value_i(lv) >= 0 && usize(value_i(lv)) <= len { len = usize(value_i(lv)); };
+    out = val_str(libAether::v0::str::StrView { .data = value_str_data(dv), .length = len });
+    tname = nm;
+    return true;
+};
+
+u64 var_box_from_value(Interp& p, libAether::v0::alloc::Arena& a, Value v) {
+    if value_is_var(p, v) { return var_id_of(p, v); };
+    if value_is_void(v) { return 0; };
+    if value_is_int(v) {
+        u32 code = value_type_code(v);
+        if code == prim_code(sv("bool")) { return var_box_new_typed(p, a, 3, v, sv("bool"), sve(), 0); };
+        libAether::v0::str::StrView tn = var_prim_name(code);
+        return var_box_new_typed(p, a, 1, v, tn, sve(), 0);
+    };
+    if value_is_float(v) {
+        libAether::v0::str::StrView tn = sv("f64");
+        if value_type_code(v) == 1 { tn = sv("f32"); };
+        return var_box_new_typed(p, a, 2, v, tn, sve(), 0);
+    };
+    if value_is_str(v) { return var_box_new_typed(p, a, 4, v, sv("c8*"), sve(), 0); };
+    let svv = val_void();
+    let svtn = sve();
+    if var_try_strview(p, v, svv, svtn) {
+        return var_box_new_typed(p, a, 4, svv, svtn, sve(), 0);
+    };
+    if value_is_struct(v) || value_is_enum_struct(v) {
+        u64 tid = 0;
+        libAether::v0::str::StrView tn = sv("object");
+        libAether::v0::str::StrView qn = sve();
+        if value_obj(v) != 0 && usize(value_obj(v)) <= p.objs_len {
+            tid = u64(p.objs[usize(value_obj(v) - 1)].type_id);
+            for (usize ti = 0; ti < p.types_len; ti = ti + 1) {
+                if u64(p.types[ti].node_id) == tid {
+                    tn = p.types[ti].name;
+                    qn = p.types[ti].qname;
+                    break;
+                };
+            };
+        };
+        return var_box_new_typed(p, a, 8, v, tn, qn, tid);
+    };
+    return var_box_new_typed(p, a, 8, v, sv("array"), sve(), 0);
+};
+
+libAether::v0::str::StrView var_box_type_name(Interp& p, u64 id) {
+    if id == 0 { return sv("empty"); };
+    VarBox* b = var_box(p, id);
+    if b == null || b->kind == 0 { return sv("empty"); };
+    if b->tname.length > 0 { return b->tname; };
+    if b->kind == 1 {
+        u32 code = value_type_code(b->val);
+        return var_prim_name(code);
+    };
+    if b->kind == 2 { if value_type_code(b->val) == 1 { return sv("f32"); }; return sv("f64"); };
+    if b->kind == 3 { return sv("bool"); };
+    if b->kind == 4 { return sv("c8*"); };
+    if b->kind == 5 { return sv("table"); };
+    if b->kind == 7 { return sv("missing"); };
+    if b->kind == 8 { return sv("object"); };
+    return sv("empty");
+};
+
+void var_append_text(Interp& p, libAether::v0::alloc::Arena& a, text::TextBuf& out, u64 id, u32 depth) {
+    if id == 0 { return; };
+    VarBox* b = var_box(p, id);
+    if b == null || b->kind == 0 { return; };
+    if b->kind == 7 { text::tb_str(a, out, "<missing>"); return; };
+    if b->kind == 1 {
+        u32 code = value_type_code(b->val);
+        if var_prim_unsigned(code) { text::tb_u64(a, out, u64(value_i(b->val))); }
+        else { text::tb_i64(a, out, value_i(b->val)); };
+        return;
+    };
+    if b->kind == 2 {
+        text::tb_f64(a, out, value_f(b->val));
+        while out.len > 0 && out.data[out.len - 1] == 48 && out.len > 1 && out.data[out.len - 2] != 46 { out.len = out.len - 1; };
+        while out.len > 1 && out.data[out.len - 1] == 48 { out.len = out.len - 1; };
+        if out.len > 1 && out.data[out.len - 1] == 46 { out.len = out.len - 1; };
+        if out.data != null { out.data[out.len] = 0; };
+        return;
+    };
+    if b->kind == 3 { text::tb_bool(a, out, value_i(b->val) != 0); return; };
+    if b->kind == 4 {
+        if value_is_str(b->val) { text::tb_append(a, out, value_str_data(b->val), value_len(b->val)); }
+        return;
+    };
+    if b->kind == 8 {
+        libAether::v0::str::StrView tn = b->tname;
+        if tn.length == 0 { tn = sv("object"); };
+        text::tb_str(a, out, "<");
+        text::tb_view_add(a, out, tn);
+        text::tb_str(a, out, ">");
+        return;
+    };
+    if b->kind == 5 {
+        if depth > 16 { text::tb_str(a, out, "{...}"); return; };
+        text::tb_str(a, out, "{");
+        for (usize k = 0; k < b->len; k = k + 1) {
+            if k > 0 { text::tb_str(a, out, ", "); };
+            text::tb_view_add(a, out, b->entries[k].key);
+            text::tb_str(a, out, "=");
+            var_append_text(p, a, out, b->entries[k].id, depth + 1);
+        };
+        text::tb_str(a, out, "}");
+        return;
+    };
+};
+
+libAether::v0::str::StrView var_box_text(Interp& p, libAether::v0::alloc::Arena& a, u64 id) {
+    text::TextBuf out;
+    text::tb_init(out);
+    out.reserve(a, 1);
+    var_append_text(p, a, out, id, 0);
+    return text::tb_view(out);
+};
+
+bool var_eq_ids(Interp& p, libAether::v0::alloc::Arena& ar, u64 a, u64 b, u32 depth) {
+    if a == b { return true; };
+    if depth > 16 { return false; };
+    VarBox* x = var_box(p, a);
+    VarBox* y = var_box(p, b);
+    u8 kx = 0;
+    u8 ky = 0;
+    if x != null { kx = x->kind; };
+    if y != null { ky = y->kind; };
+    if kx != ky { return false; };
+    if kx == 0 || kx == 7 { return true; };
+    if kx == 1 {
+        u32 cx = value_type_code(x->val);
+        u32 cy = value_type_code(y->val);
+        let xu = var_prim_unsigned(cx);
+        let yu = var_prim_unsigned(cy);
+        if xu && yu { return u64(value_i(x->val)) == u64(value_i(y->val)); };
+        if !xu && !yu { return value_i(x->val) == value_i(y->val); };
+        if xu {
+            return value_i(y->val) >= 0 && u64(value_i(x->val)) == u64(value_i(y->val));
+        };
+        return value_i(x->val) >= 0 && u64(value_i(y->val)) == u64(value_i(x->val));
+    };
+    if kx == 2 { return value_f(x->val) == value_f(y->val); };
+    if kx == 3 { return (value_i(x->val) != 0) == (value_i(y->val) != 0); };
+    if kx == 4 {
+        if value_len(x->val) != value_len(y->val) { return false; };
+        return str_bytes_eq(value_str_data(x->val), value_len(x->val), value_str_data(y->val), value_len(y->val));
+    };
+    if kx == 8 {
+        if x->qname.length > 0 && y->qname.length > 0 && !libAether::v0::str::eq(x->qname, y->qname) { return false; };
+        return value_deep_eq(p, ar, x->val, y->val, depth + 1);
+    };
+    if kx == 5 {
+        if x->len != y->len { return false; };
+        for (usize k = 0; k < x->len; k = k + 1) {
+            let yid = u64(0);
+            if !var_table_find(p, b, x->entries[k].key, yid) { return false; };
+            if !var_eq_ids(p, ar, x->entries[k].id, yid, depth + 1) { return false; };
+        };
+        return true;
+    };
+    return false;
+};
+
+Value var_make_value(Interp& p, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView tyname, u64 box_id) {
+    libAether::v0::str::StrView bn = sv_last_segment(sv_trim(tyname));
+    u32 tid = find_type(p, bn);
+    if tid == 0 { return val_int(i64(box_id)); };
+    u32 oid = obj_new(p, a, tid, sve(), 1);
+    if oid == 0 { return val_void(); };
+    p.objs[usize(oid - 1)].values[0] = val_int(i64(box_id));
+    return make_struct_value(oid, tid);
+};
+
+void var_table_set(Interp& p, libAether::v0::alloc::Arena& a, VarBox* t, libAether::v0::str::StrView key, u64 child) {
+    if t == null { return; };
+    for (usize i = 0; i < t->len; i = i + 1) {
+        if libAether::v0::str::eq(t->entries[i].key, key) { t->entries[i].id = child; return; };
+    };
+    VarEntry rec = VarEntry { .key = key, .id = child };
+    VarEntry* ep = t->entries;
+    usize l = t->len;
+    usize c = t->cap;
+    if libAether::v0::vec::append<VarEntry>(a, &ep, l, c, rec, 4) {
+        t->entries = ep;
+        t->len = l;
+        t->cap = c;
+    };
+};
+
+u64 var_table_get(Interp& p, libAether::v0::alloc::Arena& a, u64 table_id, libAether::v0::str::StrView key) {
+    VarBox* t = var_box(p, table_id);
+    if t == null { return var_box_new(p, a, 7, val_void()); };
+    if t->kind != 5 { return var_box_new(p, a, 7, val_void()); };
+    for (usize i = 0; i < t->len; i = i + 1) {
+        if libAether::v0::str::eq(t->entries[i].key, key) { return t->entries[i].id; };
+    };
+    return var_box_new(p, a, 7, val_void());
+};
+
+bool var_table_find(Interp& p, u64 table_id, libAether::v0::str::StrView key, u64& out) {
+    VarBox* t = var_box(p, table_id);
+    if t == null || t->kind != 5 { return false; };
+    for (usize i = 0; i < t->len; i = i + 1) {
+        if libAether::v0::str::eq(t->entries[i].key, key) { out = t->entries[i].id; return true; };
+    };
+    return false;
+};
+
+bool var_int_fits(libAether::v0::str::StrView b, i64 x, i64& out) {
+    if sv_eq(b, "u8") || sv_eq(b, "c8") { if x < 0 || x > 255 { return false; }; out = x; return true; };
+    if sv_eq(b, "i8") { if x < -128 || x > 127 { return false; }; out = x; return true; };
+    if sv_eq(b, "u16") { if x < 0 || x > 65535 { return false; }; out = x; return true; };
+    if sv_eq(b, "i16") { if x < -32768 || x > 32767 { return false; }; out = x; return true; };
+    if sv_eq(b, "u32") || sv_eq(b, "c32") { if x < 0 || x > 4294967295 { return false; }; out = x; return true; };
+    if sv_eq(b, "i32") { if x < (-2147483647 - 1) || x > 2147483647 { return false; }; out = x; return true; };
+    if sv_eq(b, "u64") || sv_eq(b, "usize") { if x < 0 { return false; }; out = x; return true; };
+    if sv_eq(b, "i64") || sv_eq(b, "isize") { out = x; return true; };
+    return false;
+};
+
+Value var_make_strview(Interp& p, libAether::v0::alloc::Arena& a, Value strv) {
+    u32 sid = find_type(p, sv("StrView"));
+    if sid == 0 { return val_void(); };
+    u32 oid = create_struct_obj(p, a, sid, sve());
+    if oid == 0 { return val_void(); };
+    Obj* o = &p.objs[usize(oid - 1)];
+    u32 di = field_index_by_name(p, o->type_id, o->variant, sv("data"));
+    u32 li = field_index_by_name(p, o->type_id, o->variant, sv("length"));
+    if di != 0 { o->values[di - 1] = val_str(libAether::v0::str::StrView { .data = value_str_data(strv), .length = value_len(strv) }); };
+    if li != 0 { o->values[li - 1] = val_int(i64(value_len(strv))); };
+    return make_struct_value(oid, sid);
+};
+
+// Converts a Var value to target type. Returns false on failure and sets
+// `reason`: 0 empty, 1 missing, 2 wrong type.
+bool var_convert(Interp& p, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView target, Value v, Value& out, u8& reason) {
+    reason = 2;
+    u64 id = var_id_of(p, v);
+    if id == 0 { reason = 0; return false; };
+    VarBox* b = var_box(p, id);
+    if b == null { reason = 0; return false; };
+    if b->kind == 7 { reason = 1; return false; };
+    if b->kind == 0 { reason = 0; return false; };
+    libAether::v0::str::StrView tb = type_base(p, target);
+    if tb.length == 0 { tb = target; };
+    if sv_eq(tb, "StrView") {
+        if b->kind != 4 { reason = 2; return false; };
+        out = var_make_strview(p, a, b->val);
+        if value_is_void(out) { reason = 2; return false; };
+        return true;
+    };
+    if b->kind == 1 {
+        i64 x = value_i(b->val);
+        u64 ux = u64(x);
+        let src_u = var_prim_unsigned(value_type_code(b->val));
+        if sv_eq(tb, "bool") { reason = 2; return false; };
+        if sv_eq(tb, "f64") || sv_eq(tb, "f32") {
+            f64 fx = f64(x);
+            if src_u { fx = f64(ux); };
+            if !src_u && f64(i64(fx)) != fx { reason = 2; return false; };
+            if src_u && u64(fx) != ux { reason = 2; return false; };
+            if sv_eq(tb, "f32") {
+                if f64(f32(fx)) != fx { reason = 2; return false; };
+                out = val_float_typed(fx, 1);
+                return true;
+            };
+            out = val_float_typed(fx, 2);
+            return true;
+        };
+        if sv_eq(tb, "u64") || sv_eq(tb, "usize") {
+            if !src_u && x < 0 { reason = 2; return false; };
+            out = wrap_int(tb, x);
+            return true;
+        };
+        if src_u {
+            if ux > u64(9223372036854775807) { reason = 2; return false; };
+            x = i64(ux);
+        };
+        let o = i64(0);
+        if !var_int_fits(tb, x, o) { reason = 2; return false; };
+        out = wrap_int(tb, o);
+        return true;
+    };
+    if b->kind == 2 {
+        f64 x = value_f(b->val);
+        if sv_eq(tb, "f64") { out = val_float_typed(x, 2); return true; };
+        if sv_eq(tb, "f32") {
+            if f64(f32(x)) != x { reason = 2; return false; };
+            out = val_float_typed(x, 1);
+            return true;
+        };
+        if sv_eq(tb, "bool") { reason = 2; return false; };
+        if sv_eq(tb, "u64") || sv_eq(tb, "usize") {
+            if x < 0.0 || x > 18446744073709551615.0 { reason = 2; return false; };
+            u64 ux = u64(x);
+            if f64(ux) != x { reason = 2; return false; };
+            out = wrap_int(tb, i64(ux));
+            return true;
+        };
+        i64 xi = i64(x);
+        let o = i64(0);
+        if f64(xi) != x || !var_int_fits(tb, xi, o) { reason = 2; return false; };
+        out = wrap_int(tb, o);
+        return true;
+    };
+    if b->kind == 3 {
+        if sv_eq(tb, "bool") {
+            let bv = i64(0);
+            if value_i(b->val) != 0 { bv = 1; };
+            out = val_int_typed(bv, prim_code(sv("bool")));
+            return true;
+        };
+        reason = 2;
+        return false;
+    };
+    if b->kind == 4 {
+        libAether::v0::str::StrView tt = sv_trim(target);
+        if sv_eq(tt, "c8*") || sv_eq(tt, "c8&") || sv_eq(tt, "str") || sv_eq(tt, "string") || sv_eq(tb, "c8*") { out = b->val; return true; };
+        reason = 2;
+        return false;
+    };
+    if b->kind == 8 {
+        if b->qname.length > 0 {
+            libAether::v0::str::StrView want = tb;
+            libAether::v0::str::StrView have = sv_last_segment(b->qname);
+            if !libAether::v0::str::eq(have, want) && !libAether::v0::str::eq(b->tname, want) { reason = 2; return false; };
+        };
+        out = b->val;
+        return true;
+    };
+    reason = 2;
+    return false;
+};
+
+Value var_error_value(Interp& p, libAether::v0::alloc::Arena& a, u8 reason) {
+    let enum_v = sv("WrongType");
+    if reason == 0 { enum_v = sv("Empty"); }
+    else if reason == 1 { enum_v = sv("Missing"); };
+    u32 eid = find_type(p, sv("VarError"));
+    if eid == 0 { return val_int(i64(reason)); };
+    u32 oid = create_struct_obj(p, a, eid, enum_v);
+    return make_enum_struct_value(oid, eid);
+};
+
+Value var_as_result(Interp& p, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView target, Value v, source::Span sp) {
+    let out = val_void();
+    let reason = u8(2);
+    let ok = var_convert(p, a, target, v, out, reason);
+    text::TextBuf rtb;
+    text::tb_init(rtb);
+    text::tb_str(a, rtb, "Result<");
+    text::tb_view_add(a, rtb, target);
+    text::tb_str(a, rtb, ", VarError>");
+    libAether::v0::str::StrView rt_text = text::tb_view(rtb);
+    u32 rtid = find_type(p, sv_trim(rt_text));
+    if rtid == 0 { rtid = instantiate_struct_type(p, a, sv_trim(rt_text)); };
+    if rtid == 0 {
+        rt(p, a, 10005, sp, "Result type for Var conversion is not available");
+        return val_void();
+    };
+    if ok {
+        u32 oid = create_struct_obj(p, a, rtid, sv("Success"));
+        if oid != 0 { p.objs[usize(oid - 1)].values[0] = out; };
+        return make_enum_struct_value(oid, rtid);
+    };
+    u32 oid2 = create_struct_obj(p, a, rtid, sv("Error"));
+    if oid2 != 0 { p.objs[usize(oid2 - 1)].values[0] = var_error_value(p, a, reason); };
+    return make_enum_struct_value(oid2, rtid);
+};
+
+
+};

@@ -1,0 +1,207 @@
+// LSP workspace queries built on the Catpp API analysis stage.
+// Catpp v0 workspace split: text.
+pub module workspace {
+    @static_root: true;
+
+pub extern("C") {
+    c8** lsp_scan_xpp(c8* root, u64* count);
+    void lsp_free_scan(c8** items, u64 count);
+};
+
+comptime u32 MAX_ITEMS = 300;
+comptime u32 MAX_WORKSPACE = 500;
+comptime u32 MAX_SYMBOLS = 20000;
+
+// Local span pair with an overloaded equality operator.
+struct SpanPair {
+        public:
+    u32 start;
+    u32 end;
+};
+
+bool operator==(const SpanPair& a, const SpanPair& b) {
+    return a.start == b.start && a.end == b.end;
+};
+
+pub class Workspace {
+        public:
+    libAether::v0::vec::Vec<query::Doc> docs;
+    libAether::v0::vec::Vec<libAether::v0::str::StrView> ws_paths;
+    libAether::v0::str::StrView root;
+    c8* root_path;
+    bool scanned;
+    bool shutdown_seen;
+    bool initialized;
+    bool dyn_watched;
+    libAether::v0::alloc::Arena meta;
+};
+
+pub libAether::v0::str::StrView esv() {
+    return libAether::v0::str::StrView { .data = "", .length = 0 };
+};
+pub libAether::v0::str::StrView csv(c8* s) { return libAether::v0::str::from_cstr(s); };
+pub bool seq(libAether::v0::str::StrView a, libAether::v0::str::StrView b) { return libAether::v0::str::eq(a, b); };
+pub bool seqc(libAether::v0::str::StrView a, c8* b) { return text::sv_eq_cstr(a, b); };
+
+pub void o_str(libAether::v0::alloc::Arena& a, text::TextBuf& b, c8* s) {
+    text::tb_str(a, b, s);
+};
+pub void o_sv(libAether::v0::alloc::Arena& a, text::TextBuf& b, libAether::v0::str::StrView s) {
+    text::tb_json_string(a, b, s.data, s.length);
+};
+pub void o_num(libAether::v0::alloc::Arena& a, text::TextBuf& b, i64 v) {
+    text::tb_i64(a, b, v);
+};
+pub void o_bool(libAether::v0::alloc::Arena& a, text::TextBuf& b, bool v) {
+    if v { text::tb_str(a, b, "true"); } else { text::tb_str(a, b, "false"); };
+};
+
+pub libAether::v0::str::StrView range_json(libAether::v0::alloc::Arena& a, query::Doc& d, u32 s, u32 e) {
+    query::LspPos p1 = query::doc_pos(d, s);
+    query::LspPos p2 = query::doc_pos(d, e);
+    text::TextBuf b;
+    text::tb_init(b);
+    o_str(a, b, "{\"start\":{\"line\":");
+    o_num(a, b, i64(p1.line));
+    o_str(a, b, ",\"character\":");
+    o_num(a, b, i64(p1.character));
+    o_str(a, b, "},\"end\":{\"line\":");
+    o_num(a, b, i64(p2.line));
+    o_str(a, b, ",\"character\":");
+    o_num(a, b, i64(p2.character));
+    o_str(a, b, "}}");
+    return text::tb_view(b);
+};
+
+// ------------------------------------------------------------------ UTF-8 paths and URIs
+
+u32 hexval(u8 c) {
+    if c >= 48 && c <= 57 { return u32(c - 48); };
+    if c >= 65 && c <= 70 { return u32(c - 55); };
+    if c >= 97 && c <= 102 { return u32(c - 87); };
+    return 0;
+};
+
+bool uri_alpha(u8 c) {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+};
+
+pub c8* uri_to_path(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView uri) {
+    usize start = 0;
+    if text::sv_starts_with_cstr(uri, "file://") {
+        start = 7;
+    };
+    libAether::v0::str::StrView raw = libAether::v0::str::slice(uri, start, uri.length);
+    text::TextBuf b;
+    text::tb_init(b);
+    usize i = 0;
+    while i < raw.length {
+        let c = u8(raw.data[i]);
+        if c == 37 && i + 2 < raw.length {
+            let hi = hexval(u8(raw.data[i + 1]));
+            let lo = hexval(u8(raw.data[i + 2]));
+            text::tb_putc(a, b, c8(hi * 16 + lo));
+            i = i + 3;
+        } else {
+            text::tb_putc(a, b, c8(c));
+            i = i + 1;
+        };
+    };
+    libAether::v0::str::StrView dec = text::tb_view(b);
+    // `file:///C:/dir` and `file:///C%3A/dir` both become `C:/dir`.
+    if dec.length > 2 && dec.data[0] == 47 && uri_alpha(u8(dec.data[1])) && dec.data[2] == 58 {
+        dec = libAether::v0::str::slice(dec, 1, dec.length);
+    };
+    text::TextBuf out;
+    text::tb_init(out);
+    text::tb_view_add(a, out, dec);
+    text::tb_putc(a, out, 0);
+    return out.data;
+};
+
+void put_pct(libAether::v0::alloc::Arena& a, text::TextBuf& b, u32 v) {
+    c8* hex = "0123456789ABCDEF";
+    text::tb_putc(a, b, '%');
+    text::tb_putc(a, b, hex[usize((v / 16) % 16)]);
+    text::tb_putc(a, b, hex[usize(v % 16)]);
+};
+
+pub libAether::v0::str::StrView path_to_uri(libAether::v0::alloc::Arena& a, c8* path, usize n) {
+    text::TextBuf b;
+    text::tb_init(b);
+    let start = usize(0);
+    if n > 2 && u8(path[0]) == 47 && uri_alpha(u8(path[1])) && u8(path[2]) == 58 { start = 1; };
+    if start == 0 && n > 0 && u8(path[0]) == 47 { o_str(a, b, "file://"); }
+    else { o_str(a, b, "file:///"); };
+    for (usize i = start; i < n; i = i + 1) {
+        let c = u8(path[i]);
+        if c == 92 { text::tb_putc(a, b, '/'); }
+        else if c == 32 { put_pct(a, b, 32); }
+        else if c == 37 || c == 35 || c == 63 || c == 91 || c == 93 || c == 123 || c == 125 || c == 94 || c == 96 || c == 34 || c == 60 || c == 62 || c == 124 || c >= 128 {
+            put_pct(a, b, u32(c));
+        } else { text::tb_putc(a, b, c8(c)); };
+    };
+    return text::tb_view(b);
+};
+
+bool path_char_eq(u8 x, u8 y) {
+    if x == 92 { x = 47; };
+    if y == 92 { y = 47; };
+    if x >= 65 && x <= 90 { x = u8(x + 32); };
+    if y >= 65 && y <= 90 { y = u8(y + 32); };
+    return x == y;
+};
+
+pub bool path_eq(libAether::v0::str::StrView a, libAether::v0::str::StrView b) {
+    if a.length != b.length { return false; };
+    for (usize i = 0; i < a.length; i = i + 1) {
+        if !path_char_eq(u8(a.data[i]), u8(b.data[i])) { return false; };
+    };
+    return true;
+};
+
+bool path_starts_with(libAether::v0::str::StrView path, libAether::v0::str::StrView dir) {
+    if dir.length == 0 || path.length < dir.length { return false; };
+    for (usize i = 0; i < dir.length; i = i + 1) {
+        if !path_char_eq(u8(path.data[i]), u8(dir.data[i])) { return false; };
+    };
+    return true;
+};
+
+bool doc_under_include(libAether::v0::str::StrView path, libAether::v0::str::StrView root) {
+    let rl = root.length;
+    while rl > 0 && (root.data[rl - 1] == '/' || root.data[rl - 1] == 92) { rl = rl - 1; };
+    if rl == 0 || path.length <= rl + 8 { return false; };
+    for (usize i = 0; i < rl; i = i + 1) {
+        if !path_char_eq(u8(path.data[i]), u8(root.data[i])) { return false; };
+    };
+    let rest = libAether::v0::str::slice(path, rl, path.length);
+    let inc = libAether::v0::str::from_cstr("/include");
+    if !path_starts_with(rest, inc) { return false; };
+    if rest.length == inc.length { return false; };
+    let c = u8(rest.data[inc.length]);
+    return c == 47 || c == 92;
+};
+
+// True when a document sits in the standard-library `include` folder of the
+// workspace; such headers are resolved by the compiler, not by the project.
+pub bool doc_is_stdlib_header(Workspace& s, query::Doc& d) {
+    for (usize wi = 0; wi < s.ws_paths.len; wi = wi + 1) {
+        if doc_under_include(d.path, s.ws_paths.data[wi]) { return true; };
+    };
+    if s.root_path != null {
+        let r = libAether::v0::str::from_cstr(s.root_path);
+        if doc_under_include(d.path, r) { return true; };
+    };
+    return false;
+};
+
+pub libAether::v0::str::StrView uri_for_path(Workspace& s, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView path) {
+    for (usize i = 0; i < s.docs.len; i = i + 1) {
+        if path_eq(s.docs.data[i].path, path) { return s.docs.data[i].uri; };
+    };
+    return path_to_uri(a, path.data, path.length);
+};
+
+
+};

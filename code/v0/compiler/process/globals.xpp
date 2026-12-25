@@ -1,0 +1,353 @@
+// Catpp v0 process split: globals.
+pub module process {
+    @static_root: true;
+
+// ---------------------------------------------------------------- let globals and global init order
+
+u64 gio_parse_u64(libAether::v0::str::StrView t, bool& is_hex) {
+    u64 v = 0;
+    usize i = 0;
+    is_hex = false;
+    if t.length > 2 && u8(t.data[0]) == 48 && (u8(t.data[1]) == 120 || u8(t.data[1]) == 88) { is_hex = true; i = 2; };
+    while i < usize(t.length) {
+        u8 c = u8(t.data[i]);
+        if is_hex {
+            if c >= 48 && c <= 57 { v = v * 16 + u64(c - 48); }
+            else if c >= 97 && c <= 102 { v = v * 16 + u64(c - 87); }
+            else if c >= 65 && c <= 70 { v = v * 16 + u64(c - 55); };
+        } else {
+            if c >= 48 && c <= 57 { v = v * 10 + u64(c - 48); };
+        };
+        i = i + 1;
+    };
+    return v;
+};
+
+// Smallest unsigned (or signed, for a negative literal) type that fits, like rXPP.
+pub libAether::v0::str::StrView let_int_type(u64 v, bool neg) {
+    if neg {
+        if v <= 128 { return sv_lit("i8"); };
+        if v <= 32768 { return sv_lit("i16"); };
+        if v <= 2147483648 { return sv_lit("i32"); };
+        return sv_lit("i64");
+    };
+    if v <= 255 { return sv_lit("u8"); };
+    if v <= 65535 { return sv_lit("u16"); };
+    if v <= 4294967295 { return sv_lit("u32"); };
+    return sv_lit("u64");
+};
+
+// Type of a `let` initializer.
+pub libAether::v0::str::StrView infer_let_type(ast::AstUnit& u, u32 init) {
+    ast::AstNode* n = ast::ast_get(u, init);
+    if n == null { return sv_lit("i32"); };
+    if n->kind == ast::NodeKind::IntLit {
+        bool hx = false;
+        u64 v = gio_parse_u64(n->text, hx);
+        return let_int_type(v, false);
+    };
+    if n->kind == ast::NodeKind::Unary && text::sv_eq_cstr(n->text, "-") {
+        ast::AstNode* cn = ast::ast_get(u, n->first_child);
+        if cn != null && cn->kind == ast::NodeKind::IntLit {
+            bool hx = false;
+            u64 v = gio_parse_u64(cn->text, hx);
+            return let_int_type(v, true);
+        };
+    };
+    if n->kind == ast::NodeKind::FloatLit { return sv_lit("f64"); };
+    if n->kind == ast::NodeKind::BoolLit { return sv_lit("bool"); };
+    if n->kind == ast::NodeKind::CharLit { return sv_lit("c8"); };
+    if n->kind == ast::NodeKind::StringLit { return sv_lit("c8*"); };
+    if n->kind == ast::NodeKind::Cast {
+        ast::AstNode* cn = ast::ast_get(u, n->first_child);
+        if cn != null && cn->text.length > 0 { return cn->text; };
+    };
+    return sv_lit("i32");
+};
+
+// File-scope `let x = ...;` has no type text until its initializer is known.
+pub void resolve_let_globals(Program& prog, ast::AstUnit* units, usize count, libAether::v0::alloc::Arena& a) {
+    for (usize i = 0; i < prog.len; i = i + 1) {
+        ProcSym* sp = &prog.syms[i];
+        if sp->kind != ProcKind::PKGlobal { continue; };
+        i32 untyped = 0;
+        if text::sv_eq_cstr(sp->type_text, "let") { untyped = 1; };
+        if sp->type_text.length == 0 { untyped = 1; };
+        if untyped == 0 { continue; };
+        if usize(sp->unit) >= count { continue; };
+        ast::AstUnit* au = &units[usize(sp->unit)];
+        ast::AstNode* n = ast::ast_get(*au, sp->node);
+        if n == null { continue; };
+        u32 init = n->first_child;
+        if init == 0 { continue; };
+        libAether::v0::str::StrView tt = infer_let_type(*au, init);
+        n->text2 = tt;
+        sp->type_text = tt;
+    };
+};
+
+pub struct GioGlobal {
+        public:
+    u32 sym;
+    u32 node;
+    libAether::v0::str::StrView name;
+    libAether::v0::str::StrView module;
+    libAether::v0::str::StrView qname;
+};
+
+i32 gio_find_global(GioGlobal* gs, usize ng, libAether::v0::str::StrView ref, libAether::v0::str::StrView curmod) {
+    for (usize i = 0; i < ng; i = i + 1) {
+        if libAether::v0::str::eq(ref, gs[i].qname) { return i32(i); };
+    };
+    for (usize i = 0; i < ng; i = i + 1) {
+        if libAether::v0::str::eq(ref, gs[i].name) && libAether::v0::str::eq(curmod, gs[i].module) { return i32(i); };
+    };
+    return -1;
+};
+
+u64 gio_hash_join(libAether::v0::str::StrView scope, libAether::v0::str::StrView name) {
+    u64 h = u64(1469598103934665603);
+    usize i = 0;
+    while i < scope.length {
+        h = h ^ u64(u8(scope.data[i]));
+        h = h * u64(1099511628211);
+        i = i + 1;
+    };
+    h = h ^ u64(58); h = h * u64(1099511628211);
+    h = h ^ u64(58); h = h * u64(1099511628211);
+    i = 0;
+    while i < name.length {
+        h = h ^ u64(u8(name.data[i]));
+        h = h * u64(1099511628211);
+        i = i + 1;
+    };
+    return h;
+};
+
+i32 gio_lookup(Program& prog, GioGlobal* gs, usize ng, u32* tab, usize cap, libAether::v0::str::StrView ref, libAether::v0::str::StrView curmod) {
+    if cap == 0 || tab == null { return -1; };
+    u64 h = proc_hash_q(ref);
+    usize bi = usize(h & u64(cap - 1));
+    usize probes = 0;
+    while probes < ng + 1 {
+        u32 slot = tab[bi];
+        if slot == 0 { break; };
+        usize gi = usize(slot - 1);
+        if libAether::v0::str::eq(ref, gs[gi].qname) { return i32(gi); };
+        bi = (bi + 1) & (cap - 1);
+        probes = probes + 1;
+    };
+    if curmod.length == 0 {
+        bi = usize(h & u64(cap - 1));
+        probes = 0;
+        while probes < ng + 1 {
+            u32 slot = tab[bi];
+            if slot == 0 { break; };
+            usize gi = usize(slot - 1);
+            if libAether::v0::str::eq(ref, gs[gi].name) && gs[gi].module.length == 0 { return i32(gi); };
+            bi = (bi + 1) & (cap - 1);
+            probes = probes + 1;
+        };
+        return -1;
+    };
+    u64 hj = gio_hash_join(curmod, ref);
+    bi = usize(hj & u64(cap - 1));
+    probes = 0;
+    while probes < ng + 1 {
+        u32 slot = tab[bi];
+        if slot == 0 { break; };
+        usize gi = usize(slot - 1);
+        if qname_eq_join(gs[gi].qname, curmod, ref) { return i32(gi); };
+        bi = (bi + 1) & (cap - 1);
+        probes = probes + 1;
+    };
+    return -1;
+};
+
+u32 gio_find_fn(Program& prog, libAether::v0::str::StrView ref, libAether::v0::str::StrView curmod) {
+    i32 h = find_exact(prog, ref);
+    if h != 0 && prog.syms[usize(h - 1)].kind == ProcKind::PKFunction { return u32(h); };
+    if curmod.length > 0 {
+        h = find_exact_join(prog, curmod, ref);
+        if h != 0 && prog.syms[usize(h - 1)].kind == ProcKind::PKFunction { return u32(h); };
+    };
+    return 0;
+};
+
+pub struct GioBuilder {
+        public:
+    Program* prog;
+    ast::AstUnit* au;
+    u32* sym_nodes;
+    GioGlobal* gs;
+    usize ng;
+    u32* gtab;
+    usize gcap;
+    u32* mark;
+    u32 stamp;
+    u32 cur;
+    u32* head;
+    u32* edge_to;
+    u32* edge_next;
+    usize elen;
+    usize ecap;
+    u32* fnvis;
+    usize nfnv;
+    libAether::v0::alloc::Arena* a;
+};
+
+void gio_add_edge(GioBuilder& b, u32 from, u32 to) {
+    if b.elen >= b.ecap {
+        usize nc = 64;
+        if b.ecap > 0 { nc = b.ecap * 2; };
+        u32* nt = libAether::v0::alloc::arena_alloc_type<u32>(*b.a, nc + 1);
+        u32* nn = libAether::v0::alloc::arena_alloc_type<u32>(*b.a, nc + 1);
+        if nt == null || nn == null { return; };
+        for (usize i = 0; i < b.elen; i = i + 1) { nt[i] = b.edge_to[i]; nn[i] = b.edge_next[i]; };
+        b.edge_to = nt;
+        b.edge_next = nn;
+        b.ecap = nc;
+    };
+    b.edge_to[b.elen] = to;
+    b.edge_next[b.elen] = b.head[from];
+    b.head[from] = u32(b.elen + 1);
+    b.elen = b.elen + 1;
+};
+
+void gio_mark_refs(GioBuilder& b, u32 id) {
+    ast::AstNode* n = ast::ast_get(*b.au, id);
+    if n == null { return; };
+    if n->kind == ast::NodeKind::Ident || n->kind == ast::NodeKind::Path {
+        i32 gi = gio_lookup(*b.prog, b.gs, b.ng, b.gtab, b.gcap, n->text, b.gs[b.cur].module);
+        if gi >= 0 && usize(gi) != b.cur && b.mark[usize(gi)] != b.stamp {
+            b.mark[usize(gi)] = b.stamp;
+            gio_add_edge(b, b.cur, u32(gi));
+        };
+        return;
+    };
+    if n->kind == ast::NodeKind::Call && b.fnvis != null {
+        u32 callee = n->first_child;
+        ast::AstNode* cn = ast::ast_get(*b.au, callee);
+        if cn != null && (cn->kind == ast::NodeKind::Ident || cn->kind == ast::NodeKind::Path) {
+            u32 fi = gio_find_fn(*b.prog, cn->text, b.gs[b.cur].module);
+            if fi != 0 && b.nfnv < 64 {
+                let seen = false;
+                for (usize k = 0; k < b.nfnv; k = k + 1) { if b.fnvis[k] == fi { seen = true; }; };
+                if !seen {
+                    b.fnvis[b.nfnv] = fi;
+                    b.nfnv = b.nfnv + 1;
+                    ast::AstNode* fnn = ast::ast_get(*b.au, b.sym_nodes[usize(fi - 1)]);
+                    if fnn != null {
+                        u32 body = 0;
+                        u32 ch = fnn->first_child;
+                        while ch != 0 {
+                            ast::AstNode* c = ast::ast_get(*b.au, ch);
+                            if c == null { break; };
+                            if c->kind == ast::NodeKind::Block { body = ch; };
+                            ch = c->next_sibling;
+                        };
+                        if body != 0 { gio_mark_refs(b, body); };
+                    };
+                };
+            };
+        };
+    };
+    u32 ch = n->first_child;
+    while ch != 0 {
+        ast::AstNode* c = ast::ast_get(*b.au, ch);
+        if c == null { break; };
+        gio_mark_refs(b, ch);
+        ch = c->next_sibling;
+    };
+};
+
+// Order in which globals are initialized: a global comes after every global
+// its initializer reads, directly or through called functions. `sym_nodes[i]`
+// is the merged AST node id of Program symbol i+1 (0 if none). Returns the
+// count written to `out` (1-based Program sym indices).
+pub usize global_init_order(Program& prog, ast::AstUnit& au, u32* sym_nodes, libAether::v0::alloc::Arena& a, u32* out, usize cap) {
+    if out == null || cap == 0 || sym_nodes == null { return 0; };
+    GioGlobal* gs = libAether::v0::alloc::arena_alloc_type<GioGlobal>(a, prog.len + 1);
+    u32* state = libAether::v0::alloc::arena_alloc_type<u32>(a, prog.len + 1);
+    if gs == null || state == null { return 0; };
+    usize ng = 0;
+    for (usize i = 0; i < prog.len; i = i + 1) {
+        ProcSym s = prog.syms[i];
+        if s.kind != ProcKind::PKGlobal { continue; };
+        gs[ng] = GioGlobal { .sym = u32(i + 1), .node = sym_nodes[i], .name = s.name, .module = module_of(s.qname), .qname = s.qname };
+        ng = ng + 1;
+    };
+    if ng == 0 { return 0; };
+    usize gcap = 8;
+    while gcap < ng * 2 + 4 { gcap = gcap * 2; };
+    u32* gtab = libAether::v0::alloc::arena_alloc_type<u32>(a, gcap + 1);
+    u32* mark = libAether::v0::alloc::arena_alloc_type<u32>(a, ng + 1);
+    u32* head = libAether::v0::alloc::arena_alloc_type<u32>(a, ng + 1);
+    u32* fnvis = libAether::v0::alloc::arena_alloc_type<u32>(a, 65);
+    if gtab == null || mark == null || head == null || fnvis == null { return 0; };
+    for (usize i = 0; i < gcap; i = i + 1) { gtab[i] = 0; };
+    for (usize i = 0; i < ng; i = i + 1) {
+        state[i] = 0;
+        mark[i] = 0;
+        head[i] = 0;
+        u64 h = proc_hash_q(gs[i].qname);
+        usize bi = usize(h & u64(gcap - 1));
+        while gtab[bi] != 0 { bi = (bi + 1) & (gcap - 1); };
+        gtab[bi] = u32(i + 1);
+    };
+    GioBuilder b;
+    b.prog = &prog;
+    b.au = &au;
+    b.sym_nodes = sym_nodes;
+    b.gs = gs;
+    b.ng = ng;
+    b.gtab = gtab;
+    b.gcap = gcap;
+    b.mark = mark;
+    b.stamp = 0;
+    b.cur = 0;
+    b.head = head;
+    b.edge_to = null;
+    b.edge_next = null;
+    b.elen = 0;
+    b.ecap = 0;
+    b.fnvis = fnvis;
+    b.nfnv = 0;
+    b.a = &a;
+    for (usize i = 0; i < ng; i = i + 1) {
+        b.cur = u32(i);
+        b.stamp = u32(i + 1);
+        b.nfnv = 0;
+        if gs[i].node != 0 { gio_mark_refs(b, gs[i].node); };
+    };
+    u32* iter = libAether::v0::alloc::arena_alloc_type<u32>(a, ng + 1);
+    u32* stk = libAether::v0::alloc::arena_alloc_type<u32>(a, ng + 1);
+    if iter == null || stk == null { return 0; };
+    usize nout = 0;
+    for (usize i = 0; i < ng; i = i + 1) {
+        if state[i] != 0 { continue; };
+        usize sp = 0;
+        stk[sp] = u32(i); sp = sp + 1;
+        state[i] = 1;
+        iter[i] = head[i];
+        while sp > 0 {
+            u32 v = stk[sp - 1];
+            u32 e = iter[usize(v)];
+            if e != 0 {
+                iter[usize(v)] = b.edge_next[usize(e - 1)];
+                u32 w = b.edge_to[usize(e - 1)];
+                if state[usize(w)] == 0 {
+                    state[usize(w)] = 1;
+                    iter[usize(w)] = head[usize(w)];
+                    stk[sp] = w; sp = sp + 1;
+                };
+            } else {
+                sp = sp - 1;
+                if nout < cap { out[nout] = gs[usize(v)].sym; nout = nout + 1; };
+                state[usize(v)] = 2;
+            };
+        };
+    };
+    return nout;
+};
+};

@@ -1,0 +1,152 @@
+// Restricted-environment runner for stress/cases sandbox programs.
+// Usage: sandbox_driver <source.xpp> <sandbox.conf>
+@static_include: [
+    "../include/libAether/v0.xpp",
+    "../include/apex/engine.xpp",
+    "../code/v0/shared/text.xpp",
+    "../code/v0/shared/cachehash.xpp",
+    "../code/v0/shared/source.xpp",
+    "../code/v0/shared/diag.xpp",
+    "../code/v0/shared/token.xpp",
+    "../code/v0/shared/lexer.xpp",
+    "../code/v0/shared/ast.xpp",
+    "../code/v0/shared/apex_host.xpp",
+    "../code/v0/shared/typetext.xpp",
+    "../code/v0/shared/parser/core.xpp", "../code/v0/shared/parser/types.xpp", "../code/v0/shared/parser/items.xpp", "../code/v0/shared/parser/traits.xpp", "../code/v0/shared/parser/stmts.xpp", "../code/v0/shared/parser/exprs.xpp",
+    "../code/v0/compiler/process/program.xpp", "../code/v0/compiler/process/collect.xpp", "../code/v0/compiler/process/mono.xpp", "../code/v0/compiler/process/comptime.xpp", "../code/v0/compiler/process/operators.xpp", "../code/v0/compiler/process/prover.xpp", "../code/v0/compiler/process/globals.xpp",
+    "../code/v0/generators/aetherc/generator.xpp", "../code/v0/generators/aetherc/symbols.xpp", "../code/v0/generators/aetherc/decls.xpp", "../code/v0/generators/aetherc/types.xpp", "../code/v0/generators/aetherc/exprs.xpp", "../code/v0/generators/aetherc/overloads.xpp", "../code/v0/generators/aetherc/stmts.xpp", "../code/v0/generators/aetherc/apex_bridge.xpp", "../code/v0/generators/aetherc/driver.xpp",
+    "../code/v0/interpreter/interp/runtime.xpp", "../code/v0/interpreter/interp/objects.xpp", "../code/v0/interpreter/interp/var.xpp", "../code/v0/interpreter/interp/apex.xpp", "../code/v0/interpreter/interp/eval.xpp", "../code/v0/interpreter/interp/calls.xpp", "../code/v0/interpreter/interp/exec.xpp", "../code/v0/interpreter/interp/comptime.xpp", "../code/v0/interpreter/interp/driver.xpp",
+    "../code/v0/api/api/types.xpp", "../code/v0/api/api/cache.xpp", "../code/v0/api/api/environment.xpp"
+];
+
+pub module stress_sandbox_driver {
+    @static_root: true;
+
+libAether::v0::str::StrView trim_sv(libAether::v0::str::StrView s) {
+    while s.length > 0 && (s.data[0] == ' ' || s.data[0] == '\t' || s.data[0] == '\r') {
+        s = libAether::v0::str::slice(s, 1, s.length);
+    };
+    while s.length > 0 && (s.data[s.length - 1] == ' ' || s.data[s.length - 1] == '\t' || s.data[s.length - 1] == '\r') {
+        s = libAether::v0::str::slice(s, 0, s.length - 1);
+    };
+    return s;
+};
+
+bool starts_with(libAether::v0::str::StrView s, c8* p) {
+    libAether::v0::str::StrView q = libAether::v0::str::from_cstr(p);
+    if s.length < q.length { return false; };
+    usize i = 0;
+    while i < q.length {
+        if s.data[i] != q.data[i] { return false; };
+        i = i + 1;
+    };
+    return true;
+};
+
+bool equals(libAether::v0::str::StrView s, c8* p) {
+    libAether::v0::str::StrView q = libAether::v0::str::from_cstr(p);
+    if s.length != q.length { return false; };
+    usize i = 0;
+    while i < s.length {
+        if s.data[i] != q.data[i] { return false; };
+        i = i + 1;
+    };
+    return true;
+};
+
+c8* dup_sv(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView s) {
+    u8* raw = libAether::v0::alloc::arena_alloc_bytes(a, s.length + 1, 1);
+    if raw == null { return ""; };
+    usize i = 0;
+    while i < s.length {
+        raw[i] = u8(s.data[i]);
+        i = i + 1;
+    };
+    raw[s.length] = 0;
+    return (c8*)raw;
+};
+
+void load_conf(catpp::Environment& env, libAether::v0::alloc::Arena& a, u8* data, usize len) {
+    usize i = 0;
+    while i < len {
+        usize ls = i;
+        while i < len && data[i] != 10 { i = i + 1; };
+        usize le = i;
+        if i < len { i = i + 1; };
+        libAether::v0::str::StrView line = libAether::v0::str::slice(libAether::v0::str::StrView { .data = (c8*)data, .length = len }, ls, le);
+        line = trim_sv(line);
+        if line.length == 0 { continue; };
+        if line.data[0] == '#' { continue; };
+        if starts_with(line, "allow ") {
+            libAether::v0::str::StrView rest = trim_sv(libAether::v0::str::slice(line, 6, line.length));
+            env.allow_pattern(dup_sv(a, rest));
+        } else if starts_with(line, "traits ") {
+            libAether::v0::str::StrView rest = trim_sv(libAether::v0::str::slice(line, 7, line.length));
+            usize arrow = rest.length;
+            usize k = 0;
+            while k + 1 < rest.length {
+                if rest.data[k] == '=' && rest.data[k + 1] == '>' { arrow = k; break; };
+                k = k + 1;
+            };
+            if arrow < rest.length {
+                libAether::v0::str::StrView pat = trim_sv(libAether::v0::str::slice(rest, 0, arrow));
+                libAether::v0::str::StrView tr = trim_sv(libAether::v0::str::slice(rest, arrow + 2, rest.length));
+                env.allow_pattern_traits(dup_sv(a, pat), dup_sv(a, tr));
+            };
+        } else if equals(line, "extern true") {
+            env.allow_extern_c = true;
+        } else if equals(line, "release true") {
+            env.release = true;
+        };
+    };
+};
+
+void print_diags(catpp::Environment& env, diag::DiagList& d, source::SourceManager& sm) {
+    libAether::v0::str::StrView t = env.render_diags(d, sm, false);
+    if t.length > 0 { libAether::v0::io::err_n(t.data, t.length); };
+};
+
+i32 main(i32 argc, c8** argv) {
+    if argc < 3 {
+        libAether::v0::io::err_line("usage: sandbox_driver <source.xpp> <sandbox.conf>");
+        return 2;
+    };
+    c8* src_path = argv[1];
+    c8* conf_path = argv[2];
+    libAether::v0::io::FileText sf = libAether::v0::io::read_file(src_path);
+    if !sf.ok {
+        libAether::v0::io::err_line("sandbox_driver: cannot read source");
+        return 2;
+    };
+    libAether::v0::alloc::Arena a = libAether::v0::alloc::arena_new();
+    catpp::Environment env;
+    libAether::v0::io::FileText cf = libAether::v0::io::read_file(conf_path);
+    if cf.ok { load_conf(env, a, cf.data, cf.len); };
+    libAether::v0::str::StrView src = libAether::v0::str::StrView { .data = (c8*)sf.data, .length = sf.len };
+    catpp::Program p;
+    if !env.load_source(src, src_path, p) {
+        print_diags(env, p.diags, p.sm);
+        return 1;
+    };
+    catpp::Analysis an;
+    if !env.analyze(p, an) {
+        print_diags(env, p.diags, p.sm);
+        return 1;
+    };
+    catpp::Prepared pr;
+    if !env.run_comptime(an, pr) {
+        print_diags(env, p.diags, p.sm);
+        return 1;
+    };
+    catpp::RunResult rr;
+    env.run(pr, catpp::args_none(), rr);
+    if !rr.ok || rr.has_error {
+        print_diags(env, rr.diags, pr.prog->sm);
+        return 1;
+    };
+    if rr.output.length > 0 {
+        libAether::v0::io::out_n(rr.output.data, rr.output.length);
+    };
+    return 0;
+};
+};

@@ -1,0 +1,176 @@
+// APEX context: predicate/primitive bindings and context helpers.
+pub module libAether {
+    @static_root: true;
+
+    pub module v0 {
+        pub module apex {
+            // ---------------------------------------------------------------- context
+            // Predicate binding: host function with the signature from the plan.
+            // `user` is passed through as the last argument.
+            pub struct PredBinding {
+                public:
+                libAether::v0::str::StrView name;
+                bool(libAether::v0::alloc::Arena*, libAether::v0::str::StrView, libAether::v0::apex::Span, void*) fn;
+                void* user;
+            };
+
+            // Primitive matcher binding for a domain (text default, or host tokens
+            // and AST nodes). Returns the number of input bytes consumed starting
+            // at `pos`, or -1 when it does not match.
+            pub struct PrimBinding {
+                public:
+                libAether::v0::str::StrView name;
+                i64(libAether::v0::alloc::Arena*, libAether::v0::str::StrView, usize, libAether::v0::apex::Span, void*) fn;
+                void* user;
+            };
+
+            // User axiom hooks. The callbacks pass Var slots as opaque box
+            // handles so the APEX engine stays independent of the Var type.
+            pub struct CustomAxiom {
+                public:
+                libAether::v0::str::StrView name;
+                bool(libAether::v0::alloc::Arena*, libAether::v0::str::StrView, usize, void*, u64*, usize*) read;
+                bool(libAether::v0::alloc::Arena*, void*, u64, libAether::v0::str::StrView*) write;
+                void* user;
+            };
+
+            pub struct ApexContext {
+                public:
+                // Context header definitions, prepended before the user source.
+                libAether::v0::str::StrView header;
+                PredBinding* preds;
+                usize preds_len;
+                usize preds_cap;
+                PrimBinding* prims;
+                usize prims_len;
+                usize prims_cap;
+                CustomAxiom* axioms;
+                usize axioms_len;
+                usize axioms_cap;
+            };
+
+            pub ApexContext ctx_default() {
+                return ApexContext {
+                    .header = libAether::v0::str::StrView { .data = null, .length = 0 },
+                    .preds = null,
+                    .preds_len = 0,
+                    .preds_cap = 0,
+                    .prims = null,
+                    .prims_len = 0,
+                    .prims_cap = 0,
+                    .axioms = null,
+                    .axioms_len = 0,
+                    .axioms_cap = 0
+                };
+            };
+
+            pub bool ctx_add_pred(libAether::v0::alloc::Arena& a, ApexContext& c, libAether::v0::str::StrView name,
+                bool(libAether::v0::alloc::Arena*, libAether::v0::str::StrView, libAether::v0::apex::Span, void*) fn, void* user) {
+                if c.preds_len == c.preds_cap {
+                    usize next = c.preds_cap;
+                    if next == 0 { next = 8; };
+                    while next <= c.preds_len { next = next * 2; };
+                    PredBinding* fresh = libAether::v0::alloc::arena_alloc_type<PredBinding>(a, next);
+                    if fresh == null { return false; };
+                    usize i = 0;
+                    while i < c.preds_len {
+                        fresh[i] = c.preds[i];
+                        i = i + 1;
+                    };
+                    c.preds = fresh;
+                    c.preds_cap = next;
+                };
+                c.preds[c.preds_len] = PredBinding { .name = name, .fn = fn, .user = user };
+                c.preds_len = c.preds_len + 1;
+                return true;
+            };
+
+            pub PredBinding* ctx_find_pred(ApexContext& c, libAether::v0::str::StrView name) {
+                usize i = 0;
+                while i < c.preds_len {
+                    if libAether::v0::str::eq(c.preds[i].name, name) { return &c.preds[i]; };
+                    i = i + 1;
+                };
+                return null;
+            };
+
+            pub bool ctx_add_prim(libAether::v0::alloc::Arena& a, ApexContext& c, libAether::v0::str::StrView name,
+                i64(libAether::v0::alloc::Arena*, libAether::v0::str::StrView, usize, libAether::v0::apex::Span, void*) fn, void* user) {
+                if c.prims_len == c.prims_cap {
+                    usize next = c.prims_cap;
+                    if next == 0 { next = 8; };
+                    while next <= c.prims_len { next = next * 2; };
+                    PrimBinding* fresh = libAether::v0::alloc::arena_alloc_type<PrimBinding>(a, next);
+                    if fresh == null { return false; };
+                    usize i = 0;
+                    while i < c.prims_len {
+                        fresh[i] = c.prims[i];
+                        i = i + 1;
+                    };
+                    c.prims = fresh;
+                    c.prims_cap = next;
+                };
+                c.prims[c.prims_len] = PrimBinding { .name = name, .fn = fn, .user = user };
+                c.prims_len = c.prims_len + 1;
+                return true;
+            };
+
+            pub PrimBinding* ctx_find_prim(ApexContext& c, libAether::v0::str::StrView name) {
+                usize i = 0;
+                while i < c.prims_len {
+                    if libAether::v0::str::eq(c.prims[i].name, name) { return &c.prims[i]; };
+                    i = i + 1;
+                };
+                return null;
+            };
+
+            pub bool ctx_add_axiom(libAether::v0::alloc::Arena& a, ApexContext& c, libAether::v0::str::StrView name,
+                bool(libAether::v0::alloc::Arena*, libAether::v0::str::StrView, usize, void*, u64*, usize*) read,
+                bool(libAether::v0::alloc::Arena*, void*, u64, libAether::v0::str::StrView*) write,
+                void* user) {
+                if ctx_find_axiom(c, name) != null { return true; };
+                if c.axioms_len == c.axioms_cap {
+                    usize next = c.axioms_cap;
+                    if next == 0 { next = 8; };
+                    while next <= c.axioms_len { next = next * 2; };
+                    CustomAxiom* fresh = libAether::v0::alloc::arena_alloc_type<CustomAxiom>(a, next);
+                    if fresh == null { return false; };
+                    usize i = 0;
+                    while i < c.axioms_len {
+                        fresh[i] = c.axioms[i];
+                        i = i + 1;
+                    };
+                    c.axioms = fresh;
+                    c.axioms_cap = next;
+                };
+                c.axioms[c.axioms_len] = CustomAxiom { .name = name, .read = read, .write = write, .user = user };
+                c.axioms_len = c.axioms_len + 1;
+                return true;
+            };
+
+            pub CustomAxiom* ctx_find_axiom(ApexContext& c, libAether::v0::str::StrView name) {
+                usize i = 0;
+                while i < c.axioms_len {
+                    if libAether::v0::str::eq(c.axioms[i].name, name) { return &c.axioms[i]; };
+                    i = i + 1;
+                };
+                return null;
+            };
+
+            // Source-facing qualified name of a type whose internal qualified
+            // name starts with the root unit name: `unit::Mod::Type` becomes
+            // `Mod::Type`.
+            pub libAether::v0::str::StrView ctx_user_qname(libAether::v0::str::StrView qname) {
+                usize i = 0;
+                while i + 1 < qname.length {
+                    if u8(qname.data[i]) == 58 && u8(qname.data[i + 1]) == 58 {
+                        if i + 2 >= qname.length { return qname; };
+                        return libAether::v0::str::slice(qname, i + 2, qname.length);
+                    };
+                    i = i + 1;
+                };
+                return qname;
+            };
+        };
+    };
+};

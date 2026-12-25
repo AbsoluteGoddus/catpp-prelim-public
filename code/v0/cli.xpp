@@ -1,0 +1,1034 @@
+// Catpp v0 command line (module `cli`, implicit module of cli.xpp).
+//
+// Synopsis (spec/drafts/v0/04-cli.md):
+//   catpp <file> [-g <generator>] [-o <output>] [--run] [--opt]
+//                [--dAST] [--dToken] [--apex-dump] [--dFormat=human|agent]
+//                [--explain <code>] [--help] [--version] [-- <program args>]
+//
+// Exit codes: 0 ok, 1 compile/runtime/generator error, 2 usage error.
+//
+// Output rules (no generator mode):
+//   neither dump flag : both dumps, tokens then AST            -> -o or <stem>.dumps.txt
+//   --dToken only     : token dump                             -> -o or <stem>.tokens.txt
+//   --dAST only       : AST dump                               -> -o or <stem>.ast.txt
+//   both flags        : -o given -> tokens then AST with section headers in that one file
+//                       no -o    -> <stem>.tokens.txt and <stem>.ast.txt (two files)
+//   With -g, requested dumps always go to the side files <stem>.tokens.txt / <stem>.ast.txt.
+//   --apex-dump      : read <file> as APEX source, compile an APEX pattern and write
+//                       it to -o or <stem>.apex.txt (human text or agent JSON Lines)
+
+pub module cli {
+    @static_root: true;
+
+struct Options {
+    c8* file;
+    c8* generator;
+    c8* output;
+    bool run;
+    bool opt;
+    bool no_cache;
+    bool emit_single;
+    bool build;
+    bool interp;
+    i32 jobs;
+    bool d_ast;
+    bool d_token;
+    bool apex_dump;
+    bool agent;
+    bool want_help;
+    bool want_version;
+    bool release;
+    c8* explain_code;
+    i32 prog_start;
+    c8* cache_dir;
+    bool cache_on;
+    u64 start_ms;
+    u64 load_ms;
+    u64 analyze_ms;
+    u64 typeof_ms;
+    u64 comptime_ms;
+    u64 prove_ms;
+    u64 emit_ms;
+};
+
+struct BuildJob {
+    c8* meta_path;
+    libAether::v0::str::StrView meta;
+};
+
+// ---------------------------------------------------------------- small output helpers
+
+i32 usage_error(c8* msg) {
+    libAether::v0::io::err("catpp: error: ");
+    libAether::v0::io::err_line(msg);
+    libAether::v0::io::err_line("try 'catpp --help' for more information");
+    return 2;
+};
+
+void err_msg(c8* msg) {
+    libAether::v0::io::err("catpp: error: ");
+    libAether::v0::io::err_line(msg);
+};
+
+bool sv_eq_cstr(libAether::v0::str::StrView v, c8* s) {
+    return text::sv_eq_cstr(v, s);
+};
+
+i32 parse_jobs_value(c8* s) {
+    if s == null || s[0] == 0 { return 0; };
+    i64 v = 0;
+    usize i = 0;
+    while s[i] != 0 {
+        c8 ch = s[i];
+        if ch < '0' || ch > '9' { return 0; };
+        v = v * 10 + i64(ch - '0');
+        if v > 4096 { return 4096; };
+        i = i + 1;
+    };
+    if v < 1 { return 0; };
+    return i32(v);
+};
+
+// ---------------------------------------------------------------- path helpers
+
+libAether::v0::str::StrView stem_view(c8* path) {
+    libAether::v0::str::StrView p = libAether::v0::str::from_cstr(path);
+    if p.length >= 4 {
+        let tail = libAether::v0::str::slice(p, p.length - 4, p.length);
+        if sv_eq_cstr(tail, ".xpp") {
+            return libAether::v0::str::slice(p, 0, p.length - 4);
+        };
+    };
+    return p;
+};
+
+// Returns a zero-terminated arena string: stem + suffix.
+c8* path_with_suffix(c8* path, c8* suffix, libAether::v0::alloc::Arena& a) {
+    libAether::v0::str::StrView st = stem_view(path);
+    libAether::v0::str::StrView sf = libAether::v0::str::from_cstr(suffix);
+    usize n = st.length + sf.length;
+    u8* raw = libAether::v0::alloc::arena_alloc_bytes(a, n + 1, 1);
+    if raw == null { return path; };
+    for (usize i = 0; i < st.length; i = i + 1) { raw[i] = u8(st.data[i]); };
+    for (usize i = 0; i < sf.length; i = i + 1) { raw[st.length + i] = u8(sf.data[i]); };
+    raw[n] = 0;
+    return (c8*)raw;
+};
+
+// ---------------------------------------------------------------- help / version / explain
+
+void print_help() {
+    libAether::v0::io::out_line("catpp - the X++ compiler and interpreter (v0)");
+    libAether::v0::io::out_line("");
+    libAether::v0::io::out_line("usage: catpp <file> [-g <generator>] [-o <output>] [--run] [--opt]");
+    libAether::v0::io::out_line("             [--dAST] [--dToken] [--apex-dump] [--dFormat=human|agent]");
+    libAether::v0::io::out_line("             [--explain <code>] [--help] [--version] [-- <program args>]");
+    libAether::v0::io::out_line("");
+    libAether::v0::io::out_line("  -g <generator>        select a backend: AetherC (C output), AetherLLVM (later)");
+    libAether::v0::io::out_line("  -o <output>           output file (defaults depend on the mode)");
+    libAether::v0::io::out_line("  --run                 run the generated program (needs -g)");
+    libAether::v0::io::out_line("  --opt                 build with C -O1 (needs --run or --build, -g AetherC)");
+    libAether::v0::io::out_line("  --build               build an executable without running (needs -g AetherC)");
+    libAether::v0::io::out_line("  --emit-single         emit one C file instead of per-module C (also CATPP_EMIT=single)");
+    libAether::v0::io::out_line("  --jobs <N>            compile split modules with N jobs (default: CPU count; also CATPP_BUILD_JOBS)");
+    libAether::v0::io::out_line("  --no-cache            disable the parsed-source and object cache");
+    libAether::v0::io::out_line("  --interp              run the program with the interpreter (no -g)");
+    libAether::v0::io::out_line("  --release             loosen overflow checks outside safe blocks; warn");
+    libAether::v0::io::out_line("  --dAST                write the AST dump");
+    libAether::v0::io::out_line("  --dToken              write the token dump");
+    libAether::v0::io::out_line("  --apex-dump           write the APEX pattern dump of a source file");
+    libAether::v0::io::out_line("  --dFormat=human|agent dump view (default: human)");
+    libAether::v0::io::out_line("  --explain <code>      explain an error code, for example --explain E1001");
+    libAether::v0::io::out_line("  --help                show this help");
+    libAether::v0::io::out_line("  --version             show the version");
+    libAether::v0::io::out_line("");
+    libAether::v0::io::out_line("With no -g, Catpp writes dumps. With no dump flag it writes both dumps.");
+    libAether::v0::io::out_line("With -g, requested dumps go to side files <stem>.tokens.txt / <stem>.ast.txt.");
+    libAether::v0::io::out_line("With --apex-dump, <file> is APEX source and the dump goes to <stem>.apex.txt.");
+    libAether::v0::io::out_line("Arguments after -- go to the program when --run is used.");
+};
+
+void print_version() {
+    libAether::v0::io::out_line("catpp v0 (dev)");
+};
+
+// Prints the long explanation for a code like "E1001". Returns false if unknown.
+bool print_explain(c8* code) {
+    return token::print_explain_code(code);
+};
+
+// ---------------------------------------------------------------- argument parsing
+
+// Returns 0 on success or a usage error (already printed). Fills `o`.
+i32 parse_args(i32 argc, c8** argv, Options& o) {
+    o.file = null;
+    o.generator = null;
+    o.interp = false;
+    o.output = null;
+    o.run = false;
+    o.opt = false;
+    o.no_cache = false;
+    o.emit_single = false;
+    o.build = false;
+    o.jobs = 0;
+    o.d_ast = false;
+    o.d_token = false;
+    o.apex_dump = false;
+    o.agent = false;
+    o.want_help = false;
+    o.want_version = false;
+    o.release = false;
+    o.explain_code = null;
+    o.prog_start = -1;
+    o.cache_dir = null;
+    o.cache_on = true;
+    o.start_ms = 0u64;
+    o.load_ms = 0u64;
+    o.analyze_ms = 0u64;
+    o.typeof_ms = 0u64;
+    o.comptime_ms = 0u64;
+    o.prove_ms = 0u64;
+    o.emit_ms = 0u64;
+
+    i32 i = 1;
+    while i < argc {
+        c8* arg = argv[i];
+        if sv_eq_cstr(libAether::v0::str::from_cstr(arg), "--") {
+            o.prog_start = i + 1;
+            break;
+        };
+        if sv_eq_cstr(libAether::v0::str::from_cstr(arg), "--help") || sv_eq_cstr(libAether::v0::str::from_cstr(arg), "-h") {
+            o.want_help = true;
+        } else if sv_eq_cstr(libAether::v0::str::from_cstr(arg), "--version") {
+            o.want_version = true;
+        } else if sv_eq_cstr(libAether::v0::str::from_cstr(arg), "--run") {
+            o.run = true;
+        } else if sv_eq_cstr(libAether::v0::str::from_cstr(arg), "--opt") {
+            o.opt = true;
+        } else if sv_eq_cstr(libAether::v0::str::from_cstr(arg), "--emit-single") {
+            o.emit_single = true;
+        } else if sv_eq_cstr(libAether::v0::str::from_cstr(arg), "--build") {
+            o.build = true;
+        } else if sv_eq_cstr(libAether::v0::str::from_cstr(arg), "--jobs") {
+            i = i + 1;
+            if i >= argc { return usage_error("missing value for --jobs (use a positive integer)"); };
+            o.jobs = parse_jobs_value(argv[i]);
+            if o.jobs < 1 { return usage_error("bad value for --jobs (use a positive integer)"); };
+        } else if text::sv_starts_with_cstr(libAether::v0::str::from_cstr(arg), "--jobs=") {
+            let jv = libAether::v0::str::slice(libAether::v0::str::from_cstr(arg), 7, libAether::v0::str::cstr_len(arg));
+            o.jobs = parse_jobs_value(jv.data);
+            if o.jobs < 1 { return usage_error("bad value for --jobs (use a positive integer)"); };
+        } else if sv_eq_cstr(libAether::v0::str::from_cstr(arg), "--no-cache") {
+            o.no_cache = true;
+        } else if sv_eq_cstr(libAether::v0::str::from_cstr(arg), "--interp") {
+            o.interp = true;
+        } else if sv_eq_cstr(libAether::v0::str::from_cstr(arg), "--release") {
+            o.release = true;
+        } else if sv_eq_cstr(libAether::v0::str::from_cstr(arg), "--dAST") {
+            o.d_ast = true;
+        } else if sv_eq_cstr(libAether::v0::str::from_cstr(arg), "--dToken") {
+            o.d_token = true;
+        } else if sv_eq_cstr(libAether::v0::str::from_cstr(arg), "--apex-dump") {
+            o.apex_dump = true;
+        } else if sv_eq_cstr(libAether::v0::str::from_cstr(arg), "--dFormat") {
+            i = i + 1;
+            if i >= argc { return usage_error("missing value for --dFormat (use human or agent)"); };
+            if sv_eq_cstr(libAether::v0::str::from_cstr(argv[i]), "agent") {
+                o.agent = true;
+            } else if sv_eq_cstr(libAether::v0::str::from_cstr(argv[i]), "human") {
+                o.agent = false;
+            } else {
+                return usage_error("bad value for --dFormat (use human or agent)");
+            };
+        } else if text::sv_starts_with_cstr(libAether::v0::str::from_cstr(arg), "--dFormat=") {
+            let v = libAether::v0::str::slice(libAether::v0::str::from_cstr(arg), 10, libAether::v0::str::cstr_len(arg));
+            if sv_eq_cstr(v, "agent") {
+                o.agent = true;
+            } else if sv_eq_cstr(v, "human") {
+                o.agent = false;
+            } else {
+                return usage_error("bad value for --dFormat (use human or agent)");
+            };
+        } else if sv_eq_cstr(libAether::v0::str::from_cstr(arg), "--explain") {
+            i = i + 1;
+            if i >= argc { return usage_error("missing value for --explain (for example --explain E1001)"); };
+            o.explain_code = argv[i];
+        } else if text::sv_starts_with_cstr(libAether::v0::str::from_cstr(arg), "--explain=") {
+            let v = libAether::v0::str::slice(libAether::v0::str::from_cstr(arg), 10, libAether::v0::str::cstr_len(arg));
+            if v.length == 0 { return usage_error("missing value for --explain (for example --explain E1001)"); };
+            o.explain_code = v.data;
+        } else if sv_eq_cstr(libAether::v0::str::from_cstr(arg), "-g") {
+            i = i + 1;
+            if i >= argc { return usage_error("missing value for -g (generator name)"); };
+            o.generator = argv[i];
+        } else if text::sv_starts_with_cstr(libAether::v0::str::from_cstr(arg), "-g=") {
+            let v = libAether::v0::str::slice(libAether::v0::str::from_cstr(arg), 3, libAether::v0::str::cstr_len(arg));
+            if v.length == 0 { return usage_error("missing value for -g (generator name)"); };
+            o.generator = v.data;
+        } else if sv_eq_cstr(libAether::v0::str::from_cstr(arg), "-o") {
+            i = i + 1;
+            if i >= argc { return usage_error("missing value for -o (output file)"); };
+            o.output = argv[i];
+        } else if text::sv_starts_with_cstr(libAether::v0::str::from_cstr(arg), "-o=") {
+            let v = libAether::v0::str::slice(libAether::v0::str::from_cstr(arg), 3, libAether::v0::str::cstr_len(arg));
+            if v.length == 0 { return usage_error("missing value for -o (output file)"); };
+            o.output = v.data;
+        } else if arg[0] == '-' && arg[1] != 0 {
+            return usage_error("unknown option");
+        } else {
+            if o.file != null { return usage_error("more than one input file given"); };
+            o.file = arg;
+        };
+        i = i + 1;
+    };
+    return 0;
+};
+
+// Reads an APEX source file, compiles an APEX pattern with the standard host context
+// and writes the human or agent dump to -o or <stem>.apex.txt.
+i32 run_apex_dump(Options& o, libAether::v0::alloc::Arena& a, catpp::Environment& env) {
+    libAether::v0::str::StrView src;
+    if !env.read_text(o.file, src) {
+        libAether::v0::io::err("catpp: error: cannot read file `");
+        libAether::v0::io::err(o.file);
+        libAether::v0::io::err_line("`");
+        return 1;
+    };
+    libAether::v0::apex::ApexContext ctx = apex_host::host_ctx(a);
+    libAether::v0::apex::ApexProgram program;
+    if !libAether::v0::apex::compile_source(a, ctx, src, program) {
+        libAether::v0::str::StrView ev = libAether::v0::apex::error_human(a, program.source, program.err);
+        if o.agent { ev = libAether::v0::apex::error_agent(a, program.source, program.err); };
+        libAether::v0::io::err_n(ev.data, ev.length);
+        return 1;
+    };
+    libAether::v0::str::StrView out = libAether::v0::apex::program_dump(a, program, o.agent);
+    c8* dest = o.output;
+    if dest == null { dest = path_with_suffix(o.file, ".apex.txt", a); };
+    if !env.write_text(dest, out) {
+        libAether::v0::io::err("catpp: error: cannot write file `");
+        libAether::v0::io::err(dest);
+        libAether::v0::io::err_line("`");
+        return 1;
+    };
+    return 0;
+};
+
+// ---------------------------------------------------------------- output writing
+
+// Writes the requested dump(s) to `dest`. `combined` adds section headers
+// between the token and AST dumps (used when both go to one -o file).
+// Returns false on write failure (message already printed).
+bool write_dumps(c8* dest, bool tokens, bool ast, bool combined, bool agent, libAether::v0::alloc::Arena& a, catpp::Environment& env, catpp::Program& prog) {
+    text::TextBuf out;
+    text::tb_init(out);
+    if tokens {
+        if combined { text::tb_str(a, out, "-- tokens --\n"); };
+        for (usize fi = 0; fi < prog.units.len; fi = fi + 1) {
+            dump::dump_tokens(out, a, prog.sm, prog.units.data[fi].fid, prog.units.data[fi].tokens, agent);
+        };
+    };
+    if ast {
+        if combined {
+            if tokens { text::tb_putc(a, out, '\n'); };
+            text::tb_str(a, out, "-- ast --\n");
+        };
+        for (usize fi = 0; fi < prog.units.len; fi = fi + 1) {
+            dump::dump_ast(out, a, prog.sm, prog.units.data[fi].fid, prog.units.data[fi].unit, agent);
+        };
+    };
+    libAether::v0::str::StrView v = text::tb_view(out);
+    if !env.write_text(dest, v) {
+        libAether::v0::io::err("catpp: error: cannot write file `");
+        libAether::v0::io::err(dest);
+        libAether::v0::io::err_line("`");
+        return false;
+    };
+    return true;
+};
+
+// C helpers from include/csupport.h (included through libAether).
+pub extern("C") {
+    i32 catpp_cc_build(c8* cfile, c8* exe, i32 opt);
+    i32 catpp_cc_compile(c8* cfile, c8* ofile, i32 opt);
+    i32 catpp_cc_compile_batch(c8* list, i32 opt, i32 jobs);
+    i32 catpp_cc_link(c8* exe, c8* objects, i32 opt);
+    i32 catpp_cpu_count();
+    i32 catpp_spawn(c8* exe, c8* args);
+    c8* catpp_getenv(c8* name);
+    i32 catpp_mkdir_p(c8* dir);
+    i32 catpp_file_exists(c8* path);
+    i32 catpp_link_valid(c8* stamp, c8* exe, c8* key);
+    i32 catpp_link_record(c8* stamp, c8* exe, c8* key);
+    u64 catpp_now_ms();
+};
+
+c8* join_cstr(libAether::v0::alloc::Arena& a, c8* x, c8* y) {
+    text::TextBuf b;
+    text::tb_init(b);
+    text::tb_str(a, b, x);
+    text::tb_str(a, b, y);
+    libAether::v0::str::StrView v = text::tb_view(b);
+    u8* raw = libAether::v0::alloc::arena_alloc_bytes(a, v.length + 1, 1);
+    if raw == null { return x; };
+    for (usize i = 0; i < v.length; i = i + 1) { raw[i] = u8(v.data[i]); };
+    raw[v.length] = 0;
+    return (c8*)raw;
+};
+
+c8* join3_cstr(libAether::v0::alloc::Arena& a, c8* x, c8* y, c8* z) {
+    c8* t = join_cstr(a, x, y);
+    return join_cstr(a, t, z);
+};
+
+c8* path_base_no_c(libAether::v0::alloc::Arena& a, c8* path) {
+    libAether::v0::str::StrView p = libAether::v0::str::from_cstr(path);
+    usize n = p.length;
+    if n >= 2 && p.data[n - 2] == '.' && p.data[n - 1] == 'c' { n = n - 2; };
+    libAether::v0::str::StrView v = libAether::v0::str::slice(p, 0, n);
+    u8* raw = libAether::v0::alloc::arena_alloc_bytes(a, v.length + 1, 1);
+    if raw == null { return path; };
+    for (usize i = 0; i < v.length; i = i + 1) { raw[i] = u8(v.data[i]); };
+    raw[v.length] = 0;
+    return (c8*)raw;
+};
+
+libAether::v0::str::StrView path_basename(c8* path) {
+    libAether::v0::str::StrView p = libAether::v0::str::from_cstr(path);
+    usize i = p.length;
+    while i > 0 {
+        c8 ch = p.data[i - 1];
+        if ch == '/' || ch == 92 { return libAether::v0::str::slice(p, i, p.length); };
+        i = i - 1;
+    };
+    return p;
+};
+
+c8* sv_sha(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView v) {
+    c8* raw = (c8*)libAether::v0::alloc::arena_alloc_bytes(a, 65, 1);
+    if raw == null { return ""; };
+    cachehash::hash_sv(v, raw);
+    raw[64] = 0;
+    return raw;
+};
+
+// Appends the bytes of an external C header to the hash input, if it can be
+// read. The path is copied into the arena first so Environment::read_text gets
+// a zero-terminated string.
+void append_external_include(libAether::v0::alloc::Arena& a, catpp::Environment& env, text::TextBuf& tb, libAether::v0::str::StrView s, usize start, usize end) {
+    usize n = end - start;
+    u8* raw = libAether::v0::alloc::arena_alloc_bytes(a, n + 1, 1);
+    if raw == null { return; };
+    usize i = 0;
+    while i < n { raw[i] = u8(s.data[start + i]); i = i + 1; };
+    raw[n] = 0;
+    c8* p = (c8*)raw;
+    text::tb_str(a, tb, "\n/*ext:");
+    text::tb_str(a, tb, p);
+    text::tb_str(a, tb, "*/\n");
+    libAether::v0::str::StrView content;
+    if env.read_text(p, content) {
+        text::tb_view_add(a, tb, content);
+    };
+};
+
+// Adds every quoted include path in `s` (and its file bytes) to `tb`. With
+// all_quotes true every double-quoted string is treated as a path; a generated
+// header only contains include paths in quotes. Otherwise only quotes after
+// `include ` or `__has_include(` are treated as paths.
+void scan_include_quotes(libAether::v0::alloc::Arena& a, catpp::Environment& env, text::TextBuf& tb, libAether::v0::str::StrView s, bool all_quotes) {
+    usize i = 0;
+    while i < s.length {
+        if s.data[i] == 34 {
+            let is_inc = all_quotes;
+            if !is_inc && i >= 8 {
+                if sv_eq_cstr(libAether::v0::str::slice(s, i - 8, i), "include ") { is_inc = true; };
+            };
+            if !is_inc && i >= 14 {
+                if sv_eq_cstr(libAether::v0::str::slice(s, i - 14, i), "__has_include(") { is_inc = true; };
+            };
+            if is_inc {
+                usize j = i + 1;
+                while j < s.length && s.data[j] != 34 { j = j + 1; };
+                if j < s.length {
+                    append_external_include(a, env, tb, s, i + 1, j);
+                    i = j + 1;
+                } else { i = i + 1; };
+            } else { i = i + 1; };
+        } else { i = i + 1; };
+    };
+};
+
+// Hashes the generated header together with every external C include it pulls
+// in. Module C includes the shared header, so this is the single header hash
+// in the object key; combined output hashes its own includes too.
+c8* hash_header_with_includes(libAether::v0::alloc::Arena& a, catpp::Environment& env, aetherc::SplitResult& sp) {
+    text::TextBuf tb;
+    text::tb_init(tb);
+    text::tb_view_add(a, tb, sp.header);
+    scan_include_quotes(a, env, tb, sp.header, true);
+    if sp.combined && sp.count > 0 {
+        scan_include_quotes(a, env, tb, sp.units[0].c, false);
+    };
+    return sv_sha(a, text::tb_view(tb));
+};
+
+// Builds one object per module (using the cache when enabled) and links the
+// executable. Returns 0 on success. gcc_ms and link_ms receive the measured
+// C compiler and link wall times.
+i32 build_split(Options& o, libAether::v0::alloc::Arena& a, catpp::Environment& env, aetherc::SplitResult& sp, c8* exe, i32 opt, u64& gcc_ms, u64& link_ms, u64& hash_ms) {
+    u64 bs_start = catpp_now_ms();
+    bool cache_on = o.cache_on;
+    c8* cache_dir = o.cache_dir;
+    if cache_dir == null { cache_dir = ".catpp/cache"; };
+    c8* cc = catpp_getenv("CC");
+    if cc == null || cc[0] == 0 { cc = "gcc"; };
+    let level = "-O0";
+    if opt != 0 { level = "-O1"; };
+    c8* inc_dir = join_cstr(a, cache_dir, "/inc");
+    c8* obj_dir = join_cstr(a, cache_dir, "/obj");
+    c8* link_dir = join_cstr(a, cache_dir, "/link");
+    if !cache_on {
+        c8* work_dir = join_cstr(a, exe, ".catpp_build");
+        inc_dir = join_cstr(a, work_dir, "/inc");
+        obj_dir = join_cstr(a, work_dir, "/obj");
+        link_dir = join_cstr(a, work_dir, "/link");
+    };
+    catpp_mkdir_p(inc_dir);
+    catpp_mkdir_p(obj_dir);
+    catpp_mkdir_p(link_dir);
+    c8* header_sha = hash_header_with_includes(a, env, sp);
+    c8* hname = join3_cstr(a, "g", header_sha, ".h");
+    c8* header_path = join3_cstr(a, inc_dir, "/", hname);
+    text::TextBuf objs;
+    text::tb_init(objs);
+        text::TextBuf lkeys;
+    text::tb_init(lkeys);
+    text::TextBuf compile_list;
+    text::tb_init(compile_list);
+    usize compile_count = 0;
+    BuildJob* jobs_arr = null;
+    if cache_on {
+        jobs_arr = libAether::v0::alloc::arena_alloc_type<BuildJob>(a, sp.count + 1);
+    };
+    usize job_count = 0;
+    bool header_written = false;
+    usize ui = 0;
+    while ui < sp.count {
+        aetherc::SplitUnit su = sp.units[ui];
+        text::TextBuf cbuf;
+        text::tb_init(cbuf);
+        if !sp.combined {
+            text::tb_str(a, cbuf, "#include \"");
+            text::tb_str(a, cbuf, hname);
+            text::tb_str(a, cbuf, "\"\n");
+        };
+        text::tb_view_add(a, cbuf, su.c);
+        libAether::v0::str::StrView ctext = text::tb_view(cbuf);
+        c8* csha = sv_sha(a, ctext);
+        text::TextBuf kb;
+        text::tb_init(kb);
+        text::tb_str(a, kb, "catpp-object-v1\nformat=1\ncompiler=catpp-v0\ncc=");
+        text::tb_str(a, kb, cc);
+        text::tb_str(a, kb, "\nflags=");
+        text::tb_str(a, kb, level);
+        text::tb_str(a, kb, "\nheader=");
+        text::tb_str(a, kb, header_sha);
+        text::tb_str(a, kb, "\nunit=");
+        text::tb_u64(a, kb, u64(su.index));
+        text::tb_str(a, kb, "\nc=");
+        text::tb_str(a, kb, csha);
+        text::tb_str(a, kb, "\n");
+        c8* key = sv_sha(a, text::tb_view(kb));
+        c8* obj_path = join3_cstr(a, obj_dir, "/", join3_cstr(a, key, ".o", ""));
+        c8* c_path = join3_cstr(a, inc_dir, "/", join3_cstr(a, key, ".c", ""));
+        c8* meta_path = join3_cstr(a, obj_dir, "/", join3_cstr(a, key, ".meta", ""));
+        if !cache_on {
+            c8* mn = join_cstr(a, "m", key);
+            obj_path = join3_cstr(a, obj_dir, "/", join3_cstr(a, mn, ".o", ""));
+            c_path = join3_cstr(a, inc_dir, "/", join3_cstr(a, mn, ".c", ""));
+            meta_path = join3_cstr(a, obj_dir, "/", join3_cstr(a, mn, ".meta", ""));
+        };
+        let hit = false;
+        if cache_on && catpp_file_exists(obj_path) == 1 && catpp_file_exists(meta_path) == 1 { hit = true; };
+        if !hit {
+            if !sp.combined && !header_written {
+                if catpp_file_exists(header_path) != 1 {
+                    if !env.write_text(header_path, sp.header) {
+                        err_msg("cannot write generated header");
+                        return 1;
+                    };
+                };
+                header_written = true;
+            };
+            if !env.write_text(c_path, ctext) {
+                err_msg("cannot write generated module C");
+                return 1;
+            };
+            text::tb_str(a, compile_list, c_path);
+            text::tb_putc(a, compile_list, '\n');
+            text::tb_str(a, compile_list, obj_path);
+            text::tb_putc(a, compile_list, '\n');
+            compile_count = compile_count + 1;
+            if cache_on && jobs_arr != null {
+                text::TextBuf mb;
+                text::tb_init(mb);
+                text::tb_str(a, mb, "catpp-object-meta-v1\nkey=");
+                text::tb_str(a, mb, key);
+                text::tb_str(a, mb, "\nunit=");
+                text::tb_u64(a, mb, u64(su.index));
+                text::tb_str(a, mb, "\ncompiler=catpp-v0\nformat=1\ncc=");
+                text::tb_str(a, mb, cc);
+                text::tb_str(a, mb, "\nflags=");
+                text::tb_str(a, mb, level);
+                text::tb_str(a, mb, "\nheader=");
+                text::tb_str(a, mb, header_sha);
+                text::tb_str(a, mb, "\nc=");
+                text::tb_str(a, mb, csha);
+                text::tb_str(a, mb, "\n");
+                BuildJob bj;
+                bj.meta_path = meta_path;
+                bj.meta = text::tb_view(mb);
+                jobs_arr[job_count] = bj;
+                job_count = job_count + 1;
+            };
+        };
+        if ui > 0 { text::tb_putc(a, objs, ' '); };
+        text::tb_putc(a, objs, '"');
+        text::tb_str(a, objs, obj_path);
+        text::tb_putc(a, objs, '"');
+        text::tb_str(a, lkeys, key);
+        text::tb_str(a, lkeys, "\n");
+        ui = ui + 1;
+    };
+    if compile_count > 0 {
+        u64 t0 = catpp_now_ms();
+        i32 crc = catpp_cc_compile_batch(compile_list.data, opt, o.jobs);
+        gcc_ms = gcc_ms + (catpp_now_ms() - t0);
+        if crc != 0 {
+            err_msg("C compiler failed on a generated module");
+            return 1;
+        };
+        usize ji = 0;
+        while ji < job_count {
+            env.write_text(jobs_arr[ji].meta_path, jobs_arr[ji].meta);
+            ji = ji + 1;
+        };
+    };
+    text::TextBuf lb;
+    text::tb_init(lb);
+    text::tb_str(a, lb, "catpp-link-v1\ncompiler=catpp-v0\ncc=");
+    text::tb_str(a, lb, cc);
+    text::tb_str(a, lb, "\nflags=");
+    text::tb_str(a, lb, level);
+    text::tb_str(a, lb, "\nexe=");
+    text::tb_str(a, lb, exe);
+    text::tb_str(a, lb, "\nobjects=");
+    text::tb_view_add(a, lb, text::tb_view(lkeys));
+    c8* lk = sv_sha(a, text::tb_view(lb));
+    c8* stamp_path = join3_cstr(a, link_dir, "/", join3_cstr(a, lk, ".stamp", ""));
+    let need_link = true;
+    if cache_on && catpp_link_valid(stamp_path, exe, lk) == 1 { need_link = false; };
+    if need_link {
+        u64 t0 = catpp_now_ms();
+        i32 rc = catpp_cc_link(exe, objs.data, opt);
+        link_ms = link_ms + (catpp_now_ms() - t0);
+        if rc != 0 {
+            err_msg("C linker failed on the generated objects");
+            return 1;
+        };
+        if cache_on { catpp_link_record(stamp_path, exe, lk); };
+    };
+    u64 btotal = catpp_now_ms() - bs_start;
+    if btotal > gcc_ms + link_ms { hash_ms = btotal - gcc_ms - link_ms; } else { hash_ms = 0u64; };
+    return 0;
+};
+
+// Builds the program argument string from argv[o.prog_start..argc-1], each
+// argument quoted for the shell.
+c8* build_prog_args(Options& o, i32 argc, c8** argv, libAether::v0::alloc::Arena& a) {
+    if o.prog_start < 0 { return ""; };
+    text::TextBuf buf;
+    text::tb_init(buf);
+    // White space is not important here; every argument is quoted.
+    for (i32 i = o.prog_start; i < argc; i = i + 1) {
+        if i > o.prog_start { text::tb_putc(a, buf, ' '); };
+        text::tb_putc(a, buf, '"');
+        text::tb_str(a, buf, argv[i]);
+        text::tb_putc(a, buf, '"');
+    };
+    libAether::v0::str::StrView v = text::tb_view(buf);
+    u8* raw = libAether::v0::alloc::arena_alloc_bytes(a, v.length + 1, 1);
+    if raw == null { return ""; };
+    for (usize i = 0; i < v.length; i = i + 1) { raw[i] = u8(v.data[i]); };
+    raw[v.length] = 0;
+    return (c8*)raw;
+};
+
+
+// Prints diagnostics in the human view (stderr text) or the agent view
+// (--dFormat=agent: JSON Lines records on stderr).
+void print_diags(diag::DiagList& d, libAether::v0::alloc::Arena& a, source::SourceManager& sm, bool agent) {
+    if d.len == 0 { return; };
+    libAether::v0::str::StrView rendered;
+    if agent { rendered = diag::diag_render_agent(d, a, sm); }
+    else { rendered = diag::diag_render(d, a, sm); };
+    libAether::v0::io::err_n(rendered.data, rendered.length);
+};
+
+// Generator + run/build path (-g). AetherC is wired; AetherLLVM is later.
+i32 run_generator(Options& o, libAether::v0::alloc::Arena& a, catpp::Environment& env, catpp::Prepared& pr, i32 argc, c8** argv) {
+    if sv_eq_cstr(libAether::v0::str::from_cstr(o.generator), "AetherLLVM") {
+        err_msg("generator `AetherLLVM` is not implemented in v0");
+        return 1;
+    };
+    if o.emit_single {
+        catpp::EmitResult er;
+        u64 et0 = catpp_now_ms();
+        env.emit_c(pr, libAether::v0::str::from_cstr(o.generator), er);
+        o.emit_ms = catpp_now_ms() - et0;
+        libAether::v0::str::StrView gtext = env.render_diags(er.diags, pr.prog->sm, o.agent);
+        if gtext.length > 0 { libAether::v0::io::err_n(gtext.data, gtext.length); };
+        if er.has_error { return 1; };
+        c8* cpath = o.output;
+        if cpath == null { cpath = path_with_suffix(o.file, ".c", a); };
+        c8* exe = null;
+        if o.build {
+            exe = o.output;
+            if exe == null { exe = path_with_suffix(o.file, ".exe", a); };
+            cpath = join_cstr(a, exe, ".c");
+        };
+        if !env.write_text(cpath, er.c) {
+            libAether::v0::io::err("catpp: error: cannot write file `");
+            libAether::v0::io::err(cpath);
+            libAether::v0::io::err_line("`");
+            return 1;
+        };
+        if !o.run && !o.build { return 0; };
+        if exe == null { exe = path_with_suffix(o.file, ".exe", a); };
+        i32 opt_flag = 0;
+        if o.opt { opt_flag = 1; };
+        u64 t0 = catpp_now_ms();
+        i32 crc = catpp_cc_build(cpath, exe, opt_flag);
+        u64 gcc_ms = catpp_now_ms() - t0;
+        if crc != 0 {
+            err_msg("C compiler failed on the generated C output");
+            return 1;
+        };
+        c8* tv = catpp_getenv("CATPP_BUILD_TIMING");
+        if tv != null && tv[0] != 0 && tv[0] != '0' {
+            u64 total = catpp_now_ms() - o.start_ms;
+            u64 catpp_ms = 0;
+            if total > gcc_ms { catpp_ms = total - gcc_ms; };
+            text::TextBuf tb;
+            text::tb_init(tb);
+            text::tb_str(a, tb, "catpp_timing_ms: catpp=");
+            text::tb_u64(a, tb, catpp_ms);
+            text::tb_str(a, tb, " gcc=");
+            text::tb_u64(a, tb, gcc_ms);
+            text::tb_str(a, tb, " link=0 total=");
+            text::tb_u64(a, tb, total);
+            text::tb_str(a, tb, " modules=1 jobs=0");
+            libAether::v0::io::err_line(tb.data);
+            text::TextBuf bb;
+            text::tb_init(bb);
+            text::tb_str(a, bb, "catpp_breakdown_ms: load=");
+            text::tb_u64(a, bb, o.load_ms);
+            text::tb_str(a, bb, " analyze=");
+            text::tb_u64(a, bb, o.analyze_ms);
+            text::tb_str(a, bb, " typeof=");
+            text::tb_u64(a, bb, o.typeof_ms);
+            text::tb_str(a, bb, " comptime=");
+            text::tb_u64(a, bb, o.comptime_ms);
+            text::tb_str(a, bb, " prove=");
+            text::tb_u64(a, bb, o.prove_ms);
+            text::tb_str(a, bb, " emit=");
+            text::tb_u64(a, bb, o.emit_ms);
+            text::tb_str(a, bb, " hash=0");
+            libAether::v0::io::err_line(bb.data);
+        };
+        if !o.run { return 0; };
+        c8* pargs = build_prog_args(o, argc, argv, a);
+        i32 prc = catpp_spawn(exe, pargs);
+        if prc < 0 { return 1; };
+        return prc;
+    };
+    catpp::EmitSplitResult sr;
+    u64 et0 = catpp_now_ms();
+    env.emit_c_split(pr, libAether::v0::str::from_cstr(o.generator), sr);
+    o.emit_ms = catpp_now_ms() - et0;
+    libAether::v0::str::StrView gtext = env.render_diags(sr.diags, pr.prog->sm, o.agent);
+    if gtext.length > 0 { libAether::v0::io::err_n(gtext.data, gtext.length); };
+    if sr.has_error { return 1; };
+    if !o.run && !o.build {
+        c8* cpath = o.output;
+        if cpath == null { cpath = path_with_suffix(o.file, ".c", a); };
+        if sr.split.combined {
+            if !env.write_text(cpath, sr.split.units[0].c) {
+                err_msg("cannot write generated C output");
+                return 1;
+            };
+            return 0;
+        };
+        c8* base = path_base_no_c(a, cpath);
+        c8* hpath = join_cstr(a, base, ".h");
+        if !env.write_text(hpath, sr.split.header) {
+            err_msg("cannot write generated header");
+            return 1;
+        };
+        libAether::v0::str::StrView hbase = path_basename(hpath);
+        usize ui = 0;
+        while ui < sr.split.count {
+            aetherc::SplitUnit su = sr.split.units[ui];
+            text::TextBuf mb;
+            text::tb_init(mb);
+            text::tb_str(a, mb, "#include \"");
+            for (usize hi = 0; hi < hbase.length; hi = hi + 1) { text::tb_putc(a, mb, hbase.data[hi]); };
+            text::tb_str(a, mb, "\"\n");
+            text::tb_view_add(a, mb, su.c);
+            text::TextBuf nb;
+            text::tb_init(nb);
+            text::tb_str(a, nb, base);
+            text::tb_str(a, nb, ".m");
+            text::tb_u64(a, nb, u64(su.index));
+            text::tb_str(a, nb, ".c");
+            if !env.write_text(nb.data, text::tb_view(mb)) {
+                err_msg("cannot write generated module C");
+                return 1;
+            };
+            ui = ui + 1;
+        };
+        return 0;
+    };
+    c8* exe = null;
+    if o.build {
+        exe = o.output;
+        if exe == null { exe = path_with_suffix(o.file, ".exe", a); };
+    } else {
+        exe = path_with_suffix(o.file, ".exe", a);
+    };
+    i32 opt_flag = 0;
+    if o.opt { opt_flag = 1; };
+    u64 gcc_ms = 0u64;
+    u64 link_ms = 0u64;
+    u64 hash_ms = 0u64;
+    if build_split(o, a, env, sr.split, exe, opt_flag, gcc_ms, link_ms, hash_ms) != 0 { return 1; };
+    c8* tv = catpp_getenv("CATPP_BUILD_TIMING");
+    if tv != null && tv[0] != 0 && tv[0] != '0' {
+        u64 total = catpp_now_ms() - o.start_ms;
+        u64 catpp_ms = 0;
+        if total > gcc_ms + link_ms { catpp_ms = total - gcc_ms - link_ms; };
+        text::TextBuf tb;
+        text::tb_init(tb);
+        text::tb_str(a, tb, "catpp_timing_ms: catpp=");
+        text::tb_u64(a, tb, catpp_ms);
+        text::tb_str(a, tb, " gcc=");
+        text::tb_u64(a, tb, gcc_ms);
+        text::tb_str(a, tb, " link=");
+        text::tb_u64(a, tb, link_ms);
+        text::tb_str(a, tb, " total=");
+        text::tb_u64(a, tb, total);
+        text::tb_str(a, tb, " modules=");
+        text::tb_u64(a, tb, u64(sr.split.count));
+        text::tb_str(a, tb, " jobs=");
+        text::tb_u64(a, tb, u64(o.jobs));
+        libAether::v0::io::err_line(tb.data);
+        text::TextBuf bb;
+        text::tb_init(bb);
+        text::tb_str(a, bb, "catpp_breakdown_ms: load=");
+        text::tb_u64(a, bb, o.load_ms);
+        text::tb_str(a, bb, " analyze=");
+        text::tb_u64(a, bb, o.analyze_ms);
+        text::tb_str(a, bb, " typeof=");
+        text::tb_u64(a, bb, o.typeof_ms);
+        text::tb_str(a, bb, " comptime=");
+        text::tb_u64(a, bb, o.comptime_ms);
+        text::tb_str(a, bb, " prove=");
+        text::tb_u64(a, bb, o.prove_ms);
+        text::tb_str(a, bb, " emit=");
+        text::tb_u64(a, bb, o.emit_ms);
+        text::tb_str(a, bb, " hash=");
+        text::tb_u64(a, bb, hash_ms);
+        libAether::v0::io::err_line(bb.data);
+    };
+    if !o.run { return 0; };
+    c8* pargs = build_prog_args(o, argc, argv, a);
+    i32 prc = catpp_spawn(exe, pargs);
+    if prc < 0 { return 1; };
+    return prc;
+};
+
+// Runs the program with the AST interpreter (--interp). All loaded files
+// take part; `argv` is the program name, then the arguments after `--`.
+i32 run_interp(Options& o, libAether::v0::alloc::Arena& a, catpp::Environment& env, catpp::Prepared& pr, i32 argc, c8** argv) {
+    // Program arguments: argv[0] is the input file name, then args after `--`.
+    i32 nargs = 0;
+    if o.prog_start >= 0 { nargs = argc - o.prog_start; };
+    c8** pargv = libAether::v0::alloc::arena_alloc_ptr_array<c8>(a, usize(nargs + 2));
+    if pargv != null {
+        pargv[0] = o.file;
+        for (i32 i = 0; i < nargs; i = i + 1) { pargv[i + 1] = argv[o.prog_start + i]; };
+        pargv[nargs + 1] = null;
+    };
+    catpp::RunResult rr;
+    env.run(pr, catpp::args_make(nargs + 1, pargv), rr);
+    libAether::v0::str::StrView rtext = env.render_diags(rr.diags, pr.prog->sm, o.agent);
+    if rtext.length > 0 { libAether::v0::io::err_n(rtext.data, rtext.length); };
+    if rr.has_error { return 1; };
+    return rr.code;
+};
+
+// ---------------------------------------------------------------- main entry for the CLI
+
+pub i32 run(i32 argc, c8** argv) {
+    Options o;
+    let prc = parse_args(argc, argv, o);
+    if prc != 0 { return prc; };
+    o.start_ms = catpp_now_ms();
+    c8* emit_env = catpp_getenv("CATPP_EMIT");
+    if emit_env != null && sv_eq_cstr(libAether::v0::str::from_cstr(emit_env), "single") { o.emit_single = true; };
+    if o.jobs == 0 {
+        c8* jenv = catpp_getenv("CATPP_BUILD_JOBS");
+        if jenv != null { o.jobs = parse_jobs_value(jenv); };
+        if o.jobs == 0 { o.jobs = catpp_cpu_count(); };
+    };
+    if o.want_help { print_help(); return 0; };
+    if o.want_version { print_version(); return 0; };
+    if o.explain_code != null {
+        if !print_explain(o.explain_code) {
+            return usage_error("unknown error code (try for example --explain E1001)");
+        };
+        return 0;
+    };
+
+    // Validate the combination of options.
+    if o.generator != null {
+        if !(sv_eq_cstr(libAether::v0::str::from_cstr(o.generator), "AetherC") || sv_eq_cstr(libAether::v0::str::from_cstr(o.generator), "AetherLLVM")) {
+            return usage_error("unknown generator (use AetherC or AetherLLVM)");
+        };
+    };
+    if o.run && o.generator == null {
+        return usage_error("--run needs -g <generator>");
+    };
+    if o.build && o.generator == null {
+        return usage_error("--build needs -g <generator>");
+    };
+    if o.build && o.generator != null && !sv_eq_cstr(libAether::v0::str::from_cstr(o.generator), "AetherC") {
+        return usage_error("--build needs -g AetherC");
+    };
+    if o.opt && !o.run && !o.build {
+        return usage_error("--opt needs --run or --build");
+    };
+    if o.opt && o.generator != null && !sv_eq_cstr(libAether::v0::str::from_cstr(o.generator), "AetherC") {
+        return usage_error("--opt needs -g AetherC");
+    };
+    if o.interp && o.generator != null {
+        return usage_error("--interp cannot be used with -g");
+    };
+    if o.interp && o.run {
+        return usage_error("--interp runs the program; do not add --run");
+    };
+    if o.file == null {
+        return usage_error("no input file given");
+    };
+
+    libAether::v0::alloc::Arena a = libAether::v0::alloc::arena_new();
+    catpp::Environment env = catpp::environment_full();
+    env.attach(a);
+    env.release = o.release;
+    if o.apex_dump {
+        if o.generator != null || o.interp || o.run {
+            return usage_error("--apex-dump cannot be used with -g, --interp or --run");
+        };
+        if o.d_ast || o.d_token {
+            return usage_error("--apex-dump cannot be used with --dAST or --dToken");
+        };
+        return run_apex_dump(o, a, env);
+    };
+
+    // Set up the parsed-source cache. --no-cache or CATPP_NO_CACHE=1 disables it.
+    let cache_on = !o.no_cache;
+    c8* env_off = catpp_getenv("CATPP_NO_CACHE");
+    if env_off != null && env_off[0] != 0 && !sv_eq_cstr(libAether::v0::str::from_cstr(env_off), "0") { cache_on = false; };
+    c8* cache_dir = ".catpp/cache";
+    c8* env_dir = catpp_getenv("CATPP_CACHE_DIR");
+    if env_dir != null && env_dir[0] != 0 { cache_dir = env_dir; };
+    o.cache_dir = cache_dir;
+    o.cache_on = cache_on;
+    if cache_on { env.enable_cache(cache_dir); } else { env.disable_cache(); };
+
+    // Load the source file and its includes through the API.
+    catpp::Program prog;
+    u64 t_load = catpp_now_ms();
+    if !env.load(o.file, prog) {
+        if prog.main_read_failed || !env.has_error(prog.diags) {
+            libAether::v0::io::err("catpp: error: cannot read file `");
+            libAether::v0::io::err(o.file);
+            libAether::v0::io::err_line("`");
+            return 1;
+        };
+    };
+    o.load_ms = catpp_now_ms() - t_load;
+
+    // Analyze, then run comptime and macro expansion, then report diagnostics.
+    catpp::Analysis an;
+    env.analyze(prog, an);
+    o.analyze_ms = env.last_analyze_ms;
+    o.typeof_ms = env.last_typeof_ms;
+    catpp::Prepared pr;
+    env.run_comptime(an, pr);
+    o.comptime_ms = env.last_comptime_ms;
+    o.prove_ms = env.last_prove_ms;
+    libAether::v0::str::StrView dtext = env.render_diags(prog.diags, prog.sm, o.agent);
+    if dtext.length > 0 { libAether::v0::io::err_n(dtext.data, dtext.length); };
+    if env.has_error(prog.diags) {
+        return 1;
+    };
+
+    if o.interp {
+        return run_interp(o, a, env, pr, argc, argv);
+    };
+
+    if o.generator != null {
+        // Dumps go to side files next to the input; the output file is the
+        // generator's output.
+        if o.d_token {
+            if !write_dumps(path_with_suffix(o.file, ".tokens.txt", a), true, false, false, o.agent, a, env, prog) { return 1; };
+        };
+        if o.d_ast {
+            if !write_dumps(path_with_suffix(o.file, ".ast.txt", a), false, true, false, o.agent, a, env, prog) { return 1; };
+        };
+        return run_generator(o, a, env, pr, argc, argv);
+    };
+
+    // No generator: dump mode.
+    let want_tokens = o.d_token;
+    let want_ast = o.d_ast;
+    if !want_tokens && !want_ast {
+        want_tokens = true;
+        want_ast = true;
+    };
+
+    if want_tokens && want_ast {
+        if o.output != null {
+            if !write_dumps(o.output, true, true, true, o.agent, a, env, prog) { return 1; };
+        } else {
+            if !write_dumps(path_with_suffix(o.file, ".tokens.txt", a), true, false, false, o.agent, a, env, prog) { return 1; };
+            if !write_dumps(path_with_suffix(o.file, ".ast.txt", a), false, true, false, o.agent, a, env, prog) { return 1; };
+        };
+    } else if want_tokens {
+        if o.output != null {
+            if !write_dumps(o.output, true, false, false, o.agent, a, env, prog) { return 1; };
+        } else {
+            if !write_dumps(path_with_suffix(o.file, ".tokens.txt", a), true, false, false, o.agent, a, env, prog) { return 1; };
+        };
+    } else {
+        if o.output != null {
+            if !write_dumps(o.output, false, true, false, o.agent, a, env, prog) { return 1; };
+        } else {
+            if !write_dumps(path_with_suffix(o.file, ".ast.txt", a), false, true, false, o.agent, a, env, prog) { return 1; };
+        };
+    };
+    return 0;
+};
+};

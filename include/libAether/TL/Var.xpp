@@ -1,0 +1,145 @@
+/**
+ * libAether::TL::Var - dynamic empty / value / table container.
+ *
+ * Explicit static root module `libAether`; container module `libAether::TL`.
+ * Table creation is the static-style call `Var::table()`. Copying is `copy(a)`;
+ * plain assignment moves. `SendableVar` accepts only `Sendable` values.
+ *
+ * A Var holds empty, one value of any supported type, or a table of named
+ * Vars. Supported values are integers of every width and sign, `f32`/`f64`,
+ * `bool`, `c8*`, `StrView`, and user-defined values copied with their type
+ * identity. `as<T>()` is the checked extraction returning `Result<T, VarError>`;
+ * `?` on a Var in a typed binding is the unchecked extraction that traps with
+ * R1011 on failure.
+ */
+@c_include: ["../../csupport.h"];
+@static_include: ["../v0/alloc.xpp", "../v0/print.xpp", "../v0/str.xpp"];
+
+pub module libAether {
+    @static_root: true;
+
+    pub module TL {
+
+    pub enum struct VarError {
+        Empty { };
+        Missing { };
+        WrongType { };
+    };
+
+    /**
+     * One dynamic slot. `id` is zero for empty; otherwise a runtime box handle.
+     * The methods and `operator ==` / `operator !=` form the public interface;
+     * table keys are reached with `operator.` and hidden keys with `[]`.
+     */
+    pub struct Var {
+        public:
+        u64 id;
+
+        /** Source type name of the held value ("empty", "u32", "Point", ...). */
+        libAether::v0::str::StrView type_name() {
+            using this;
+            c8* p = (c8*)catpp_var_type_name(id);
+            if p == null { return libAether::v0::str::StrView { .data = "", .length = 0 }; };
+            return libAether::v0::str::from_cstr(p);
+        };
+
+        /** Printable/diagnostic text form of the held value. */
+        libAether::v0::str::StrView to_string() {
+            using this;
+            usize n = 0;
+            c8* p = catpp_var_text(id, &n);
+            if p == null { return libAether::v0::str::StrView { .data = "", .length = 0 }; };
+            return libAether::v0::str::StrView { .data = p, .length = n };
+        };
+
+        bool is_empty() {
+            using this;
+            return catpp_var_kind(id) == 0;
+        };
+
+        bool is_missing() {
+            using this;
+            return catpp_var_kind(id) == 7;
+        };
+
+        bool is_table() {
+            using this;
+            return catpp_var_kind(id) == 5;
+        };
+
+        /** Dynamic equality: same kind and equal value, tables compared deeply. */
+        bool eq(const Var& other) {
+            using this;
+            return catpp_var_eq(id, other.id) != 0;
+        };
+
+        bool operator==(const Var& other) {
+            return eq(other);
+        };
+
+        bool operator!=(const Var& other) {
+            return !eq(other);
+        };
+    };
+
+    /** A sendable variant of Var. The compiler rejects non-Sendable initializers. */
+    pub struct SendableVar {
+        public:
+        u64 id;
+
+        libAether::v0::str::StrView type_name() {
+            using this;
+            c8* p = (c8*)catpp_var_type_name(id);
+            if p == null { return libAether::v0::str::StrView { .data = "", .length = 0 }; };
+            return libAether::v0::str::from_cstr(p);
+        };
+
+        libAether::v0::str::StrView to_string() {
+            using this;
+            usize n = 0;
+            c8* p = catpp_var_text(id, &n);
+            if p == null { return libAether::v0::str::StrView { .data = "", .length = 0 }; };
+            return libAether::v0::str::StrView { .data = p, .length = n };
+        };
+
+        bool is_empty() {
+            using this;
+            return catpp_var_kind(id) == 0;
+        };
+
+        bool is_missing() {
+            using this;
+            return catpp_var_kind(id) == 7;
+        };
+
+        bool is_table() {
+            using this;
+            return catpp_var_kind(id) == 5;
+        };
+
+        bool eq(const SendableVar& other) {
+            using this;
+            return catpp_var_eq(id, other.id) != 0;
+        };
+    };
+
+    pub extern("C") {
+        u64 catpp_var_new_table();
+        u64 catpp_var_copy_id(u64 id);
+        u64 catpp_var_kind(u64 id);
+        c8* catpp_var_type_name(u64 id);
+        c8* catpp_var_text(u64 id, usize* out_len);
+        i32 catpp_var_eq(u64 a, u64 b);
+    };
+
+    /** Explicit copy of a Var (plain assignment moves it). */
+    pub Var copy(const Var& v) {
+        return Var { .id = catpp_var_copy_id(v.id) };
+    };
+
+    pub SendableVar copy(const SendableVar& v) {
+        return SendableVar { .id = catpp_var_copy_id(v.id) };
+    };
+
+    };
+};

@@ -1,0 +1,499 @@
+// APEX render: Buf, human/agent error views and program dump.
+pub module libAether {
+    @static_root: true;
+
+    pub module v0 {
+        pub module apex {
+            // ---------------------------------------------------------------- buffer
+            // Small arena byte buffer for building error text and messages.
+            pub struct Buf {
+                public:
+                u8* data;
+                usize len;
+                usize cap;
+            };
+
+            pub void buf_init(Buf& b) {
+                b.data = null;
+                b.len = 0;
+                b.cap = 0;
+            };
+
+            pub bool buf_reserve(libAether::v0::alloc::Arena& a, Buf& b, usize need) {
+                if need <= b.cap { return true; };
+                usize next = b.cap;
+                if next == 0 { next = 32; };
+                while next < need { next = next * 2; };
+                u8* fresh = libAether::v0::alloc::arena_alloc_bytes(a, next, 1);
+                if fresh == null { return false; };
+                usize i = 0;
+                while i < b.len {
+                    fresh[i] = b.data[i];
+                    i = i + 1;
+                };
+                b.data = fresh;
+                b.cap = next;
+                return true;
+            };
+
+            pub bool buf_putc(libAether::v0::alloc::Arena& a, Buf& b, u8 c) {
+                if !buf_reserve(a, b, b.len + 1) { return false; };
+                b.data[b.len] = c;
+                b.len = b.len + 1;
+                return true;
+            };
+
+            pub bool buf_add(libAether::v0::alloc::Arena& a, Buf& b, libAether::v0::str::StrView s) {
+                if s.length == 0 { return true; };
+                if !buf_reserve(a, b, b.len + s.length) { return false; };
+                usize i = 0;
+                while i < s.length {
+                    b.data[b.len + i] = u8(s.data[i]);
+                    i = i + 1;
+                };
+                b.len = b.len + s.length;
+                return true;
+            };
+
+            pub bool buf_lit(libAether::v0::alloc::Arena& a, Buf& b, c8* text) {
+                return buf_add(a, b, libAether::v0::str::from_cstr(text));
+            };
+
+            pub bool buf_u64(libAether::v0::alloc::Arena& a, Buf& b, u64 v) {
+                u8* digits = libAether::v0::alloc::arena_alloc_bytes(a, 24, 1);
+                if digits == null { return false; };
+                usize n = 0;
+                if v == 0 {
+                    digits[0] = 48;
+                    n = 1;
+                } else {
+                    u64 x = v;
+                    while x > 0 {
+                        digits[n] = u8(48 + (x % 10));
+                        n = n + 1;
+                        x = x / 10;
+                    };
+                };
+                while n > 0 {
+                    n = n - 1;
+                    if !buf_putc(a, b, digits[n]) { return false; };
+                };
+                return true;
+            };
+
+            pub bool buf_json_str(libAether::v0::alloc::Arena& a, Buf& b, libAether::v0::str::StrView s) {
+                if !buf_putc(a, b, 34) { return false; };
+                usize i = 0;
+                while i < s.length {
+                    u8 c = u8(s.data[i]);
+                    if c == 34 {
+                        if !buf_putc(a, b, 92) { return false; };
+                        if !buf_putc(a, b, 34) { return false; };
+                    } else if c == 92 {
+                        if !buf_putc(a, b, 92) { return false; };
+                        if !buf_putc(a, b, 92) { return false; };
+                    } else if c == 10 {
+                        if !buf_putc(a, b, 92) { return false; };
+                        if !buf_putc(a, b, 'n') { return false; };
+                    } else if c == 13 {
+                        if !buf_putc(a, b, 92) { return false; };
+                        if !buf_putc(a, b, 'r') { return false; };
+                    } else if c == 9 {
+                        if !buf_putc(a, b, 92) { return false; };
+                        if !buf_putc(a, b, 't') { return false; };
+                    } else {
+                        if !buf_putc(a, b, c) { return false; };
+                    };
+                    i = i + 1;
+                };
+                return buf_putc(a, b, 34);
+            };
+
+            pub libAether::v0::str::StrView buf_view(Buf& b) {
+                return libAether::v0::str::StrView { .data = (c8*)b.data, .length = b.len };
+            };
+
+            // 1-based line and column of byte offset `off` in `source`.
+            pub usize line_of(libAether::v0::str::StrView source, usize off) {
+                usize line = 1;
+                usize i = 0;
+                while i < off && i < source.length {
+                    if u8(source.data[i]) == 10 { line = line + 1; };
+                    i = i + 1;
+                };
+                return line;
+            };
+
+            pub usize col_of(libAether::v0::str::StrView source, usize off) {
+                usize col = 1;
+                usize i = off;
+                while i > 0 {
+                    if u8(source.data[i - 1]) == 10 { break; };
+                    col = col + 1;
+                    i = i - 1;
+                };
+                return col;
+            };
+
+            pub libAether::v0::str::StrView line_text(libAether::v0::str::StrView source, usize off) {
+                usize ls = off;
+                if ls > source.length { ls = source.length; };
+                while ls > 0 && u8(source.data[ls - 1]) != 10 { ls = ls - 1; };
+                usize le = off;
+                if le > source.length { le = source.length; };
+                while le < source.length && u8(source.data[le]) != 10 && u8(source.data[le]) != 13 { le = le + 1; };
+                return libAether::v0::str::slice(source, ls, le);
+            };
+
+            // Human error view: `error[E4001]: message` with source line and carets.
+            pub libAether::v0::str::StrView error_human(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView source, ApexError err) {
+                Buf b;
+                buf_init(b);
+                buf_lit(a, b, "error[E");
+                buf_u64(a, b, u64(err.code));
+                buf_lit(a, b, "]: ");
+                buf_add(a, b, err.message);
+                buf_putc(a, b, 10);
+                usize ln = line_of(source, err.span.start);
+                usize cl = col_of(source, err.span.start);
+                buf_lit(a, b, " --> line ");
+                buf_u64(a, b, u64(ln));
+                buf_lit(a, b, ", col ");
+                buf_u64(a, b, u64(cl));
+                buf_putc(a, b, 10);
+                buf_lit(a, b, "   |");
+                buf_putc(a, b, 10);
+                buf_putc(a, b, 32);
+                buf_u64(a, b, u64(ln));
+                buf_lit(a, b, " | ");
+                libAether::v0::str::StrView lt = line_text(source, err.span.start);
+                buf_add(a, b, lt);
+                buf_putc(a, b, 10);
+                buf_lit(a, b, "   | ");
+                usize z = 1;
+                while z < cl {
+                    buf_putc(a, b, 32);
+                    z = z + 1;
+                };
+                usize n = 1;
+                if err.span.end > err.span.start { n = err.span.end - err.span.start; };
+                if n > lt.length { n = lt.length; };
+                if n == 0 { n = 1; };
+                usize ci = 0;
+                while ci < n {
+                    buf_putc(a, b, '^');
+                    ci = ci + 1;
+                };
+                buf_putc(a, b, 10);
+                return buf_view(b);
+            };
+
+            // Agent error view: one JSON object line.
+            pub libAether::v0::str::StrView error_agent(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView source, ApexError err) {
+                Buf b;
+                buf_init(b);
+                buf_lit(a, b, "{\"code\":\"E");
+                buf_u64(a, b, u64(err.code));
+                buf_lit(a, b, "\",\"severity\":\"error\",\"message\":");
+                buf_json_str(a, b, err.message);
+                buf_lit(a, b, ",\"line\":");
+                buf_u64(a, b, u64(line_of(source, err.span.start)));
+                buf_lit(a, b, ",\"col\":");
+                buf_u64(a, b, u64(col_of(source, err.span.start)));
+                buf_lit(a, b, ",\"start\":");
+                buf_u64(a, b, u64(err.span.start));
+                buf_lit(a, b, ",\"end\":");
+                buf_u64(a, b, u64(err.span.end));
+                buf_lit(a, b, "}");
+                buf_putc(a, b, 10);
+                return buf_view(b);
+            };
+
+            // ---------------------------------------------------------------- program dump
+            pub struct ProgramDumpIds {
+                public:
+                ApexNode** nodes;
+                usize len;
+                usize cap;
+            };
+
+            pub void program_dump_ids_init(ProgramDumpIds& ids) {
+                ids.nodes = null;
+                ids.len = 0;
+                ids.cap = 0;
+            };
+
+            pub i64 program_dump_find_id(ProgramDumpIds& ids, ApexNode* n) {
+                usize i = 0;
+                while i < ids.len {
+                    if ids.nodes[i] == n { return i64(i); };
+                    i = i + 1;
+                };
+                return -1;
+            };
+
+            pub i64 program_dump_id(libAether::v0::alloc::Arena& a, ProgramDumpIds& ids, ApexNode* n) {
+                if n == null { return -1; };
+                i64 found = program_dump_find_id(ids, n);
+                if found >= 0 { return found; };
+                if ids.len == ids.cap {
+                    usize next = ids.cap;
+                    if next == 0 { next = 16; };
+                    while next <= ids.len { next = next * 2; };
+                    ApexNode** fresh = (ApexNode**)libAether::v0::alloc::arena_alloc_bytes(a, 8 * next, 8);
+                    if fresh == null { return -1; };
+                    usize i = 0;
+                    while i < ids.len { fresh[i] = ids.nodes[i]; i = i + 1; };
+                    ids.nodes = fresh;
+                    ids.cap = next;
+                };
+                ids.nodes[ids.len] = n;
+                ids.len = ids.len + 1;
+                return i64(ids.len - 1);
+            };
+
+            pub void program_dump_assign(libAether::v0::alloc::Arena& a, ProgramDumpIds& ids, ApexNode* n, usize depth) {
+                if n == null || depth > 256 { return; };
+                if program_dump_find_id(ids, n) >= 0 { return; };
+                program_dump_id(a, ids, n);
+                usize i = 0;
+                while i < n->nkids {
+                    program_dump_assign(a, ids, n->kids[i], depth + 1);
+                    i = i + 1;
+                };
+            };
+
+            pub void program_dump_node_human(libAether::v0::alloc::Arena& a, Buf& b, ProgramDumpIds& ids, ApexNode* n, usize depth) {
+                if n == null || depth > 256 { return; };
+                usize k = 0;
+                while k < depth { buf_lit(a, b, "  "); k = k + 1; };
+                i64 id = program_dump_id(a, ids, n);
+                buf_lit(a, b, "#");
+                if id >= 0 { buf_u64(a, b, u64(id)); } else { buf_lit(a, b, "?"); };
+                buf_putc(a, b, ' ');
+                buf_add(a, b, node_kind_name(n->kind));
+                buf_lit(a, b, " span=");
+                buf_u64(a, b, u64(n->span.start));
+                buf_lit(a, b, "..");
+                buf_u64(a, b, u64(n->span.end));
+                if n->text.length > 0 {
+                    buf_lit(a, b, " text=");
+                    buf_json_str(a, b, n->text);
+                };
+                if n->text2.length > 0 {
+                    buf_lit(a, b, " text2=");
+                    buf_json_str(a, b, n->text2);
+                };
+                if n->kind == ApexNodeKind::Repeat {
+                    buf_lit(a, b, " min=");
+                    buf_u64(a, b, u64(n->min));
+                    buf_lit(a, b, " max=");
+                    if n->has_max { buf_u64(a, b, u64(n->max)); } else { buf_lit(a, b, "*"); };
+                };
+                if n->kind == ApexNodeKind::Bounded {
+                    buf_lit(a, b, " min=");
+                    buf_u64(a, b, u64(n->min));
+                    buf_lit(a, b, " max=");
+                    if n->has_max { buf_u64(a, b, u64(n->max)); } else { buf_lit(a, b, "*"); };
+                };
+                if n->is_backref { buf_lit(a, b, " backref"); };
+                if n->is_list { buf_lit(a, b, " list"); };
+                if n->is_axiom {
+                    buf_lit(a, b, " axiom=");
+                    buf_u64(a, b, u64(n->axiom));
+                };
+                if n->is_prim { buf_lit(a, b, " prim"); };
+                if n->is_custom { buf_lit(a, b, " custom"); };
+                if n->target != null {
+                    i64 tid = program_dump_id(a, ids, n->target);
+                    buf_lit(a, b, " target=");
+                    if tid >= 0 { buf_putc(a, b, '#'); buf_u64(a, b, u64(tid)); } else { buf_lit(a, b, "#?"); };
+                };
+                buf_putc(a, b, '\n');
+                usize i = 0;
+                while i < n->nkids {
+                    program_dump_node_human(a, b, ids, n->kids[i], depth + 1);
+                    i = i + 1;
+                };
+            };
+
+            pub void program_dump_node_agent(libAether::v0::alloc::Arena& a, Buf& b, ProgramDumpIds& ids, ApexNode* n, i64 parent, usize depth) {
+                if n == null || depth > 256 { return; };
+                i64 id = program_dump_id(a, ids, n);
+                buf_lit(a, b, "{\"record\":\"node\",\"id\":");
+                if id >= 0 { buf_u64(a, b, u64(id)); } else { buf_lit(a, b, "-1"); };
+                buf_lit(a, b, ",\"parent\":");
+                if parent >= 0 { buf_u64(a, b, u64(parent)); } else { buf_lit(a, b, "-1"); };
+                buf_lit(a, b, ",\"depth\":");
+                buf_u64(a, b, u64(depth));
+                buf_lit(a, b, ",\"kind\":");
+                buf_json_str(a, b, node_kind_name(n->kind));
+                buf_lit(a, b, ",\"start\":");
+                buf_u64(a, b, u64(n->span.start));
+                buf_lit(a, b, ",\"end\":");
+                buf_u64(a, b, u64(n->span.end));
+                buf_lit(a, b, ",\"text\":");
+                buf_json_str(a, b, n->text);
+                buf_lit(a, b, ",\"text2\":");
+                buf_json_str(a, b, n->text2);
+                buf_lit(a, b, ",\"min\":");
+                buf_u64(a, b, u64(n->min));
+                buf_lit(a, b, ",\"max\":");
+                buf_u64(a, b, u64(n->max));
+                buf_lit(a, b, ",\"has_max\":");
+                if n->has_max { buf_lit(a, b, "true"); } else { buf_lit(a, b, "false"); };
+                buf_lit(a, b, ",\"is_backref\":");
+                if n->is_backref { buf_lit(a, b, "true"); } else { buf_lit(a, b, "false"); };
+                if n->is_list { buf_lit(a, b, ",\"is_list\":true"); };
+                buf_lit(a, b, ",\"is_axiom\":");
+                if n->is_axiom { buf_lit(a, b, "true"); } else { buf_lit(a, b, "false"); };
+                buf_lit(a, b, ",\"is_prim\":");
+                if n->is_prim { buf_lit(a, b, "true"); } else { buf_lit(a, b, "false"); };
+                buf_lit(a, b, ",\"axiom\":");
+                buf_u64(a, b, u64(n->axiom));
+                buf_lit(a, b, ",\"target\":");
+                if n->target != null {
+                    i64 tid = program_dump_id(a, ids, n->target);
+                    if tid >= 0 { buf_u64(a, b, u64(tid)); } else { buf_lit(a, b, "-1"); };
+                } else {
+                    buf_lit(a, b, "-1");
+                };
+                buf_lit(a, b, "}\n");
+                usize i = 0;
+                while i < n->nkids {
+                    program_dump_node_agent(a, b, ids, n->kids[i], id, depth + 1);
+                    i = i + 1;
+                };
+            };
+
+            // Human pattern view: readable tree of definitions, slot definitions,
+            // match paths and nodes with span, slot/predicate text and targets.
+            pub libAether::v0::str::StrView program_dump_human(libAether::v0::alloc::Arena& a, ApexProgram& s) {
+                ProgramDumpIds ids;
+                program_dump_ids_init(ids);
+                usize i = 0;
+                while i < s.defs_len { program_dump_assign(a, ids, s.defs[i].body, 0); i = i + 1; };
+                i = 0;
+                while i < s.slot_defs_len { program_dump_assign(a, ids, s.slot_defs[i].body, 0); i = i + 1; };
+                i = 0;
+                while i < s.paths_len { program_dump_assign(a, ids, s.paths[i].body, 0); i = i + 1; };
+                Buf b;
+                buf_init(b);
+                buf_lit(a, b, "# catpp apex pattern v1\n");
+                buf_lit(a, b, "Pattern defs=");
+                buf_u64(a, b, u64(s.defs_len));
+                buf_lit(a, b, " slot_defs=");
+                buf_u64(a, b, u64(s.slot_defs_len));
+                buf_lit(a, b, " paths=");
+                buf_u64(a, b, u64(s.paths_len));
+                buf_putc(a, b, '\n');
+                i = 0;
+                while i < s.defs_len {
+                    buf_lit(a, b, "binding def ");
+                    buf_add(a, b, s.defs[i].name);
+                    buf_lit(a, b, " span=");
+                    buf_u64(a, b, u64(s.defs[i].span.start));
+                    buf_lit(a, b, "..");
+                    buf_u64(a, b, u64(s.defs[i].span.end));
+                    buf_putc(a, b, '\n');
+                    program_dump_node_human(a, b, ids, s.defs[i].body, 1);
+                    i = i + 1;
+                };
+                i = 0;
+                while i < s.slot_defs_len {
+                    buf_lit(a, b, "binding slot_def ");
+                    buf_add(a, b, s.slot_defs[i].name);
+                    buf_lit(a, b, " span=");
+                    buf_u64(a, b, u64(s.slot_defs[i].span.start));
+                    buf_lit(a, b, "..");
+                    buf_u64(a, b, u64(s.slot_defs[i].span.end));
+                    buf_putc(a, b, '\n');
+                    program_dump_node_human(a, b, ids, s.slot_defs[i].body, 1);
+                    i = i + 1;
+                };
+                i = 0;
+                while i < s.paths_len {
+                    buf_lit(a, b, "binding path id=");
+                    buf_u64(a, b, u64(s.paths[i].id));
+                    buf_lit(a, b, " span=");
+                    buf_u64(a, b, u64(s.paths[i].span.start));
+                    buf_lit(a, b, "..");
+                    buf_u64(a, b, u64(s.paths[i].span.end));
+                    buf_putc(a, b, '\n');
+                    program_dump_node_human(a, b, ids, s.paths[i].body, 1);
+                    i = i + 1;
+                };
+                return buf_view(b);
+            };
+
+            // Agent pattern view: JSON Lines records, one binding or node per line.
+            pub libAether::v0::str::StrView program_dump_agent(libAether::v0::alloc::Arena& a, ApexProgram& s) {
+                ProgramDumpIds ids;
+                program_dump_ids_init(ids);
+                usize i = 0;
+                while i < s.defs_len { program_dump_assign(a, ids, s.defs[i].body, 0); i = i + 1; };
+                i = 0;
+                while i < s.slot_defs_len { program_dump_assign(a, ids, s.slot_defs[i].body, 0); i = i + 1; };
+                i = 0;
+                while i < s.paths_len { program_dump_assign(a, ids, s.paths[i].body, 0); i = i + 1; };
+                Buf b;
+                buf_init(b);
+                buf_lit(a, b, "# catpp apex pattern v1 agent\n");
+                i = 0;
+                while i < s.defs_len {
+                    i64 nid = program_dump_id(a, ids, s.defs[i].body);
+                    buf_lit(a, b, "{\"record\":\"binding\",\"kind\":\"def\",\"name\":");
+                    buf_json_str(a, b, s.defs[i].name);
+                    buf_lit(a, b, ",\"start\":");
+                    buf_u64(a, b, u64(s.defs[i].span.start));
+                    buf_lit(a, b, ",\"end\":");
+                    buf_u64(a, b, u64(s.defs[i].span.end));
+                    buf_lit(a, b, ",\"node\":");
+                    if nid >= 0 { buf_u64(a, b, u64(nid)); } else { buf_lit(a, b, "-1"); };
+                    buf_lit(a, b, "}\n");
+                    i = i + 1;
+                };
+                i = 0;
+                while i < s.slot_defs_len {
+                    i64 nid = program_dump_id(a, ids, s.slot_defs[i].body);
+                    buf_lit(a, b, "{\"record\":\"binding\",\"kind\":\"slot_def\",\"name\":");
+                    buf_json_str(a, b, s.slot_defs[i].name);
+                    buf_lit(a, b, ",\"start\":");
+                    buf_u64(a, b, u64(s.slot_defs[i].span.start));
+                    buf_lit(a, b, ",\"end\":");
+                    buf_u64(a, b, u64(s.slot_defs[i].span.end));
+                    buf_lit(a, b, ",\"node\":");
+                    if nid >= 0 { buf_u64(a, b, u64(nid)); } else { buf_lit(a, b, "-1"); };
+                    buf_lit(a, b, "}\n");
+                    i = i + 1;
+                };
+                i = 0;
+                while i < s.paths_len {
+                    i64 nid = program_dump_id(a, ids, s.paths[i].body);
+                    buf_lit(a, b, "{\"record\":\"binding\",\"kind\":\"path\",\"id\":");
+                    buf_u64(a, b, u64(s.paths[i].id));
+                    buf_lit(a, b, ",\"start\":");
+                    buf_u64(a, b, u64(s.paths[i].span.start));
+                    buf_lit(a, b, ",\"end\":");
+                    buf_u64(a, b, u64(s.paths[i].span.end));
+                    buf_lit(a, b, ",\"node\":");
+                    if nid >= 0 { buf_u64(a, b, u64(nid)); } else { buf_lit(a, b, "-1"); };
+                    buf_lit(a, b, "}\n");
+                    i = i + 1;
+                };
+                i = 0;
+                while i < s.defs_len { program_dump_node_agent(a, b, ids, s.defs[i].body, -1, 0); i = i + 1; };
+                i = 0;
+                while i < s.slot_defs_len { program_dump_node_agent(a, b, ids, s.slot_defs[i].body, -1, 0); i = i + 1; };
+                i = 0;
+                while i < s.paths_len { program_dump_node_agent(a, b, ids, s.paths[i].body, -1, 0); i = i + 1; };
+                return buf_view(b);
+            };
+
+            pub libAether::v0::str::StrView program_dump(libAether::v0::alloc::Arena& a, ApexProgram& s, bool agent) {
+                if agent { return program_dump_agent(a, s); };
+                return program_dump_human(a, s);
+            };
+        };
+    };
+};

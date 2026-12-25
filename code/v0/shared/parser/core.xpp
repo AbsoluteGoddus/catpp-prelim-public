@@ -1,0 +1,465 @@
+// Catpp v0 shared frontend: recursive-descent parser for the v0 subset.
+// Implicit module of this file: `parser`.
+//
+// Produces an ast::AstUnit (flat node table, ids 1..N in creation order).
+// The parser never stops on the first error: it records a diagnostic, makes
+// an `error` node where useful, and recovers at `;`, `}` or the end of a
+// balanced brace group. Every loop checks that it advanced.
+//
+// Not part of v0 and rejected cleanly (E2006): `class`, `enum class`,
+// `foreach`. Tolerated without a node of their own: `pub`, `comptime`/`lax`
+// prefixes, access labels `public:`/`private:` inside structs.
+
+// Catpp v0 parser split: core.
+pub module parser {
+    @static_root: true;
+
+struct PatCache {
+    bool ok;
+    libAether::v0::apex::ApexContext ctx;
+    libAether::v0::apex::ApexProgram program;
+    libAether::v0::apex::Unit* units;
+    usize units_len;
+    usize unit_base;
+    u64 entry_arrow;
+    u64 entry_fat;
+    u64 entry_scan;
+};
+
+libAether::v0::str::StrView empty_sv() {
+    return libAether::v0::str::StrView { .data = "", .length = 0 };
+};
+libAether::v0::str::StrView pat_pattern_source() {
+    return libAether::v0::str::from_cstr("<$p_lb>: '[' (<$p_lb> | ~'[' && ~']')* ']';\n<$p_lp>: '(' (<$p_lp> | ~'(' && ~')')* ')';\n<$p_id>: <&is_identifier()>;\n<$p_path>: <$p_id> ('::' <$p_id>)*;\n<@arrow>: <$p_lb> <$p_lp> '=>';\n<@fat>: <$p_lp> '=>';\n<@scan>: <$p_path> <$p_lp> ';';");
+};
+pub class Parser {
+        public:
+    source::SourceManager* sm;
+    libAether::v0::alloc::Arena* arena;
+    token::TokenList* tokens;
+    diag::DiagList* diags;
+    ast::AstUnit* unit;
+    usize pos;
+    u32 file;
+    PatCache* pats;
+    libAether::v0::str::StrView* trait_names;
+    usize trait_len;
+    bool use_at_contracts;
+    u32 block_depth;
+    u32 expr_depth;
+        public:
+    u32 finish_from(u32 id, usize start) {
+            using this;
+            this.set_span(id, this.span_between(start, pos));
+            return id;
+        };
+
+    u32 error_recover(c8* msg, usize start) {
+            using this;
+            u32 e = this.error_node(msg);
+            this.skip_to_semi();
+            this.set_span(e, this.span_between(start, pos));
+            return e;
+        };
+
+    u32 add_node(u32 parent, ast::NodeKind k, source::Span sp, libAether::v0::str::StrView text, libAether::v0::str::StrView text2) {
+            using this;
+            u32 id = this.mk_node(k, sp, text, text2);
+            this.add_child(parent, id);
+            return id;
+        };
+
+    token::Token cur() {
+            using this;
+        usize n = tokens->len;
+        if n == 0 {
+            return token::Token {
+                .kind = token::TokenKind::Eof,
+                .span = source::span_make(file, 0, 0),
+                .text = libAether::v0::str::from_cstr(""),
+                .leading = libAether::v0::str::from_cstr(""),
+                .decoded = libAether::v0::str::from_cstr(""),
+                .gen = 0,
+                .gen_macro = source::span_make(0, 0, 0),
+                .gen_emit = source::span_make(0, 0, 0),
+                .gen_call = source::span_make(0, 0, 0)
+            };
+        };
+        if pos >= n { return tokens->items[n - 1]; };
+        return tokens->items[pos];
+    };
+
+    token::Token tok_at(usize off) {
+            using this;
+        usize n = tokens->len;
+        if n == 0 {
+            return token::Token {
+                .kind = token::TokenKind::Eof,
+                .span = source::span_make(file, 0, 0),
+                .text = libAether::v0::str::from_cstr(""),
+                .leading = libAether::v0::str::from_cstr(""),
+                .decoded = libAether::v0::str::from_cstr(""),
+                .gen = 0,
+                .gen_macro = source::span_make(0, 0, 0),
+                .gen_emit = source::span_make(0, 0, 0),
+                .gen_call = source::span_make(0, 0, 0)
+            };
+        };
+        usize i = pos + off;
+        if i >= n { i = n - 1; };
+        return tokens->items[i];
+    };
+
+    token::Token* tok_ptr(usize off) {
+            using this;
+        usize n = tokens->len;
+        if n == 0 { return null; };
+        usize i = pos + off;
+        if i >= n { i = n - 1; };
+        return &tokens->items[i];
+    };
+
+    token::TokenKind kind() {
+            using this;
+        usize n = tokens->len;
+        if n == 0 { return token::TokenKind::Eof; };
+        usize i = pos;
+        if i >= n { i = n - 1; };
+        return tokens->items[i].kind;
+    };
+
+    token::TokenKind kind_at(usize off) {
+            using this;
+        usize n = tokens->len;
+        if n == 0 { return token::TokenKind::Eof; };
+        usize i = pos + off;
+        if i >= n { i = n - 1; };
+        return tokens->items[i].kind;
+    };
+
+    bool is_eof() {
+            using this;
+        return this.kind() == token::TokenKind::Eof;
+    };
+
+    bool is_rbrace() {
+            using this;
+        return this.kind() == token::TokenKind::RBrace;
+    };
+
+    void adv() {
+            using this;
+        if pos + 1 < tokens->len { pos = pos + 1; };
+    };
+
+    bool at_kw(c8* s) {
+            using this;
+        usize n = tokens->len;
+        if n == 0 { return false; };
+        usize i = pos;
+        if i >= n { i = n - 1; };
+        token::Token* t = &tokens->items[i];
+        if t->kind != token::TokenKind::Ident { return false; };
+        return text::sv_eq_cstr(t->text, s);
+    };
+
+    bool kw_at(usize off, c8* s) {
+            using this;
+        usize n = tokens->len;
+        if n == 0 { return false; };
+        usize i = pos + off;
+        if i >= n { i = n - 1; };
+        token::Token* t = &tokens->items[i];
+        if t->kind != token::TokenKind::Ident { return false; };
+        return text::sv_eq_cstr(t->text, s);
+    };
+
+    bool eat(token::TokenKind k) {
+            using this;
+        if this.kind() == k {
+            this.adv();
+            return true;
+        };
+        return false;
+    };
+
+    bool eat_kw(c8* s) {
+            using this;
+        if this.at_kw(s) {
+            this.adv();
+            return true;
+        };
+        return false;
+    };
+
+    source::Span span_between(usize start_tok, usize end_tok) {
+            using this;
+        usize n = tokens->len;
+        if n == 0 { return source::span_make(file, 0, 0); };
+        usize s = start_tok;
+        if s >= n { s = n - 1; };
+        usize e = end_tok;
+        if e > n { e = n; };
+        if e <= s {
+            source::Span sp = tokens->items[s].span;
+            return source::span_make(file, sp.start, sp.start);
+        };
+        source::Span first = tokens->items[s].span;
+        source::Span last = tokens->items[e - 1].span;
+        return source::span_make(file, first.start, last.end);
+    };
+
+    libAether::v0::str::StrView text_between(usize start_tok, usize end_tok) {
+            using this;
+        usize n = tokens->len;
+        if n == 0 { return libAether::v0::str::from_cstr(""); };
+        usize s = start_tok;
+        if s >= n { s = n - 1; };
+        usize e = end_tok;
+        if e > n { e = n; };
+        if e <= s { return libAether::v0::str::from_cstr(""); };
+        u32 a = tokens->items[s].span.start;
+        u32 b = tokens->items[e - 1].span.end;
+        return source::sm_slice(source::sm_text(*sm, file), a, b);
+    };
+
+    void err_here(u32 code, libAether::v0::str::StrView msg, libAether::v0::str::StrView help) {
+            using this;
+        diag::diag_error(*diags, *arena, code, this.cur().span, msg, help);
+    };
+
+    void err_msg(u32 code, c8* msg, c8* help) {
+            using this;
+        this.err_here(code, libAether::v0::str::from_cstr(msg), libAether::v0::str::from_cstr(help));
+    };
+
+    void err_expected(u32 code, c8* expected, c8* help) {
+            using this;
+        text::TextBuf b;
+        text::tb_init(b);
+        text::tb_str(*arena, b, "expected ");
+        // `expected` is either plain words ("a type") or already quoted ("`;`").
+        let has_bt = false;
+        for (usize ei = 0; ei < libAether::v0::str::cstr_len(expected); ei = ei + 1) {
+            if u8(expected[ei]) == 96 { has_bt = true; };
+        };
+        if !has_bt { text::tb_putc(*arena, b, '`'); };
+        text::tb_str(*arena, b, expected);
+        if !has_bt { text::tb_putc(*arena, b, '`'); };
+        text::tb_str(*arena, b, ", found ");
+        tb_found_desc(b, *arena, this.cur());
+        this.err_here(code, text::tb_view(b), libAether::v0::str::from_cstr(help));
+    };
+
+    void skip_to_semi() {
+            using this;
+        let depth = 0;
+        while true {
+            token::TokenKind k = this.kind();
+            if k == token::TokenKind::Eof { return; };
+            if k == token::TokenKind::Semi && depth == 0 {
+                this.adv();
+                return;
+            };
+            if k == token::TokenKind::RBrace && depth == 0 { return; };
+            if k == token::TokenKind::LBrace || k == token::TokenKind::LParen || k == token::TokenKind::LBracket {
+                depth = depth + 1;
+                this.adv();
+            } else if k == token::TokenKind::RBrace || k == token::TokenKind::RParen || k == token::TokenKind::RBracket {
+                if depth == 0 { return; };
+                depth = depth - 1;
+                this.adv();
+            } else {
+                this.adv();
+            };
+        };
+    };
+
+    void skip_braces() {
+            using this;
+        if this.kind() != token::TokenKind::LBrace { return; };
+        let depth = 0;
+        while true {
+            token::TokenKind k = this.kind();
+            if k == token::TokenKind::Eof { return; };
+            this.adv();
+            if k == token::TokenKind::LBrace { depth = depth + 1; };
+            if k == token::TokenKind::RBrace {
+                depth = depth - 1;
+                if depth <= 0 { return; };
+            };
+        };
+    };
+
+    void skip_parens() {
+            using this;
+        if this.kind() != token::TokenKind::LParen { return; };
+        let depth = 0;
+        while true {
+            token::TokenKind k = this.kind();
+            if k == token::TokenKind::Eof { return; };
+            this.adv();
+            if k == token::TokenKind::LParen { depth = depth + 1; };
+            if k == token::TokenKind::RParen {
+                depth = depth - 1;
+                if depth <= 0 { return; };
+            };
+        };
+    };
+
+    u32 mk_node(ast::NodeKind k, source::Span sp, libAether::v0::str::StrView text, libAether::v0::str::StrView text2) {
+            using this;
+        return ast::ast_new(*unit, *arena, k, sp, text, text2);
+    };
+
+    void set_span(u32 id, source::Span sp) {
+            using this;
+        ast::AstNode* n = ast::ast_get(*unit, id);
+        if n != null { n->span = sp; };
+    };
+
+    void add_child(u32 parent, u32 child) {
+            using this;
+        ast::ast_append(*unit, parent, child);
+    };
+
+    source::Span node_span(u32 id) {
+            using this;
+        ast::AstNode* n = ast::ast_get(*unit, id);
+        if n == null { return source::span_make(file, 0, 0); };
+        return n->span;
+    };
+
+    void set_payload(u32 id, u64 v) {
+            using this;
+        ast::AstNode* n = ast::ast_get(*unit, id);
+        if n != null { n->payload = v; };
+    };
+
+    u32 error_node(c8* msg) {
+            using this;
+        token::Token t = this.cur();
+        return this.mk_node(ast::NodeKind::Error, t.span, libAether::v0::str::from_cstr(msg), empty_sv());
+    };
+
+    PatCache* pat_cache() {
+            using this;
+        if pats != null { return pats; };
+        PatCache* c = libAether::v0::alloc::arena_alloc_type<PatCache>(*arena, 1);
+        if c == null { return null; };
+        c->ok = false;
+        c->units = null;
+        c->units_len = 0;
+        c->unit_base = 0;
+        c->entry_arrow = 0;
+        c->entry_fat = 0;
+        c->entry_scan = 0;
+        if tokens->len > 0 && tokens->items[0].kind == token::TokenKind::Bof { c->unit_base = 1; };
+        usize nvis = 0;
+        usize ti = 0;
+        while ti < tokens->len {
+            token::TokenKind k = tokens->items[ti].kind;
+            if k != token::TokenKind::Bof && k != token::TokenKind::Eof { nvis = nvis + 1; };
+            ti = ti + 1;
+        };
+        if nvis > 0 {
+            libAether::v0::apex::Unit* arr = libAether::v0::alloc::arena_alloc_type<libAether::v0::apex::Unit>(*arena, nvis);
+            if arr == null { return null; };
+            usize u = 0;
+            ti = 0;
+            while ti < tokens->len {
+                token::Token t = tokens->items[ti];
+                if t.kind != token::TokenKind::Bof && t.kind != token::TokenKind::Eof {
+                    arr[u] = apex_host::token_unit_of(t);
+                    u = u + 1;
+                };
+                ti = ti + 1;
+            };
+            c->units = arr;
+            c->units_len = nvis;
+        };
+        c->ctx = apex_host::host_ctx(*arena);
+        libAether::v0::apex::ApexProgram program;
+        if libAether::v0::apex::compile_source(*arena, c->ctx, pat_pattern_source(), program) {
+            c->program = program;
+            c->ok = program.ok;
+        } else {
+            c->program = program;
+            c->ok = false;
+        };
+        if c->ok {
+            libAether::v0::apex::ApexPath* pa = libAether::v0::apex::find_path_name(c->program, libAether::v0::str::from_cstr("arrow"));
+            libAether::v0::apex::ApexPath* pf = libAether::v0::apex::find_path_name(c->program, libAether::v0::str::from_cstr("fat"));
+            libAether::v0::apex::ApexPath* ps = libAether::v0::apex::find_path_name(c->program, libAether::v0::str::from_cstr("scan"));
+            if pa != null { c->entry_arrow = pa->id; } else { c->ok = false; };
+            if pf != null { c->entry_fat = pf->id; } else { c->ok = false; };
+            if ps != null { c->entry_scan = ps->id; } else { c->ok = false; };
+        };
+        pats = c;
+        return c;
+    };
+
+    bool pat_match(u64 path, usize& end_tok) {
+            using this;
+        PatCache* c = this.pat_cache();
+        if c == null || !c->ok { return false; };
+        if pos < c->unit_base { return false; };
+        usize start = pos - c->unit_base;
+        if start >= c->units_len { return false; };
+        let pid = path;
+        if path == 1 { pid = c->entry_arrow; }
+        else if path == 2 { pid = c->entry_fat; }
+        else if path == 3 { pid = c->entry_scan; };
+        libAether::v0::apex::MatchResult r = libAether::v0::apex::match_units_path_at(*arena, c->ctx, c->program, pid, c->units, c->units_len, start);
+        if r.found_path && r.finished {
+            end_tok = r.end + c->unit_base;
+            return true;
+        };
+        return false;
+    };
+
+};
+
+// ---------------------------------------------------------------- token helpers
+
+// `s` is always a language keyword, so the token check is a plain text compare.
+
+// Span from token `start_tok` up to (not including) token `end_tok`.
+
+// Raw source text of tokens [start_tok, end_tok).
+
+// ---------------------------------------------------------------- diagnostics
+
+void tb_found_desc(text::TextBuf& b, libAether::v0::alloc::Arena& a, token::Token t) {
+    if t.kind == token::TokenKind::Eof { text::tb_str(a, b, "end of file"); return; };
+    if t.kind == token::TokenKind::String { text::tb_str(a, b, "string literal"); return; };
+    if t.kind == token::TokenKind::Char { text::tb_str(a, b, "char literal"); return; };
+    if t.kind == token::TokenKind::Int { text::tb_str(a, b, "integer"); return; };
+    if t.kind == token::TokenKind::Float { text::tb_str(a, b, "float"); return; };
+    if t.kind == token::TokenKind::Error { text::tb_str(a, b, "invalid token"); return; };
+    text::tb_putc(a, b, '`');
+    text::tb_view_add(a, b, t.text);
+    text::tb_putc(a, b, '`');
+};
+
+// "expected `X`, found Y"
+
+// ---------------------------------------------------------------- recovery
+
+// Skips tokens until a `;` at depth 0 (consumed), or a `}` at depth 0
+// (not consumed), or end of file. Balanced brace/paren/bracket groups skip whole.
+
+// Assumes the cursor is on `{`; consumes the whole balanced brace group.
+
+// Consumes a balanced `( ... )` group starting at `(`.
+
+// ---------------------------------------------------------------- node helpers
+
+// Error node covering the current token, with a message.
+
+// AST setup helpers generated from one scoped emit macro so the repeated
+// span/append/recovery setup stays in one place.
+
+// ---------------------------------------------------------------- token-unit patterns
+
+};

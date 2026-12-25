@@ -1,0 +1,589 @@
+// APEX public API entry points in libAether::APEX.
+pub module libAether {
+    @static_root: true;
+
+    pub module APEX {
+        pub extern("C") {
+            i32 catpp_var_kind(u64 id);
+            void catpp_apex_register_user_axioms(void* arena, void* ctx);
+        };
+
+        c8* copy_cstr(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView s) {
+            u8* raw = libAether::v0::alloc::arena_alloc_bytes(a, s.length + 1, 1);
+            if raw == null { return null; };
+            usize i = 0;
+            while i < s.length {
+                raw[i] = u8(s.data[i]);
+                i = i + 1;
+            };
+            raw[s.length] = 0;
+            return (c8*)raw;
+        };
+
+        c8* copy_piece(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView s) {
+            return copy_cstr(a, s);
+        };
+
+        // ---------------------------------------------------------------- axiom text helpers
+        // Optional helpers for user axiom_read/axiom_write methods. They work
+        // in generated C and in the interpreter.
+        pub c8* text_copy(libAether::v0::str::StrView s) {
+            u8* raw = libAether::v0::alloc::catpp_alloc_zero(s.length + 1, 1);
+            if raw == null { return null; };
+            usize i = 0;
+            while i < s.length {
+                raw[i] = u8(s.data[i]);
+                i = i + 1;
+            };
+            raw[s.length] = 0;
+            return (c8*)raw;
+        };
+
+        pub c8* text_number(i64 x) {
+            u8* buf = libAether::v0::alloc::catpp_alloc_zero(32, 1);
+            if buf == null { return null; };
+            usize pos = 32;
+            let neg = false;
+            u64 ux = u64(x);
+            if x < 0 { neg = true; ux = u64(0) - ux; };
+            if ux == 0 {
+                pos = pos - 1;
+                buf[pos] = 48;
+            } else {
+                while ux > 0 {
+                    pos = pos - 1;
+                    buf[pos] = u8(48 + (ux % 10));
+                    ux = ux / 10;
+                };
+            };
+            if neg {
+                pos = pos - 1;
+                buf[pos] = 45;
+            };
+            usize len = 32 - pos;
+            u8* out = libAether::v0::alloc::catpp_alloc_zero(len + 1, 1);
+            if out == null { return null; };
+            usize i = 0;
+            while i < len {
+                out[i] = buf[pos + i];
+                i = i + 1;
+            };
+            out[len] = 0;
+            return (c8*)out;
+        };
+
+        pub c8* text_join(c8* a, c8* b) {
+            if a == null { a = ""; };
+            if b == null { b = ""; };
+            usize la = libAether::v0::str::cstr_len(a);
+            usize lb = libAether::v0::str::cstr_len(b);
+            u8* out = libAether::v0::alloc::catpp_alloc_zero(la + lb + 1, 1);
+            if out == null { return null; };
+            usize i = 0;
+            while i < la {
+                out[i] = u8(a[i]);
+                i = i + 1;
+            };
+            i = 0;
+            while i < lb {
+                out[la + i] = u8(b[i]);
+                i = i + 1;
+            };
+            out[la + lb] = 0;
+            return (c8*)out;
+        };
+
+        // ---------------------------------------------------------------- error helpers
+        apex::Error err_invalid(c8* detail) {
+            return apex::Error::InvalidArgument { .detail = detail };
+        };
+
+        apex::Error err_compile(u32 code, c8* message) {
+            return apex::Error::CompileError { .code = code, .message = message };
+        };
+
+        bool compile_no_path(libAether::v0::apex::ApexProgram& prog) {
+            return prog.err.code == libAether::v0::apex::ApexCode::NoPath;
+        };
+
+        apex::Error err_no_entry(c8* entry) {
+            return apex::Error::NoEntry { .entry = entry };
+        };
+
+        apex::Error err_unfinished() {
+            return apex::Error::Unfinished;
+        };
+
+        apex::Error err_missing_slot(c8* name) {
+            return apex::Error::MissingSlot { .missing = name };
+        };
+
+        apex::Error err_slot_typo(c8* name) {
+            return apex::Error::SlotTypo { .typo = name };
+        };
+
+        apex::Error err_no_choice() {
+            return apex::Error::NoChoice;
+        };
+
+        // ---------------------------------------------------------------- list / text helpers
+        // Splits a comma-joined list slot raw value into a c8* array of all
+        // items. The array storage comes from the arena for the match.
+        c8*[] split_list(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView raw) {
+            usize n = 1;
+            usize count_i = 0;
+            while count_i < raw.length {
+                if u8(raw.data[count_i]) == 44 { n = n + 1; };
+                count_i = count_i + 1;
+            };
+            c8** items = libAether::v0::alloc::arena_alloc_ptr_array<c8>(a, n);
+            if items == null {
+                c8*[] none;
+                return none;
+            };
+            usize start = 0;
+            usize i = 0;
+            usize k = 0;
+            while i <= raw.length {
+                if i == raw.length || u8(raw.data[i]) == 44 {
+                    if k < n {
+                        items[k] = copy_piece(a, libAether::v0::str::slice(raw, start, i));
+                        k = k + 1;
+                    };
+                    start = i + 1;
+                };
+                i = i + 1;
+            };
+            c8*[] out;
+            out.data = items;
+            out.length = n;
+            return out;
+        };
+
+        c8* int_to_cstr(libAether::v0::alloc::Arena& a, i64 x) {
+            u8* buf = libAether::v0::alloc::arena_alloc_bytes(a, 24, 1);
+            if buf == null { return null; };
+            usize pos = 24;
+            let neg = false;
+            u64 ux = u64(x);
+            if x < 0 { neg = true; ux = u64(0) - ux; };
+            if ux == 0 {
+                pos = pos - 1;
+                buf[pos] = 48;
+            } else {
+                while ux > 0 {
+                    pos = pos - 1;
+                    buf[pos] = u8(48 + (ux % 10));
+                    ux = ux / 10;
+                };
+            };
+            if neg {
+                pos = pos - 1;
+                buf[pos] = 45;
+            };
+            usize len = 24 - pos;
+            c8* out = (c8*)libAether::v0::alloc::arena_alloc_bytes(a, len + 1, 1);
+            if out == null { return null; };
+            usize i = 0;
+            while i < len {
+                out[i] = c8(buf[pos + i]);
+                i = i + 1;
+            };
+            out[len] = 0;
+            return out;
+        };
+
+        c8* var_as_cstr(libAether::v0::alloc::Arena& a, libAether::TL::Var& v) {
+            let rs = v.as<c8*>();
+            switch (rs) {
+                libAether::v0::alloc::Result<c8*, libAether::TL::VarError>::Success: { return rs.val; };
+                libAether::v0::alloc::Result<c8*, libAether::TL::VarError>::Error: { };
+            };
+            let ri = v.as<i64>();
+            switch (ri) {
+                libAether::v0::alloc::Result<i64, libAether::TL::VarError>::Success: { return int_to_cstr(a, ri.val); };
+                libAether::v0::alloc::Result<i64, libAether::TL::VarError>::Error: { };
+            };
+            let rb = v.as<bool>();
+            switch (rb) {
+                libAether::v0::alloc::Result<bool, libAether::TL::VarError>::Success: {
+                    if rb.val { return "true"; };
+                    return "false";
+                };
+                libAether::v0::alloc::Result<bool, libAether::TL::VarError>::Error: { };
+            };
+            let ra = v.as<c8*[]>();
+            switch (ra) {
+                libAether::v0::alloc::Result<c8*[], libAether::TL::VarError>::Success: {
+                    usize total = 0;
+                    usize ai = 0;
+                    while ai < ra.val.length {
+                        if ai > 0 { total = total + 1; };
+                        total = total + libAether::v0::str::cstr_len(ra.val.data[ai]);
+                        ai = ai + 1;
+                    };
+                    u8* joined = libAether::v0::alloc::arena_alloc_bytes(a, total + 1, 1);
+                    if joined == null { return ""; };
+                    usize pos = 0;
+                    ai = 0;
+                    while ai < ra.val.length {
+                        if ai > 0 { joined[pos] = 44; pos = pos + 1; };
+                        c8* item = ra.val.data[ai];
+                        usize ii = 0;
+                        while item[ii] != 0 {
+                            joined[pos] = u8(item[ii]);
+                            pos = pos + 1;
+                            ii = ii + 1;
+                        };
+                        ai = ai + 1;
+                    };
+                    joined[pos] = 0;
+                    return (c8*)joined;
+                };
+                libAether::v0::alloc::Result<c8*[], libAether::TL::VarError>::Error: { };
+            };
+            return libAether::v0::str::from_cstr("").data;
+        };
+
+        bool var_key_present(libAether::TL::Var& values, c8* key) {
+            libAether::TL::Var vv = values[key];
+            if vv.id == 0 { return false; };
+            if catpp_var_kind(vv.id) == 7 { return false; };
+            return true;
+        };
+
+        void append_bytes(libAether::v0::alloc::Arena& a, u8** outpp, usize& cap, usize& out_len, libAether::v0::str::StrView s) {
+            if out_len + s.length + 1 > cap {
+                usize ncap = cap * 2;
+                if ncap < out_len + s.length + 2 { ncap = out_len + s.length + 2; };
+                u8* no = libAether::v0::alloc::arena_alloc_bytes(a, ncap, 1);
+                if no == null { return; };
+                usize oi = 0;
+                while oi < out_len {
+                    no[oi] = outpp[0][oi];
+                    oi = oi + 1;
+                };
+                outpp[0] = no;
+                cap = ncap;
+            };
+            u8* out = outpp[0];
+            usize i = 0;
+            while i < s.length {
+                out[out_len] = u8(s.data[i]);
+                out_len = out_len + 1;
+                i = i + 1;
+            };
+        };
+
+        // ---------------------------------------------------------------- match
+        libAether::v0::apex::ApexContext build_context(libAether::v0::alloc::Arena& a) {
+            libAether::v0::apex::ApexContext ctx = libAether::v0::apex::ctx_default();
+            catpp_apex_register_user_axioms(&a, &ctx);
+            return ctx;
+        };
+
+        libAether::v0::alloc::Result<apex::Match, apex::Error> match_impl<T: type>(c8* entry, apex::Conf<T>* conf, T data, bool unnamed) {
+            libAether::TL::Var vars = libAether::TL::Var::table();
+            apex::Match m = apex::Match {
+                .finished = false,
+                .end = 0,
+                .vars = vars,
+                .input = libAether::v0::str::StrView { .data = "", .length = 0 },
+                .slot_starts = null,
+                .slot_ends = null,
+                .slot_names = null,
+                .slot_lists = null,
+                .slot_n = 0,
+                .entry_id = 0
+            };
+            if conf == null {
+                return libAether::v0::alloc::Result<apex::Match, apex::Error>::Error { .err = err_invalid("conf") };
+            };
+            if !unnamed && entry == null {
+                return libAether::v0::alloc::Result<apex::Match, apex::Error>::Error { .err = err_invalid("entry") };
+            };
+            if data == null {
+                return libAether::v0::alloc::Result<apex::Match, apex::Error>::Error { .err = err_invalid("data") };
+            };
+            libAether::v0::alloc::Arena a = libAether::v0::alloc::arena_new();
+            libAether::v0::apex::ApexContext ctx = build_context(a);
+            libAether::v0::apex::ApexProgram prog;
+            c8* text = (c8*)data;
+            libAether::v0::str::StrView src = libAether::v0::str::from_cstr(conf->source);
+            if !libAether::v0::apex::compile_source(a, ctx, src, prog) {
+                if compile_no_path(prog) {
+                    c8* en = entry;
+                    if unnamed { en = ""; };
+                    return libAether::v0::alloc::Result<apex::Match, apex::Error>::Error { .err = err_no_entry(en) };
+                };
+                c8* msg = copy_cstr(a, prog.err.message);
+                return libAether::v0::alloc::Result<apex::Match, apex::Error>::Error { .err = err_compile(prog.err.code, msg) };
+            };
+            libAether::v0::apex::ApexPath* path = null;
+            if unnamed {
+                path = libAether::v0::apex::find_path_unnamed(prog);
+            } else {
+                libAether::v0::str::StrView ename = libAether::v0::str::from_cstr(entry);
+                path = libAether::v0::apex::find_path_name(prog, ename);
+            };
+            if path == null {
+                c8* en = entry;
+                if unnamed { en = ""; };
+                return libAether::v0::alloc::Result<apex::Match, apex::Error>::Error { .err = err_no_entry(en) };
+            };
+            libAether::v0::str::StrView input = libAether::v0::str::from_cstr(text);
+            libAether::v0::apex::MatchResult mr = libAether::v0::apex::match_path(a, ctx, prog, path->id, input);
+            m.finished = mr.finished;
+            m.end = mr.end;
+            m.entry_id = path->id;
+            m.input = input;
+            if mr.slots_len > 0 {
+                m.slot_starts = libAether::v0::alloc::arena_alloc_type<usize>(a, mr.slots_len);
+                m.slot_ends = libAether::v0::alloc::arena_alloc_type<usize>(a, mr.slots_len);
+                m.slot_names = libAether::v0::alloc::arena_alloc_type<c8*>(a, mr.slots_len);
+                m.slot_lists = libAether::v0::alloc::arena_alloc_type<bool>(a, mr.slots_len);
+                if m.slot_starts != null && m.slot_ends != null && m.slot_names != null && m.slot_lists != null {
+                    usize si = 0;
+                    while si < mr.slots_len {
+                        libAether::v0::apex::SlotValue sv = mr.slots[si];
+                        c8* key = copy_cstr(a, sv.name);
+                        bool is_list = libAether::v0::apex::node_has_list_slot(path->body, sv.name);
+                        m.slot_starts[si] = sv.value.start;
+                        m.slot_ends[si] = sv.value.end;
+                        m.slot_names[si] = key;
+                        m.slot_lists[si] = is_list;
+                        if is_list {
+                            c8*[] arr = split_list(a, sv.raw);
+                            libAether::TL::Var lv = arr;
+                            vars[key] = lv;
+                        } else if sv.value.tag == libAether::v0::apex::ValueTag::Int {
+                            i64 iv = sv.value.i;
+                            libAether::TL::Var ivv = iv;
+                            vars[key] = ivv;
+                        } else if sv.value.tag == libAether::v0::apex::ValueTag::Float {
+                            f64 fv = sv.value.f;
+                            libAether::TL::Var fvv = fv;
+                            vars[key] = fvv;
+                        } else if sv.value.tag == libAether::v0::apex::ValueTag::Bool {
+                            bool bv = sv.value.b;
+                            libAether::TL::Var bvv = bv;
+                            vars[key] = bvv;
+                        } else if sv.value.tag == libAether::v0::apex::ValueTag::Var {
+                            libAether::TL::Var cv;
+                            cv.id = sv.value.var;
+                            vars[key] = cv;
+                        } else {
+                            c8* svv = copy_cstr(a, sv.raw);
+                            libAether::TL::Var svvar = svv;
+                            vars[key] = svvar;
+                        };
+                        si = si + 1;
+                    };
+                    m.slot_n = mr.slots_len;
+                };
+            };
+            m.vars = vars;
+            return libAether::v0::alloc::Result<apex::Match, apex::Error>::Success { .val = m };
+        };
+
+        pub libAether::v0::alloc::Result<apex::Match, apex::Error> match<T: type>(c8* entry, apex::Conf<T>* conf, T data) {
+            return match_impl<T>(entry, conf, data, false);
+        };
+
+        pub libAether::v0::alloc::Result<apex::Match, apex::Error> match<T: type>(c8* entry, apex::Conf<T>* conf, T data, bool unnamed) {
+            return match_impl<T>(entry, conf, data, unnamed);
+        };
+
+        // ---------------------------------------------------------------- substitute
+        pub libAether::v0::alloc::Result<T, apex::Error> substitute<T: type>(apex::Conf<T>* conf, apex::Match& res) {
+            if conf == null {
+                return libAether::v0::alloc::Result<T, apex::Error>::Error { .err = err_invalid("conf") };
+            };
+            if !res.finished {
+                return libAether::v0::alloc::Result<T, apex::Error>::Error { .err = err_unfinished() };
+            };
+            libAether::v0::alloc::Arena a = libAether::v0::alloc::arena_new();
+            libAether::v0::apex::ApexContext ctx = build_context(a);
+            libAether::v0::apex::ApexProgram prog;
+            libAether::v0::str::StrView src = libAether::v0::str::from_cstr(conf->source);
+            if !libAether::v0::apex::compile_source(a, ctx, src, prog) {
+                if compile_no_path(prog) {
+                    return libAether::v0::alloc::Result<T, apex::Error>::Error { .err = err_no_entry("") };
+                };
+                c8* msg = copy_cstr(a, prog.err.message);
+                return libAether::v0::alloc::Result<T, apex::Error>::Error { .err = err_compile(prog.err.code, msg) };
+            };
+            libAether::v0::apex::ApexPath* path = libAether::v0::apex::find_path(prog, res.entry_id);
+            usize cap = res.input.length + 1024;
+            u8* out = libAether::v0::alloc::arena_alloc_bytes(a, cap + 1, 1);
+            if out == null {
+                return libAether::v0::alloc::Result<T, apex::Error>::Error { .err = err_invalid("memory") };
+            };
+            usize* order = libAether::v0::alloc::arena_alloc_type<usize>(a, res.slot_n + 1);
+            usize k = 0;
+            while k < res.slot_n {
+                order[k] = k;
+                k = k + 1;
+            };
+            // Sort slot indices by start offset.
+            usize i = 1;
+            while i < res.slot_n {
+                usize key = order[i];
+                i64 j = i64(i) - 1;
+                while j >= 0 && res.slot_starts[order[usize(j)]] > res.slot_starts[key] {
+                    order[usize(j + 1)] = order[usize(j)];
+                    j = j - 1;
+                };
+                order[usize(j + 1)] = key;
+                i = i + 1;
+            };
+            usize out_len = 0;
+            usize src_pos = 0;
+            usize oi = 0;
+            while oi < res.slot_n {
+                usize idx = order[oi];
+                usize s = res.slot_starts[idx];
+                usize e = res.slot_ends[idx];
+                if s > res.input.length { s = res.input.length; };
+                if e > res.input.length { e = res.input.length; };
+                if s < src_pos { s = src_pos; };
+                if src_pos < s {
+                    libAether::v0::str::StrView lit = libAether::v0::str::slice(res.input, src_pos, s);
+                    append_bytes(a, &out, cap, out_len, lit);
+                    src_pos = s;
+                };
+                c8* skey = res.slot_names[idx];
+                if !var_key_present(res.vars, skey) {
+                    return libAether::v0::alloc::Result<T, apex::Error>::Error { .err = err_slot_typo(skey) };
+                };
+                libAether::TL::Var vv = res.vars[skey];
+                libAether::v0::str::StrView repl;
+                libAether::v0::apex::ApexNode* sn = null;
+                if path != null { sn = libAether::v0::apex::find_slot_node(path->body, libAether::v0::str::from_cstr(skey)); };
+                if sn != null && sn->is_custom {
+                    libAether::v0::apex::CustomAxiom* cp = libAether::v0::apex::ctx_find_axiom(ctx, sn->text2);
+                    if cp == null {
+                        return libAether::v0::alloc::Result<T, apex::Error>::Error { .err = err_invalid("axiom") };
+                    };
+                    libAether::v0::apex::CustomAxiom ca = *cp;
+                    libAether::v0::str::StrView ws;
+                    if !ca.write(&a, ca.user, vv.id, &ws) || ws.data == null {
+                        return libAether::v0::alloc::Result<T, apex::Error>::Error { .err = err_invalid("axiom_write") };
+                    };
+                    repl = ws;
+                } else {
+                    c8* rp = var_as_cstr(a, vv);
+                    repl = libAether::v0::str::from_cstr(rp);
+                };
+                append_bytes(a, &out, cap, out_len, repl);
+                if e > src_pos { src_pos = e; };
+                oi = oi + 1;
+            };
+            if src_pos < res.input.length {
+                libAether::v0::str::StrView tail = libAether::v0::str::slice(res.input, src_pos, res.input.length);
+                append_bytes(a, &out, cap, out_len, tail);
+            };
+            if out_len >= cap { append_bytes(a, &out, cap, out_len, libAether::v0::str::StrView { .data = "", .length = 0 }); };
+            out[out_len] = 0;
+            return libAether::v0::alloc::Result<T, apex::Error>::Success { .val = out };
+        };
+
+        // ---------------------------------------------------------------- format
+        // Return codes: 0 ok, 1 missing slot, 2 no matching branch, 3 bad axiom.
+        u32 format_node(libAether::v0::alloc::Arena& a, libAether::v0::apex::ApexContext& ctx,
+            libAether::v0::apex::ApexNode* n, libAether::TL::Var& values, u8** outpp, usize& cap,
+            usize& out_len, libAether::v0::str::StrView* missing) {
+            if n == null { return 2; };
+            if n->kind == libAether::v0::apex::ApexNodeKind::Literal {
+                append_bytes(a, outpp, cap, out_len, n->text);
+                return 0;
+            };
+            if n->kind == libAether::v0::apex::ApexNodeKind::Slot {
+                c8* key = copy_cstr(a, n->text);
+                if !var_key_present(values, key) {
+                    if missing != null { *missing = n->text; };
+                    return 1;
+                };
+                libAether::TL::Var vv = values[key];
+                if n->is_custom {
+                    libAether::v0::apex::CustomAxiom* cp = libAether::v0::apex::ctx_find_axiom(ctx, n->text2);
+                    if cp == null { return 3; };
+                    libAether::v0::apex::CustomAxiom ca = *cp;
+                    libAether::v0::str::StrView ws;
+                    if !ca.write(&a, ca.user, vv.id, &ws) || ws.data == null { return 3; };
+                    append_bytes(a, outpp, cap, out_len, ws);
+                    return 0;
+                };
+                c8* repl = var_as_cstr(a, vv);
+                append_bytes(a, outpp, cap, out_len, libAether::v0::str::from_cstr(repl));
+                return 0;
+            };
+            if n->kind == libAether::v0::apex::ApexNodeKind::Sequence {
+                usize i = 0;
+                while i < n->nkids {
+                    u32 r = format_node(a, ctx, n->kids[i], values, outpp, cap, out_len, missing);
+                    if r != 0 { return r; };
+                    i = i + 1;
+                };
+                return 0;
+            };
+            if n->kind == libAether::v0::apex::ApexNodeKind::Alt {
+                if n->nkids == 0 { return 2; };
+                if n->nkids == 1 {
+                    return format_node(a, ctx, n->kids[0], values, outpp, cap, out_len, missing);
+                };
+                usize i = 0;
+                while i < n->nkids {
+                    usize saved = out_len;
+                    libAether::v0::str::StrView miss = libAether::v0::str::StrView { .data = null, .length = 0 };
+                    u32 r = format_node(a, ctx, n->kids[i], values, outpp, cap, out_len, &miss);
+                    if r == 0 { return 0; };
+                    if r == 3 { return 3; };
+                    out_len = saved;
+                    i = i + 1;
+                };
+                return 2;
+            };
+            return 2;
+        };
+
+        pub libAether::v0::alloc::Result<T, apex::Error> format<T: type>(apex::Conf<T>* conf, libAether::TL::Var& values) {
+            libAether::v0::alloc::Arena a = libAether::v0::alloc::arena_new();
+            if conf == null {
+                return libAether::v0::alloc::Result<T, apex::Error>::Error { .err = err_invalid("conf") };
+            };
+            libAether::v0::apex::ApexContext ctx = build_context(a);
+            libAether::v0::apex::ApexProgram prog;
+            libAether::v0::str::StrView src = libAether::v0::str::from_cstr(conf->source);
+            if !libAether::v0::apex::compile_source(a, ctx, src, prog) {
+                if compile_no_path(prog) {
+                    return libAether::v0::alloc::Result<T, apex::Error>::Error { .err = err_no_entry("") };
+                };
+                c8* msg = copy_cstr(a, prog.err.message);
+                return libAether::v0::alloc::Result<T, apex::Error>::Error { .err = err_compile(prog.err.code, msg) };
+            };
+            if prog.paths_len == 0 {
+                return libAether::v0::alloc::Result<T, apex::Error>::Error { .err = err_no_entry("") };
+            };
+            usize cap = 4096;
+            u8* out = libAether::v0::alloc::arena_alloc_bytes(a, cap + 1, 1);
+            if out == null {
+                return libAether::v0::alloc::Result<T, apex::Error>::Error { .err = err_invalid("memory") };
+            };
+            usize out_len = 0;
+            libAether::v0::str::StrView missing = libAether::v0::str::StrView { .data = null, .length = 0 };
+            u32 rc = format_node(a, ctx, prog.paths[0].body, values, &out, cap, out_len, &missing);
+            if rc == 1 {
+                return libAether::v0::alloc::Result<T, apex::Error>::Error { .err = err_missing_slot(copy_cstr(a, missing)) };
+            };
+            if rc == 3 {
+                return libAether::v0::alloc::Result<T, apex::Error>::Error { .err = err_invalid("axiom_write") };
+            };
+            if rc != 0 {
+                return libAether::v0::alloc::Result<T, apex::Error>::Error { .err = err_no_choice() };
+            };
+            out[out_len] = 0;
+            return libAether::v0::alloc::Result<T, apex::Error>::Success { .val = out };
+        };
+    };
+};

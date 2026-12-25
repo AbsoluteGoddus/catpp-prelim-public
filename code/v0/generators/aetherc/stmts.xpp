@@ -1,0 +1,962 @@
+// Catpp v0 aetherc split: stmts.
+pub module aetherc {
+    @static_root: true;
+
+// ---------------------------------------------------------------- statements
+
+// True when the branch node is a return, or a block with a top-level return.
+bool branch_returns(Generator* g, u32 id) {
+    ast::AstNode* n = ast::ast_get(*g->unit, id);
+    if n == null { return false; };
+    if n->kind == ast::NodeKind::Return { return true; };
+    if n->kind == ast::NodeKind::Block {
+        u32 ch = n->first_child;
+        while ch != 0 {
+            ast::AstNode* c = ast::ast_get(*g->unit, ch);
+            if c == null { break; };
+            if c->kind == ast::NodeKind::Return { return true; };
+            ch = c->next_sibling;
+        };
+    };
+    return false;
+};
+
+u32 find_ctor(Generator* g, Env* e, u32 owner_idx, u32 argc, u32 first_arg) {
+    if owner_idx == 0 { return 0; };
+    i32 best = -1;
+    u32 best_idx = 0;
+    u32 fallback = 0;
+    if g->idx_tables != null && !g->idx_disabled {
+        idx_sync(g);
+        if !g->idx_disabled {
+            u32* hits = libAether::v0::alloc::arena_alloc_type<u32>(*g->arena, 64);
+            if hits != null {
+                usize nh = 0;
+                let overflow = false;
+                u32 ent = idx_bucket_head(g, u8(SymIndexKind::OwnedIdx), owner_idx, emptyv());
+                while ent != 0 {
+                    SymIndexEntry en = g->idx_entries[usize(ent - 1)];
+                    if en.key_owner == owner_idx && en.key.length == 0 {
+                        Sym* s = &g->syms[usize(en.sym - 1)];
+                        if s->kind == SymKind::Method && s->flags.is_ctor && s->owner == owner_idx {
+                            if nh < 64 { hits[nh] = en.sym; nh = nh + 1; } else { overflow = true; };
+                        };
+                    };
+                    ent = en.next;
+                };
+                if !overflow {
+                    usize hi = nh;
+                    while hi > 0 {
+                        hi = hi - 1;
+                        u32 cid = hits[hi];
+                        Sym* s = &g->syms[usize(cid - 1)];
+                        if fn_param_total(g, s->node) == argc {
+                            if fallback == 0 { fallback = cid; };
+                            i32 cost = cost_fn_args(g, e, s->node, s->scope, first_arg);
+                            if cost >= 0 {
+                                i32 sc = 100 - cost;
+                                if sc > best { best = sc; best_idx = cid; };
+                            };
+                        };
+                    };
+                    if best_idx != 0 { return best_idx; };
+                    return fallback;
+                };
+            };
+        };
+    };
+    for (usize i = 0; i < g->sym_len; i = i + 1) {
+        Sym* s = &g->syms[i];
+        if s->kind == SymKind::Method && s->flags.is_ctor && s->owner == owner_idx {
+            if fn_param_total(g, s->node) == argc {
+                if fallback == 0 { fallback = u32(i + 1); };
+                i32 cost = cost_fn_args(g, e, s->node, s->scope, first_arg);
+                if cost >= 0 {
+                    i32 sc = 100 - cost;
+                    if sc > best { best = sc; best_idx = u32(i + 1); };
+                };
+            };
+        };
+    };
+    if best_idx != 0 { return best_idx; };
+    return fallback;
+};
+
+void emit_stmt(Generator* g, Env* e, u32 id, usize ind) {
+    ast::AstNode* n = ast::ast_get(*g->unit, id);
+    if n == null { return; };
+    if n->kind == ast::NodeKind::Error { return; };
+    if n->kind == ast::NodeKind::Contract { return; };
+    if n->kind == ast::NodeKind::Block {
+        emit_block_node(g, e, id, ind);
+        return;
+    };
+    if n->kind == ast::NodeKind::Let {
+        // local declaration: `Type name [= init];` or `let name = init;`
+        libAether::v0::str::StrView tytext = n->text2;
+        // Var/SendableVar local: wrap or move the initializer.
+        if tytext.length > 0 && text_is_var(g, tytext, e->scope) {
+            libAether::v0::str::StrView vct = ctype_of(g, tytext, e->scope, id);
+            u32 vsym0 = type_sym_of_text(g, tytext, e->scope);
+            u32 ini0 = n->first_child;
+            ast::AstNode* in0 = null;
+            if ini0 != 0 { in0 = ast::ast_get(*g->unit, ini0); };
+            if in0 != null && in0->kind == ast::NodeKind::Unary && eqc(in0->text, "?") {
+                ini0 = in0->first_child;
+                in0 = null;
+                if ini0 != 0 { in0 = ast::ast_get(*g->unit, ini0); };
+            };
+            oi(g, ind);
+            ov(g, vct);
+            oc(g, " ");
+            ov(g, n->text);
+            oc(g, " = { .id = 0 };\n");
+            Local vl;
+            vl.name = n->text;
+            vl.cname = emptyv();
+            vl.ctype = vct;
+            vl.is_ref = false;
+            vl.is_ptr = false;
+            vl.is_arr = false;
+            vl.is_safe = ae_type_safe(tytext);
+            vl.type_sym = vsym0;
+            env_push(g, e, vl);
+            if ini0 != 0 {
+                if expr_is_var(g, e, ini0) {
+                    oi(g, ind);
+                    ov(g, n->text);
+                    oc(g, ".id = (");
+                    emit_expr(g, e, ini0);
+                    oc(g, ").id;\n");
+                    if in0 != null && (in0->kind == ast::NodeKind::Ident || in0->kind == ast::NodeKind::Path) {
+                        oi(g, ind);
+                        emit_expr(g, e, ini0);
+                        oc(g, ".id = 0;\n");
+                    };
+                } else {
+                    oi(g, ind);
+                    ov(g, n->text);
+                    oc(g, ".id = ");
+                    emit_var_box_from_expr(g, e, ini0);
+                    oc(g, ";\n");
+                };
+            };
+            return;
+        };
+        libAether::v0::str::StrView cty = emptyv();
+        let is_ref = false;
+        u32 tsym = 0;
+        if tytext.length == 0 {
+            if n->first_child != 0 {
+                cty = infer_ctype(g, e, n->first_child);
+                tsym = expr_value_type_sym(g, e, n->first_child);
+            } else {
+                aerr(g, 0, "cannot infer the type of `let` without an initializer");
+                cty = sv("int");
+            };
+        } else {
+            is_ref = type_is_ref(g, tytext);
+            cty = ctype_of(g, tytext, e->scope, id);
+            if n->first_child != 0 {
+                ast::AstNode* ini0 = ast::ast_get(*g->unit, n->first_child);
+                if ini0 != null && ini0->kind == ast::NodeKind::Lambda {
+                    LambdaInfo* li0 = lambda_info(g, e, n->first_child);
+                    if li0 != null && li0->has_caps && !is_closure_ctype(cty) {
+                        lambda_aerr(g, n->first_child, "capturing lambda cannot be used as a plain function pointer; use `let` to store the closure");
+                    };
+                };
+            };
+            tsym = type_sym_of_text(g, tytext, e->scope);
+        };
+        // Inferred Var local (`let v = table` / member / index): keep the box
+        // handle and copy it directly instead of boxing the Var value itself.
+        if !is_ref && sym_is_var(g, tsym) {
+            oi(g, ind);
+            ov(g, cty);
+            oc(g, " ");
+            ov(g, n->text);
+            oc(g, " = { .id = 0 };\n");
+            Local vl;
+            vl.name = n->text;
+            vl.cname = emptyv();
+            vl.ctype = cty;
+            vl.is_ref = false;
+            vl.is_ptr = false;
+            vl.is_arr = false;
+            vl.is_safe = false;
+            if tytext.length > 0 { vl.is_safe = ae_type_safe(tytext); }
+            else { vl.is_safe = ae_expr_safe(g, e, n->first_child, 0); };
+            vl.type_sym = tsym;
+            env_push(g, e, vl);
+            if n->first_child != 0 {
+                ast::AstNode* in0 = ast::ast_get(*g->unit, n->first_child);
+                if expr_is_var(g, e, n->first_child) {
+                    oi(g, ind);
+                    ov(g, n->text);
+                    oc(g, ".id = (");
+                    emit_expr(g, e, n->first_child);
+                    oc(g, ").id;\n");
+                    if in0 != null && (in0->kind == ast::NodeKind::Ident || in0->kind == ast::NodeKind::Path) {
+                        oi(g, ind);
+                        emit_expr(g, e, n->first_child);
+                        oc(g, ".id = 0;\n");
+                    };
+                } else {
+                    oi(g, ind);
+                    ov(g, n->text);
+                    oc(g, ".id = ");
+                    emit_var_box_from_expr(g, e, n->first_child);
+                    oc(g, ";\n");
+                };
+            };
+            return;
+        };
+        // Constructor-call initializer: `Guard g = Guard(&c, 4);` or
+        // `Res r = Res::Handle(&n);`.
+        if n->first_child != 0 && !is_ref {
+            ast::AstNode* ini = ast::ast_get(*g->unit, n->first_child);
+            if ini != null && ini->kind == ast::NodeKind::Call {
+                ast::AstNode* cal = ast::ast_get(*g->unit, ini->first_child);
+                if cal != null && (cal->kind == ast::NodeKind::Ident || cal->kind == ast::NodeKind::Path) {
+                    u32 argc_c = count_runtime_args(g, cal->next_sibling);
+                    u32 ctor = 0;
+                    u32 esym = 0;
+                    let has_variant = false;
+                    libAether::v0::str::StrView vname2 = emptyv();
+                    libAether::v0::str::StrView tpath = trimv(cal->text);
+                    i32 last2 = -1;
+                    for (usize ci = 0; ci + 1 < tpath.length; ci = ci + 1) {
+                        if u8(tpath.data[ci]) == 58 && u8(tpath.data[ci + 1]) == 58 { last2 = i32(ci); };
+                    };
+                    if last2 < 0 && cal->next_sibling != 0 {
+                        // Generic constructor call:  has the type
+                        // arguments as TypeArg children after the callee name.
+                        // Only when the plain name resolves to a type; a generic
+                        // function call like id<u32>(x) is not a constructor.
+                        ast::AstNode* ta0 = ast::ast_get(*g->unit, cal->next_sibling);
+                        u32 plain_ts = 0;
+                        if ta0 != null && ta0->kind == ast::NodeKind::TypeArg { plain_ts = resolve_type_text(g, tpath, e->scope, ini->first_child); };
+                        Sym* pts = sym_at(g, plain_ts);
+                        if ta0 != null && ta0->kind == ast::NodeKind::TypeArg && pts != null && (pts->kind == SymKind::StructT || pts->kind == SymKind::EnumStructT) {
+                            text::TextBuf gb = new_tb();
+                            text::tb_view_add(*g->arena, gb, tpath);
+                            text::tb_putc(*g->arena, gb, '<');
+                            u32 tch = cal->next_sibling;
+                            let first_ta = true;
+                            while tch != 0 {
+                                ast::AstNode* tan = ast::ast_get(*g->unit, tch);
+                                if tan == null || tan->kind != ast::NodeKind::TypeArg { break; };
+                                if !first_ta { text::tb_str(*g->arena, gb, ", "); };
+                                first_ta = false;
+                                text::tb_view_add(*g->arena, gb, trimv(tan->text));
+                                tch = tan->next_sibling;
+                            };
+                            text::tb_putc(*g->arena, gb, '>');
+                            tpath = text::tb_view(gb);
+                        };
+                    };
+                    if last2 >= 0 {
+                        libAether::v0::str::StrView prefix = trimv(libAether::v0::str::slice(tpath, 0, usize(last2)));
+                        vname2 = trimv(libAether::v0::str::slice(tpath, usize(last2) + 2, tpath.length));
+                        u32 ts = resolve_type_text(g, prefix, e->scope, ini->first_child);
+                        if ts != 0 && sym_at(g, ts)->kind == SymKind::EnumStructT {
+                            u32 vsym = find_variant(g, ts, vname2);
+                            if vsym != 0 {
+                                ctor = find_ctor(g, e, vsym, argc_c, cal->next_sibling);
+                                if ctor != 0 { esym = ts; has_variant = true; };
+                            };
+                        };
+                    } else {
+                        u32 ts = resolve_type_text(g, tpath, e->scope, ini->first_child);
+                        if ts != 0 {
+                            if sym_at(g, ts)->kind == SymKind::StructT || sym_at(g, ts)->kind == SymKind::EnumStructT {
+                                ctor = find_ctor(g, e, ts, argc_c, cal->next_sibling);
+                            };
+                        };
+                    };
+                    if ctor != 0 {
+                        oi(g, ind);
+                        ov(g, cty);
+                        oc(g, " ");
+                        ov(g, n->text);
+                        oc(g, ";\n");
+                        if has_variant {
+                            oi(g, ind);
+                            ov(g, n->text);
+                            oc(g, ".tag = ");
+                            ov(g, ink_enum_tag_value_cname(g, sym_at(g, esym), vname2));
+                            oc(g, ";\n");
+                        };
+                        oi(g, ind);
+                        Sym* cs = sym_at(g, ctor);
+                        ov(g, cs->cname);
+                        oc(g, "(&");
+                        ov(g, n->text);
+                        emit_args(g, e, cs->node, cal->next_sibling, true);
+                        oc(g, ");\n");
+                        Local cloc;
+                        cloc.name = n->text;
+                        cloc.cname = emptyv();
+                        cloc.ctype = cty;
+                        cloc.is_ref = false;
+                        cloc.is_ptr = ends_star(cty);
+                        cloc.is_arr = false;
+                        cloc.is_safe = false;
+                        cloc.type_sym = tsym;
+                        env_push(g, e, cloc);
+                        libAether::v0::str::StrView dcn0 = type_dtor_cname(g, tsym);
+                        if dcn0.length > 0 { env_dtor_add(g, e, n->text, dcn0); };
+                        return;
+                    };
+                };
+            };
+        };
+        oi(g, ind);
+        ov(g, cty);
+        oc(g, " ");
+        ov(g, n->text);
+        if ast::folded_has_value(n->folded) {
+            // Comptime local: the comptime pass stored the value in the node.
+            oc(g, " = ");
+            if ast::folded_is_int(n->folded) { emit_int_lit(g, ast::folded_get_int(n->folded)); }
+            else if ast::folded_is_float(n->folded) { emit_float_lit(g, ast::folded_get_float(n->folded)); }
+            else { emit_c_string(g, ast::folded_get_str(n->folded)); };
+        } else if n->first_child != 0 {
+            oc(g, " = ");
+            ast::AstNode* initn = ast::ast_get(*g->unit, n->first_child);
+            u32 vinit = n->first_child;
+            if initn != null && initn->kind == ast::NodeKind::Unary && eqc(initn->text, "?") {
+                u32 inner = initn->first_child;
+                if inner != 0 && expr_is_var(g, e, inner) {
+                    emit_var_unwrap_expr(g, e, inner, cty, var_tcode_from_ctype(g, trimv(cty)));
+                    vinit = 0;
+                };
+            };
+            if vinit != 0 && expr_is_var(g, e, vinit) {
+                emit_var_unwrap_expr(g, e, vinit, cty, var_tcode_from_ctype(g, trimv(cty)));
+                vinit = 0;
+            };
+            if vinit == 0 {
+                // already emitted the Var conversion
+            } else if initn != null && initn->kind == ast::NodeKind::NullLit && is_bm_ctype(cty) {
+                oc(g, "((");
+                ov(g, cty);
+                oc(g, "){0})");
+            } else if is_ref {
+                emit_ref_arg(g, e, n->first_child);
+            } else {
+                libAether::v0::str::StrView saved_expected = g->expected_mptr;
+                if starts_word_method(trimv(n->text2)) { g->expected_mptr = n->text2; };
+                emit_expr(g, e, n->first_child);
+                g->expected_mptr = saved_expected;
+            };
+        } else {
+            if ends_star(cty) { oc(g, " = NULL"); } else { oc(g, " = {0}"); };
+        };
+        oc(g, ";\n");
+        Local loc;
+        loc.name = n->text;
+        loc.cname = emptyv();
+        loc.ctype = cty;
+        loc.is_ref = is_ref;
+        loc.is_ptr = ends_star(cty);
+        loc.is_arr = text::sv_starts_with_cstr(cty, "__catpp_arr_");
+        loc.is_safe = false;
+        if tytext.length > 0 { loc.is_safe = ae_type_safe(tytext); }
+        else if n->first_child != 0 { loc.is_safe = ae_expr_safe(g, e, n->first_child, 0); };
+        loc.type_sym = tsym;
+        env_push(g, e, loc);
+        let dcn = type_dtor_cname(g, tsym);
+        if dcn.length > 0 && !is_ref { env_dtor_add(g, e, n->text, dcn); };
+        return;
+    };
+    if n->kind == ast::NodeKind::If {
+        ast::AstNode* cond = ast::ast_get(*g->unit, n->first_child);
+        u32 then_id = 0;
+        u32 else_id = 0;
+        if cond != null {
+            then_id = cond->next_sibling;
+            ast::AstNode* t = ast::ast_get(*g->unit, then_id);
+            if t != null { else_id = t->next_sibling; };
+        };
+        // Value-generic folding: `if N == 0` with N known folds to one branch.
+        i64 fval = 0;
+        let fsaw = false;
+        if eval_const_ast(g, n->first_child, fval, fsaw) && fsaw {
+            u32 pick = 0;
+            if fval != 0 { pick = then_id; } else { pick = else_id; };
+            if pick != 0 {
+                let pick_returns = branch_returns(g, pick);
+                if ast::ast_get(*g->unit, pick)->kind == ast::NodeKind::Block {
+                    emit_block_node(g, e, pick, ind);
+                } else {
+                    oi(g, ind);
+                    oc(g, "{\n");
+                    usize fsaved = e->len;
+                    emit_stmt(g, e, pick, ind + 1);
+                    env_truncate(e, fsaved);
+                    oi(g, ind);
+                    oc(g, "}\n");
+                };
+                // The selected branch always returns, so code after this
+                // `if` in the same block is unreachable (and may contain a
+                // value-recursive call such as fact<N - 1>()).
+                if pick_returns { g->fold_returned = true; };
+            };
+            return;
+        };
+        oi(g, ind);
+        oc(g, "if (");
+        emit_expr(g, e, n->first_child);
+        oc(g, ") ");
+        if then_id != 0 && ast::ast_get(*g->unit, then_id)->kind == ast::NodeKind::Block {
+            emit_block_node(g, e, then_id, ind);
+        } else {
+            oi(g, ind);
+            oc(g, "{\n");
+            usize saved = e->len;
+            if then_id != 0 { emit_stmt(g, e, then_id, ind + 1); };
+            env_truncate(e, saved);
+            oi(g, ind);
+            oc(g, "}\n");
+        };
+        if else_id != 0 {
+            ast::AstNode* el = ast::ast_get(*g->unit, else_id);
+            oi(g, ind);
+            oc(g, "else ");
+            if el != null && el->kind == ast::NodeKind::Block {
+                emit_block_node(g, e, else_id, ind);
+            } else {
+                // Includes `else if`, emitted as a braced block.
+                oc(g, "{\n");
+                usize saved2 = e->len;
+                emit_stmt(g, e, else_id, ind + 1);
+                env_truncate(e, saved2);
+                oi(g, ind);
+                oc(g, "}\n");
+            };
+        };
+        return;
+    };
+    if n->kind == ast::NodeKind::While {
+        ast::AstNode* cond = ast::ast_get(*g->unit, n->first_child);
+        u32 body = 0;
+        if cond != null { body = cond->next_sibling; };
+        if n->text2.length > 0 {
+            g->safe_used = true;
+            oi(g, ind);
+            oc(g, "{\n");
+            oi(g, ind + 1);
+            oc(g, "uint64_t __catpp_loop_");
+            ou(g, u64(id));
+            oc(g, " = 0;\n");
+            oi(g, ind + 1);
+            oc(g, "while (");
+            emit_expr(g, e, n->first_child);
+            oc(g, ") {\n");
+            ae_emit_max_check(g, n, id, ind + 2);
+            if body != 0 && ast::ast_get(*g->unit, body)->kind == ast::NodeKind::Block {
+                emit_block_node(g, e, body, ind + 2);
+            } else {
+                usize saved = e->len;
+                if body != 0 { emit_stmt(g, e, body, ind + 2); };
+                env_truncate(e, saved);
+            };
+            oi(g, ind + 1);
+            oc(g, "}\n");
+            oi(g, ind);
+            oc(g, "}\n");
+            return;
+        };
+        oi(g, ind);
+        oc(g, "while (");
+        emit_expr(g, e, n->first_child);
+        oc(g, ") ");
+        if body != 0 && ast::ast_get(*g->unit, body)->kind == ast::NodeKind::Block {
+            emit_block_node(g, e, body, ind);
+        } else {
+            oc(g, "{\n");
+            usize saved = e->len;
+            if body != 0 { emit_stmt(g, e, body, ind + 1); };
+            env_truncate(e, saved);
+            oi(g, ind);
+            oc(g, "}\n");
+        };
+        return;
+    };
+    if n->kind == ast::NodeKind::For {
+        emit_for_stmt(g, e, id, ind);
+        return;
+    };
+    if n->kind == ast::NodeKind::Switch {
+        emit_switch_stmt(g, e, id, ind);
+        return;
+    };
+    if n->kind == ast::NodeKind::Return {
+        let ref_ret = type_is_ref(g, e->cur_ret);
+        if n->first_child != 0 && e->cur_ret_c.length > 0 && text::sv_starts_with_cstr(trimv(e->cur_ret_c), "__catpp_fn_") {
+            ast::AstNode* rv = ast::ast_get(*g->unit, n->first_child);
+            if rv != null && rv->kind == ast::NodeKind::Lambda {
+                LambdaInfo* li0 = lambda_info(g, e, n->first_child);
+                if li0 != null && li0->has_caps {
+                    lambda_aerr(g, n->first_child, "capturing lambda cannot be returned as a plain function pointer; return a captureless lambda");
+                };
+            } else if rv != null && rv->kind == ast::NodeKind::Ident {
+                i32 rli = find_local(e, rv->text);
+                if rli >= 0 {
+                    Local rl = e->locals[usize(rli)];
+                    if is_closure_ctype(rl.ctype) {
+                        lambda_aerr(g, n->first_child, "capturing lambda cannot be returned as a plain function pointer; return a captureless lambda");
+                    };
+                };
+            };
+        };
+        if g->contract_fn_node != 0 && ae_fn_has_contract_end(g, g->contract_fn_node) {
+            let has_expr = n->first_child != 0;
+            if has_expr && !ref_ret && e->cur_ret_c.length > 0 && !eqc(trimv(e->cur_ret_c), "void") {
+                oi(g, ind);
+                oc(g, "{\n");
+                oi(g, ind + 1);
+                ov(g, e->cur_ret_c);
+                oc(g, " __catpp_contract_res = ");
+                emit_expr(g, e, n->first_child);
+                oc(g, ";\n");
+                g->contract_res_active = true;
+                ae_emit_contract_ends(g, e, g->contract_fn_node, ind + 1);
+                g->contract_res_active = false;
+                oi(g, ind + 1);
+                oc(g, "return __catpp_contract_res;\n");
+                oi(g, ind);
+                oc(g, "}\n");
+                return;
+            } else {
+                if has_expr { g->contract_res_active = true; };
+                ae_emit_contract_ends(g, e, g->contract_fn_node, ind);
+                g->contract_res_active = false;
+                oi(g, ind);
+                oc(g, "return");
+                if has_expr {
+                    oc(g, " ");
+                    emit_expr(g, e, n->first_child);
+                };
+                oc(g, ";\n");
+                return;
+            };
+        };
+        if e->dtor_len > 0 {
+            if n->first_child != 0 && !ref_ret && e->cur_ret_c.length > 0 && !eqc(trimv(e->cur_ret_c), "void") {
+                oi(g, ind);
+                oc(g, "{\n");
+                oi(g, ind + 1);
+                ov(g, e->cur_ret_c);
+                oc(g, " __catpp_ret = ");
+                emit_expr(g, e, n->first_child);
+                oc(g, ";\n");
+                while e->dtor_len > 0 {
+                    e->dtor_len = e->dtor_len - 1;
+                    DtorRec d = e->dtors[e->dtor_len];
+                    oi(g, ind + 1);
+                    ov(g, d.cname);
+                    oc(g, "(&");
+                    ov(g, d.name);
+                    oc(g, ");\n");
+                };
+                oi(g, ind + 1);
+                oc(g, "return __catpp_ret;\n");
+                oi(g, ind);
+                oc(g, "}\n");
+                return;
+            };
+            while e->dtor_len > 0 {
+                e->dtor_len = e->dtor_len - 1;
+                DtorRec d = e->dtors[e->dtor_len];
+                oi(g, ind);
+                ov(g, d.cname);
+                oc(g, "(&");
+                ov(g, d.name);
+                oc(g, ");\n");
+            };
+        };
+        oi(g, ind);
+        oc(g, "return");
+        if n->first_child != 0 {
+            oc(g, " ");
+            if ref_ret {
+                if expr_is_ref(g, e, n->first_child) {
+                    emit_expr_raw(g, e, n->first_child);
+                } else {
+                    oc(g, "(&(");
+                    emit_expr(g, e, n->first_child);
+                    oc(g, "))");
+                };
+            } else {
+                emit_expr(g, e, n->first_child);
+            };
+        };
+        oc(g, ";\n");
+        return;
+    };
+    if n->kind == ast::NodeKind::Break { oi(g, ind); oc(g, "break;\n"); return; };
+    if n->kind == ast::NodeKind::Continue { oi(g, ind); oc(g, "continue;\n"); return; };
+    if n->kind == ast::NodeKind::Using { return; };
+    if n->kind == ast::NodeKind::Label {
+        oi(g, ind);
+        ov(g, n->text);
+        oc(g, ":;\n");
+        return;
+    };
+    if n->kind == ast::NodeKind::Goto {
+        let is_named = false;
+        if n->text.length == 0 { is_named = true; }
+        else {
+            u8 c0 = u8(n->text.data[0]);
+            let has_col = false;
+            for (usize gi = 0; gi < n->text.length; gi = gi + 1) {
+                if u8(n->text.data[gi]) == 58 { has_col = true; };
+            };
+            let numeric = c0 >= 48 && c0 <= 57;
+            if !numeric && !has_col && !eqc(trimv(n->text), "default") { is_named = true; };
+        };
+        if is_named {
+            oi(g, ind);
+            oc(g, "goto ");
+            ov(g, n->text);
+            oc(g, ";\n");
+            return;
+        };
+        u32 swid = 0;
+        if e->switch_depth > 0 { swid = e->switch_stack[e->switch_depth - 1]; }
+        else { aerr(g, id, "goto case outside a switch"); };
+        let is_def = eqc(trimv(n->text), "default");
+        libAether::v0::str::StrView cl2 = n->text;
+        if !is_def { cl2 = case_label_c(g, e, n->text, id); };
+        oi(g, ind);
+        oc(g, "goto ");
+        ov(g, case_ident(g, swid, cl2, is_def));
+        oc(g, ";\n");
+        return;
+    };
+    // Expression statement.
+    oi(g, ind);
+    emit_expr(g, e, id);
+    oc(g, ";\n");
+};
+
+void emit_block_stmts(Generator* g, Env* e, u32 block_id, usize ind) {
+    ast::AstNode* b = ast::ast_get(*g->unit, block_id);
+    if b == null { return; };
+    u32 ch = b->first_child;
+    while ch != 0 {
+        if g->fold_returned { break; };
+        ast::AstNode* c = ast::ast_get(*g->unit, ch);
+        if c == null { break; };
+        u32 next = c->next_sibling;
+        emit_stmt(g, e, ch, ind);
+        // Statements after an unconditional return are unreachable; stop here
+        // (a folded value-generic branch is a block with a top-level return).
+        if branch_returns(g, ch) { break; };
+        ch = next;
+    };
+};
+
+void emit_block_node(Generator* g, Env* e, u32 block_id, usize ind) {
+    ast::AstNode* b = ast::ast_get(*g->unit, block_id);
+    if b == null { return; };
+    usize saved = e->len;
+    let outer_ret = g->fold_returned;
+    g->fold_returned = false;
+    oi(g, ind);
+    oc(g, "{\n");
+    if g->uses_threads && !text::sv_starts_with_cstr(e->scope, "libAether::async") { oi(g, ind + 1); oc(g, "_ZN9libAether5async23async_thread_checkpointEv();\n"); };
+    env_scope_push(g, e);
+    emit_block_stmts(g, e, block_id, ind + 1);
+    env_scope_pop_emit(g, e, ind + 1);
+    g->fold_returned = outer_ret;
+    env_truncate(e, saved);
+    oi(g, ind);
+    oc(g, "}\n");
+};
+
+void ae_emit_max_check(Generator* g, ast::AstNode* n, u32 id, usize ind) {
+    oi(g, ind);
+    oc(g, "if (__catpp_loop_");
+    ou(g, u64(id));
+    oc(g, " >= ");
+    ov(g, n->text2);
+    oc(g, ") { catpp_safe_trap(");
+    if g->cur_fn_name.length > 0 { emit_c_string(g, g->cur_fn_name); } else { oc(g, "\"main\""); };
+    oc(g, ", \"loop exceeded its max limit\"); }
+");
+    oi(g, ind);
+    oc(g, "__catpp_loop_");
+    ou(g, u64(id));
+    oc(g, "++;
+");
+};
+
+void emit_for_stmt(Generator* g, Env* e, u32 id, usize ind) {
+    ast::AstNode* n = ast::ast_get(*g->unit, id);
+    if n == null { return; };
+    u64 flags = n->payload;
+    if (flags & 8) != 0 {
+        // foreach name in lower..upper { body }
+        u32 lower = n->first_child;
+        u32 upper = 0;
+        u32 body = 0;
+        if lower != 0 {
+            ast::AstNode* ln = ast::ast_get(*g->unit, lower);
+            if ln != null {
+                upper = ln->next_sibling;
+                if upper != 0 {
+                    ast::AstNode* un = ast::ast_get(*g->unit, upper);
+                    if un != null { body = un->next_sibling; };
+                };
+            };
+        };
+        let use_upper = false;
+        if lower != 0 && upper != 0 {
+            if ast::ast_get(*g->unit, lower)->kind == ast::NodeKind::IntLit && ast::ast_get(*g->unit, upper)->kind != ast::NodeKind::IntLit { use_upper = true; };
+        };
+        libAether::v0::str::StrView vty = sv("uint32_t");
+        if use_upper { vty = infer_ctype(g, e, upper); }
+        else if lower != 0 { vty = infer_ctype(g, e, lower); };
+        usize saved = e->len;
+        oi(g, ind);
+        oc(g, "{\n");
+        if n->text2.length > 0 {
+            g->safe_used = true;
+            oi(g, ind + 1);
+            oc(g, "uint64_t __catpp_loop_");
+            ou(g, u64(id));
+            oc(g, " = 0;\n");
+        };
+        oi(g, ind + 1);
+        oc(g, "for (");
+        ov(g, vty);
+        oc(g, " ");
+        ov(g, n->text);
+        oc(g, " = ");
+        if lower != 0 { emit_expr(g, e, lower); };
+        oc(g, "; ");
+        ov(g, n->text);
+        oc(g, " < ");
+        if upper != 0 { emit_expr(g, e, upper); };
+        oc(g, "; ");
+        ov(g, n->text);
+        oc(g, "++) ");
+        Local loc;
+        loc.name = n->text;
+        loc.cname = emptyv();
+        loc.ctype = vty;
+        loc.is_ref = false;
+        loc.is_ptr = ends_star(vty);
+        loc.is_arr = false;
+        loc.is_safe = false;
+        loc.type_sym = 0;
+        env_push(g, e, loc);
+        if n->text2.length > 0 {
+            oc(g, "{\n");
+            ae_emit_max_check(g, n, id, ind + 2);
+            if body != 0 && ast::ast_get(*g->unit, body)->kind == ast::NodeKind::Block {
+                emit_block_node(g, e, body, ind + 2);
+            } else if body != 0 {
+                emit_stmt(g, e, body, ind + 2);
+            };
+            oi(g, ind + 1);
+            oc(g, "}\n");
+        } else if body != 0 && ast::ast_get(*g->unit, body)->kind == ast::NodeKind::Block {
+            emit_block_node(g, e, body, ind + 1);
+        } else {
+            oi(g, ind + 1);
+            oc(g, "{\n");
+            if body != 0 { emit_stmt(g, e, body, ind + 2); };
+            oi(g, ind + 1);
+            oc(g, "}\n");
+        };
+        env_truncate(e, saved);
+        oi(g, ind);
+        oc(g, "}\n");
+        return;
+    };
+    u32 init = 0;
+    u32 cond = 0;
+    u32 step = 0;
+    u32 body = 0;
+    u32 ch = n->first_child;
+    if (flags & 1) != 0 { init = ch; if ch != 0 { ch = ast::ast_get(*g->unit, ch)->next_sibling; }; };
+    if (flags & 2) != 0 { cond = ch; if ch != 0 { ch = ast::ast_get(*g->unit, ch)->next_sibling; }; };
+    if (flags & 4) != 0 { step = ch; if ch != 0 { ch = ast::ast_get(*g->unit, ch)->next_sibling; }; };
+    body = ch;
+    usize saved = e->len;
+    oi(g, ind);
+    oc(g, "{\n");
+    if init != 0 {
+        ast::AstNode* ini = ast::ast_get(*g->unit, init);
+        if ini != null && ini->kind == ast::NodeKind::Let {
+            emit_stmt(g, e, init, ind + 1);
+        } else {
+            oi(g, ind + 1);
+            emit_expr(g, e, init);
+            oc(g, ";\n");
+        };
+    };
+    if n->text2.length > 0 {
+        g->safe_used = true;
+        oi(g, ind + 1);
+        oc(g, "uint64_t __catpp_loop_");
+        ou(g, u64(id));
+        oc(g, " = 0;\n");
+    };
+    oi(g, ind + 1);
+    oc(g, "for (; ");
+    if cond != 0 { emit_expr(g, e, cond); };
+    oc(g, "; ");
+    if step != 0 { emit_expr(g, e, step); };
+    oc(g, ") ");
+    if n->text2.length > 0 {
+        oc(g, "{\n");
+        ae_emit_max_check(g, n, id, ind + 2);
+        if body != 0 && ast::ast_get(*g->unit, body)->kind == ast::NodeKind::Block {
+            emit_block_node(g, e, body, ind + 2);
+        } else if body != 0 {
+            emit_stmt(g, e, body, ind + 2);
+        };
+        oi(g, ind + 1);
+        oc(g, "}\n");
+    } else if body != 0 && ast::ast_get(*g->unit, body)->kind == ast::NodeKind::Block {
+        emit_block_node(g, e, body, ind + 1);
+    } else {
+        oi(g, ind + 1);
+        oc(g, "{\n");
+        if body != 0 { emit_stmt(g, e, body, ind + 2); };
+        oi(g, ind + 1);
+        oc(g, "}\n");
+    };
+    env_truncate(e, saved);
+    oi(g, ind);
+    oc(g, "}\n");
+};
+
+libAether::v0::str::StrView case_label_c(Generator* g, Env* e, libAether::v0::str::StrView label, u32 node_id) {
+    libAether::v0::str::StrView t = trimv(label);
+    i32 last = last_sep(t);
+    if last >= 0 {
+        libAether::v0::str::StrView prefix = trimv(libAether::v0::str::slice(t, 0, usize(last)));
+        libAether::v0::str::StrView vname = trimv(libAether::v0::str::slice(t, usize(last) + 2, t.length));
+        u32 ts = resolve_type_text(g, prefix, e->scope, node_id);
+        if ts != 0 {
+            Sym* s = sym_at(g, ts);
+            if s->kind == SymKind::EnumT {
+                return ink_enum_value_cname(g, s, vname);
+            };
+            if s->kind == SymKind::EnumStructT {
+                return ink_enum_tag_value_cname(g, s, vname);
+            };
+        };
+        aerr(g, node_id, "unknown case label type in AetherC");
+        return t;
+    };
+    return t;
+};
+
+libAether::v0::str::StrView concat3(Generator* g, libAether::v0::str::StrView a, c8* mid, libAether::v0::str::StrView b) {
+    text::TextBuf buf = new_tb();
+    text::tb_view_add(*g->arena, buf, a);
+    text::tb_str(*g->arena, buf, mid);
+    text::tb_view_add(*g->arena, buf, b);
+    return text::tb_view(buf);
+};
+
+libAether::v0::str::StrView case_ident(Generator* g, u32 swid, libAether::v0::str::StrView key, bool is_default) {
+    text::TextBuf b = new_tb();
+    text::tb_str(*g->arena, b, "__case_");
+    text::tb_u32(*g->arena, b, swid);
+    text::tb_putc(*g->arena, b, '_');
+    if is_default {
+        text::tb_str(*g->arena, b, "default");
+        return text::tb_view(b);
+    };
+    libAether::v0::str::StrView t = trimv(key);
+    for (usize i = 0; i < t.length; i = i + 1) {
+        u8 c = u8(t.data[i]);
+        if ident_char(c) { text::tb_putc(*g->arena, b, c8(c)); }
+        else { text::tb_putc(*g->arena, b, '_'); };
+    };
+    return text::tb_view(b);
+};
+
+void emit_switch_stmt(Generator* g, Env* e, u32 id, usize ind) {
+    ast::AstNode* n = ast::ast_get(*g->unit, id);
+    if n == null { return; };
+    u32 value = n->first_child;
+    if value == 0 { return; };
+    u32 vts = expr_value_type_sym(g, e, value);
+    let es_switch = false;
+    if vts != 0 && sym_at(g, vts)->kind == SymKind::EnumStructT { es_switch = true; };
+    u32 swid = e->switch_next;
+    e->switch_next = e->switch_next + 1;
+    e->push_switch(*g->arena, swid);
+    oi(g, ind);
+    oc(g, "switch (");
+    if es_switch { oc(g, "("); };
+    emit_expr(g, e, value);
+    if es_switch { oc(g, ").tag"); };
+    oc(g, ") {\n");
+    ast::AstNode* vn = ast::ast_get(*g->unit, value);
+    u32 ch = 0;
+    if vn != null { ch = vn->next_sibling; };
+    while ch != 0 {
+        ast::AstNode* c = ast::ast_get(*g->unit, ch);
+        if c == null { break; };
+        u32 next = c->next_sibling;
+        if c->kind == ast::NodeKind::Case {
+            libAether::v0::str::StrView cl = case_label_c(g, e, c->text, ch);
+            oi(g, ind + 1);
+            oc(g, "case ");
+            ov(g, cl);
+            oc(g, ": ");
+            ov(g, case_ident(g, swid, cl, false));
+            oc(g, ": ");
+            u32 body = c->first_child;
+            if body != 0 && ast::ast_get(*g->unit, body)->kind == ast::NodeKind::Block {
+                emit_block_node(g, e, body, ind + 1);
+                oi(g, ind + 1);
+                oc(g, "break;\n");
+            } else {
+                oc(g, "{\n");
+                usize saved = e->len;
+                if body != 0 { emit_stmt(g, e, body, ind + 2); };
+                env_truncate(e, saved);
+                oi(g, ind + 1);
+                oc(g, "}\n");
+                oi(g, ind + 1);
+                oc(g, "break;\n");
+            };
+        } else if c->kind == ast::NodeKind::DefaultCase {
+            oi(g, ind + 1);
+            oc(g, "default: ");
+            ov(g, case_ident(g, swid, emptyv(), true));
+            oc(g, ": ");
+            u32 body = c->first_child;
+            if body != 0 && ast::ast_get(*g->unit, body)->kind == ast::NodeKind::Block {
+                emit_block_node(g, e, body, ind + 1);
+            } else {
+                oc(g, "{\n");
+                usize saved = e->len;
+                if body != 0 { emit_stmt(g, e, body, ind + 2); };
+                env_truncate(e, saved);
+                oi(g, ind + 1);
+                oc(g, "}\n");
+            };
+            oi(g, ind + 1);
+            oc(g, "break;\n");
+        };
+        ch = next;
+    };
+    oi(g, ind);
+    oc(g, "}\n");
+    if e->switch_depth > 0 { e->switch_depth = e->switch_depth - 1; };
+};
+
+
+};

@@ -1,0 +1,1030 @@
+// Catpp v0 api split: environment.
+pub module catpp {
+    @static_root: true;
+
+// ---------------------------------------------------------------- Environment
+
+pub class Environment {
+        public:
+    libAether::v0::alloc::Arena owned;
+    libAether::v0::alloc::Arena* ap;
+    Limits limits;
+    bool capture_output;
+    bool release;
+    bool allow_extern_c;
+    bool unrestricted;
+    bool read_only;
+    bool cache_enabled;
+    bool cache_store;
+    c8* cache_dir;
+    CacheManifest cache_manifest;
+    bool cache_manifest_loaded;
+    void(c8*, c8*) overflow_cb;
+    libAether::v0::str::StrView* patterns;
+    libAether::v0::str::StrView* required_traits;
+    usize pattern_count;
+    // Frontend stage timings from the last analyze/run_comptime call.
+    u64 last_analyze_ms;
+    u64 last_typeof_ms;
+    u64 last_comptime_ms;
+    u64 last_prove_ms;
+
+    // Fresh default-deny Environment: no file access, no extern("C") or
+    // @c_include, and no program symbols available. Limits use the safe preset.
+    Environment() {
+        using this;
+        ensure();
+    };
+
+    // Lazily initialises fields. Needed because AetherC zero-initialises a
+    // plain local declaration `Environment env;` without calling a constructor.
+    void ensure() {
+        using this;
+        if ap != null { return; };
+        overflow_cb = null;
+        cache_enabled = false;
+        cache_store = false;
+        cache_dir = null;
+        cache_manifest.ok = false;
+        cache_manifest.items = null;
+        cache_manifest.len = 0;
+        cache_manifest.cap = 0;
+        cache_manifest_loaded = false;
+        last_analyze_ms = 0u64;
+        last_typeof_ms = 0u64;
+        last_comptime_ms = 0u64;
+        last_prove_ms = 0u64;
+        owned = libAether::v0::alloc::arena_new();
+        ap = &owned;
+        if limits.max_depth == 0 { limits.max_depth = 256; };
+        if limits.max_steps == 0u64 { limits.max_steps = 10000000u64; };
+        if limits.max_read_bytes == 0u64 { limits.max_read_bytes = 67108864u64; };
+        if limits.max_write_bytes == 0u64 { limits.max_write_bytes = 67108864u64; };
+        if limits.max_output == 0u64 { limits.max_output = 1048576u64; };
+        if limits.max_files == 0u32 { limits.max_files = 256u32; };
+        capture_output = true;
+    };
+
+    // Points reads and diagnostics at a caller-owned arena.
+    void attach(libAether::v0::alloc::Arena& arena) {
+        using this;
+        ap = &arena;
+    };
+
+    // Called before a safe arithmetic trap exits a dev run: cb(function, reason).
+    void set_overflow_callback(void(c8*, c8*) cb) {
+        using this;
+        ensure();
+        overflow_cb = cb;
+    };
+
+    // Enables the parsed-include cache in the given directory. Empty/null disables.
+    void enable_cache(c8* dir) {
+        using this;
+        ensure();
+        cache_enabled = dir != null && dir[0] != 0;
+        cache_store = cache_enabled;
+        cache_dir = dir;
+        cache_manifest_loaded = false;
+    };
+
+    // Auto policy: reads always work; stores happen only after the same output
+    // path has been built once before, so one-shot builds skip cache writes.
+    void enable_cache_auto(c8* dir, c8* key) {
+        using this;
+        ensure();
+        if dir == null || dir[0] == 0 {
+            cache_enabled = false;
+            cache_store = false;
+            cache_dir = null;
+            return;
+        };
+        cache_enabled = true;
+        cache_store = false;
+        cache_dir = dir;
+        cache_manifest_loaded = false;
+        c8* mkey = key;
+        if mkey == null { mkey = ""; };
+        c8* marker = cache_marker_name(*ap, mkey);
+        if marker == null { return; };
+        u64 mlen = 0u64;
+        c8* seen = catpp_cache_read_file(dir, marker, &mlen);
+        if seen != null {
+            libAether::v0::alloc::catpp_free((void*)seen);
+            cache_store = true;
+            return;
+        };
+        u8 one = 1u8;
+        catpp_cache_write_file(dir, marker, &one, 1u64);
+    };
+
+    void disable_cache() {
+        using this;
+        ensure();
+        cache_enabled = false;
+        cache_store = false;
+        cache_dir = null;
+        cache_manifest_loaded = false;
+        cache_manifest.ok = false;
+        cache_manifest.items = null;
+        cache_manifest.len = 0;
+        cache_manifest.cap = 0;
+    };
+
+    void cache_manifest_ensure() {
+        using this;
+        ensure();
+        if cache_manifest_loaded { return; };
+        cache_manifest_loaded = true;
+        cache_manifest.ok = false;
+        cache_manifest.items = null;
+        cache_manifest.len = 0;
+        cache_manifest.cap = 0;
+        if cache_enabled && cache_dir != null && cache_dir[0] != 0 {
+            cache_manifest_read(*ap, cache_dir, cache_manifest);
+        };
+    };
+
+    // Adds one capability pattern with an optional required-trait list.
+    // A value copy keeps earlier snapshots valid.
+    void allow_pattern_traits(c8* pattern, c8* traits) {
+        using this;
+        ensure();
+        if read_only { return; };
+        usize need = pattern_count + 1;
+        libAether::v0::str::StrView* arr = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(*ap, need);
+        libAether::v0::str::StrView* tarr = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(*ap, need);
+        if arr == null || tarr == null { return; };
+        for (usize i = 0; i < pattern_count; i = i + 1) {
+            arr[i] = patterns[i];
+            if required_traits != null { tarr[i] = required_traits[i]; }
+            else { tarr[i] = libAether::v0::str::StrView { .data = "", .length = 0 }; };
+        };
+        libAether::v0::str::StrView pv = libAether::v0::str::from_cstr(pattern);
+        c8* copy = cstr_dup(pv, *ap);
+        arr[pattern_count] = libAether::v0::str::from_cstr(copy);
+        if traits != null {
+            libAether::v0::str::StrView tv = libAether::v0::str::from_cstr(traits);
+            tarr[pattern_count] = libAether::v0::str::from_cstr(cstr_dup(tv, *ap));
+        } else {
+            tarr[pattern_count] = libAether::v0::str::StrView { .data = "", .length = 0 };
+        };
+        patterns = arr;
+        required_traits = tarr;
+        pattern_count = need;
+    };
+
+    void allow_pattern(c8* pattern) {
+        using this;
+        allow_pattern_traits(pattern, null);
+    };
+
+    // Makes one symbol, or one comptime instantiation pattern, available to
+    // everything this Environment runs. `_` wildcards unused arguments.
+    void make_symbol_available<T: type>() {
+        using this;
+        allow_pattern(type_name<T>());
+    };
+
+    // Makes one symbol available only when the caller holds every block trait
+    // in the list, for example `[safe]` or `[safe, lax]`.
+    void add_symbol<T: type, Traits: type>() {
+        using this;
+        allow_pattern_traits(type_name<T>(), type_name<Traits>());
+    };
+
+    interp::Runtime make_rt(text::TextBuf* cap) {
+        using this;
+        ensure();
+        interp::Runtime rt;
+        rt.reset();
+        rt.policy_on = !unrestricted;
+        rt.policy_allow_extern_c = allow_extern_c;
+        rt.release = release;
+        rt.overflow_cb = overflow_cb;
+        rt.policy_patterns = patterns;
+        rt.policy_required_traits = required_traits;
+        rt.policy_patterns_len = pattern_count;
+        rt.max_steps = limits.max_steps;
+        rt.max_depth = limits.max_depth;
+        rt.max_read = limits.max_read_bytes;
+        rt.max_output = limits.max_output;
+        if capture_output { rt.capture = cap; };
+        return rt;
+    };
+
+    bool read_allowed(c8* path) {
+        using this;
+        ensure();
+        if unrestricted { return true; };
+        return interp::policy_file_allowed(patterns, pattern_count, *ap, path, false);
+    };
+
+    bool write_allowed(c8* path) {
+        using this;
+        ensure();
+        if unrestricted { return true; };
+        return interp::policy_file_allowed(patterns, pattern_count, *ap, path, false);
+    };
+
+    // Reads a text file through the capability policy and read-size limit.
+    bool read_text(c8* path, libAether::v0::str::StrView& out) {
+        using this;
+        if !read_allowed(path) { return false; };
+        libAether::v0::io::FileText ft = libAether::v0::io::read_file(path);
+        if !ft.ok { return false; };
+        if limits.max_read_bytes > 0 && u64(ft.len) > limits.max_read_bytes { return false; };
+        out = libAether::v0::str::StrView { .data = (c8*)ft.data, .length = ft.len };
+        return true;
+    };
+
+    bool write_text(c8* path, libAether::v0::str::StrView data) {
+        using this;
+        if !write_allowed(path) { return false; };
+        if limits.max_write_bytes > 0 && u64(data.length) > limits.max_write_bytes { return false; };
+        return libAether::v0::io::write_file(path, (u8*)data.data, data.length);
+    };
+
+    // Scans loaded units for extern("C") blocks and @c_include attributes when
+    // allow_extern_c is false.
+    void check_extern_policy(Program& p) {
+        using this;
+        ensure();
+        if allow_extern_c { return; };
+        for (usize u = 0; u < p.units.len; u = u + 1) {
+            Unit cur = p.units.data[u];
+            for (usize ni = 0; ni < cur.unit.len; ni = ni + 1) {
+                ast::AstNode* n = &cur.unit.nodes[ni];
+                let bad = false;
+                c8* what = "";
+                if n->kind == ast::NodeKind::ExternBlock { bad = true; what = "extern(\"C\") block"; } else if n->kind == ast::NodeKind::ExternFn { bad = true; what = "extern(\"C\") function"; } else if n->kind == ast::NodeKind::Attribute && text::sv_eq_cstr(n->text, "c_include") { bad = true; what = "@c_include header"; };
+                if bad {
+                    text::TextBuf mb;
+                    text::tb_init(mb);
+                    text::tb_str(*ap, mb, what);
+                    text::tb_str(*ap, mb, " is not allowed in this environment; set allow_extern_c to true");
+                    diag::diag_error(p.diags, *ap, 3010, n->span, text::tb_view(mb), libAether::v0::str::from_cstr("enable allow_extern_c for extern(\"C\") and C headers"));
+                };
+            };
+        };
+    };
+
+    bool has_error(diag::DiagList& d) {
+        for (usize i = 0; i < d.len; i = i + 1) {
+            if d.items[i].severity == u8(1) { return true; };
+        };
+        return false;
+    };
+
+    libAether::v0::str::StrView render_diags(diag::DiagList& d, source::SourceManager& sm, bool agent) {
+        using this;
+        ensure();
+        if d.len == 0 { return libAether::v0::str::StrView { .data = "", .length = 0 }; };
+        if agent { return diag::diag_render_agent(d, *ap, sm); };
+        return diag::diag_render(d, *ap, sm);
+    };
+
+    // Parses one source text into a Unit. Does not read other files.
+    bool parse(libAether::v0::str::StrView src, c8* path, Unit& out) {
+        using this;
+        ensure();
+        source::SourceManager sm;
+        source::sm_init(sm);
+        diag::DiagList d;
+        diag::dl_init(d);
+        u32 fid = source::sm_add_file(sm, *ap, path, src);
+        token::TokenList tl = lexer::lex_file(sm, *ap, fid, d);
+        ast::AstUnit au = parser::parse_unit(sm, *ap, tl, d, fid);
+        out = Unit { .unit = au, .tokens = tl, .fid = fid, .path = cstr_dup(libAether::v0::str::from_cstr(path), *ap), .diags = d, .parent_unit = 0,
+                     .cache_hit = false, .dirty = false, .dirty_reason = DIRTY_NONE,
+                     .cache_hash = null, .cache_iface = null, .cache_size = 0u64, .cache_mtime = 0u64 };
+        return !has_error(d);
+    };
+
+    bool parse_file(c8* path, Unit& out) {
+        using this;
+        libAether::v0::str::StrView src;
+        if !read_text(path, src) { return false; };
+        return parse(src, path, out);
+    };
+
+    void prog_init(Program& p) {
+        using this;
+        p.units.init();
+        source::sm_init(p.sm);
+        diag::dl_init(p.diags);
+        process::prog_reset(p.prog);
+        p.analyzed = false;
+        p.comptime_done = false;
+        p.main_read_failed = false;
+    };
+
+    // Loads included files named by @static_include in load order.
+    void load_includes(Program& p) {
+        using this;
+        usize idx = 0;
+        while idx < p.units.len {
+            Unit cur = p.units.data[idx];
+            ast::AstNode* root = ast::ast_get(cur.unit, 1);
+            if root != null {
+                u32 ch = root->first_child;
+                while ch != 0 {
+                    ast::AstNode* attr = ast::ast_get(cur.unit, ch);
+                    if attr == null { break; };
+                    u32 next = attr->next_sibling;
+                    if attr->kind == ast::NodeKind::Attribute && text::sv_eq_cstr(attr->text, "static_include") {
+                        libAether::v0::str::StrView dir = dir_of(cur.path);
+                        u32 sc = attr->first_child;
+                        while sc != 0 {
+                            ast::AstNode* s = ast::ast_get(cur.unit, sc);
+                            if s == null { break; };
+                            if s->kind == ast::NodeKind::StringLit && s->text2.length > 0 {
+                                c8* joined = join_normalise(dir, s->text2, *ap);
+                                let seen = false;
+                                let seen_idx = usize(0);
+                                for (usize k = 0; k < p.units.len; k = k + 1) {
+                                    if text::sv_eq_cstr(libAether::v0::str::from_cstr(p.units.data[k].path), joined) { seen = true; seen_idx = k; };
+                                };
+                                if seen {
+                                    // Report an include cycle with every file in order.
+                                    let in_chain = false;
+                                    usize wk = idx;
+                                    while wk < p.units.len {
+                                        if wk == seen_idx { in_chain = true; break; };
+                                        usize par = p.units.data[wk].parent_unit;
+                                        if par == wk || par >= p.units.len { break; };
+                                        wk = par;
+                                    };
+                                    if in_chain {
+                                        // Collect the path from the current unit up to the ancestor.
+                                        usize chain_len = 0;
+                                        usize ck = idx;
+                                        let guard = 0;
+                                        while ck < p.units.len && guard < 65536 {
+                                            chain_len = chain_len + 1;
+                                            if ck == seen_idx { break; };
+                                            usize par = p.units.data[ck].parent_unit;
+                                            if par == ck || par >= p.units.len { break; };
+                                            ck = par;
+                                            guard = guard + 1;
+                                        };
+                                        usize* chain = libAether::v0::alloc::arena_alloc_type<usize>(*ap, chain_len);
+                                        if chain != null {
+                                            ck = idx;
+                                            for (usize c = 0; c < chain_len; c = c + 1) {
+                                                chain[chain_len - 1 - c] = ck;
+                                                if ck == seen_idx { break; };
+                                                ck = p.units.data[ck].parent_unit;
+                                            };
+                                            text::TextBuf mb;
+                                            text::tb_init(mb);
+                                            text::tb_str(*ap, mb, "include cycle: ");
+                                            for (usize c = 0; c < chain_len; c = c + 1) {
+                                                if c > 0 { text::tb_str(*ap, mb, " -> "); };
+                                                text::tb_str(*ap, mb, p.units.data[chain[c]].path);
+                                            };
+                                            text::tb_str(*ap, mb, " -> ");
+                                            text::tb_str(*ap, mb, p.units.data[seen_idx].path);
+                                            diag::diag_error(p.diags, *ap, 3005, attr->span, text::tb_view(mb), libAether::v0::str::from_cstr("remove one @static_include edge to break the cycle"));
+                                        };
+                                    };
+                                } else {
+                                    if limits.max_files > 0 && p.units.len >= usize(limits.max_files) {
+                                        diag::diag_error(p.diags, *ap, 3003, attr->span, libAether::v0::str::from_cstr("too many included files"), libAether::v0::str::from_cstr("raise the include limit or reduce @static_include files"));
+                                    } else {
+                                        libAether::v0::str::StrView text_in;
+                                        let stamp_ok = false;
+                                        u64 cs = 0u64;
+                                        u64 cm = 0u64;
+                                        if cache_enabled && read_allowed(joined) {
+                                            if catpp_file_stamp(joined, &cs, &cm) != 0 { stamp_ok = true; };
+                                        };
+                                        cache_manifest_ensure();
+                                        let cache_hit = false;
+                                        if cache_enabled && stamp_ok {
+                                            CacheRecord* old = null;
+                                            if cache_manifest.ok { old = cache_manifest_find(cache_manifest, joined); };
+                                            if old != null && old.size == cs && old.mtime == cm && cache_hash_valid(old.hash) {
+                                                Unit cu;
+                                                if cache_load_unit(p, *ap, cache_dir, joined, cs, cm, old.hash, limits.max_read_bytes, idx, cu) {
+                                                    p.units.push(*ap, cu);
+                                                    cache_hit = true;
+                                                };
+                                            };
+                                        };
+                                        if !cache_hit {
+                                            if !read_text(joined, text_in) {
+                                                text::TextBuf mb;
+                                                text::tb_init(mb);
+                                                if unrestricted {
+                                                    text::tb_str(*ap, mb, "cannot read included file `");
+                                                    text::tb_str(*ap, mb, joined);
+                                                    text::tb_str(*ap, mb, "`");
+                                                    diag::diag_error(p.diags, *ap, 3003, attr->span, text::tb_view(mb), libAether::v0::str::from_cstr("check the path of the @static_include entry"));
+                                                } else {
+                                                    text::tb_str(*ap, mb, "file access denied for included file `");
+                                                    text::tb_str(*ap, mb, joined);
+                                                    text::tb_str(*ap, mb, "`; allow its directory with make_symbol_available<libAether::Sandbox::AllowDirectory<\"./dir/\", _>>()");
+                                                    diag::diag_error(p.diags, *ap, 3003, attr->span, text::tb_view(mb), libAether::v0::str::from_cstr("grant an AllowDirectory pattern or set unrestricted"));
+                                                };
+                                            } else {
+                                                c8* chash = null;
+                                                if cache_enabled { chash = cache_hash_text(*ap, text_in); };
+                                                if cache_enabled && stamp_ok && chash != null {
+                                                    Unit cu;
+                                                    if cache_load_unit(p, *ap, cache_dir, joined, cs, cm, chash, limits.max_read_bytes, idx, cu) {
+                                                        p.units.push(*ap, cu);
+                                                        cache_hit = true;
+                                                    };
+                                                };
+                                                if !cache_hit {
+                                                    usize diag_before = p.diags.len;
+                                                    u32 nfid = source::sm_add_file(p.sm, *ap, joined, text_in);
+                                                    token::TokenList ntl = lexer::lex_file(p.sm, *ap, nfid, p.diags);
+                                                    ast::AstUnit nunit = parser::parse_unit(p.sm, *ap, ntl, p.diags, nfid);
+                                                    Unit lf = Unit { .unit = nunit, .tokens = ntl, .fid = nfid, .path = cstr_dup(libAether::v0::str::from_cstr(joined), *ap), .diags = p.diags, .parent_unit = idx,
+                                                                    .cache_hit = false, .dirty = false, .dirty_reason = DIRTY_NONE,
+                                                                    .cache_hash = chash, .cache_iface = null, .cache_size = cs, .cache_mtime = cm };
+                                                    p.units.push(*ap, lf);
+                                                    if stamp_ok && p.diags.len == diag_before && cache_store && chash != null {
+                                                        cache_store_unit(*ap, cache_dir, joined, cs, cm, chash, nfid, text_in, ntl, nunit);
+                                                    };
+                                                };
+                                            };
+                                        };
+                                    };
+                                };
+                            };
+                            sc = s->next_sibling;
+                        };
+                    };
+                    ch = next;
+                };
+            };
+            idx = idx + 1;
+        };
+    };
+
+    // Builds the per-file manifest records and module dirty set after all units
+    // load, then rewrites the manifest when cache_store is on. The dirty set
+    // tracks: own content hash, resolved @static_include edge paths and their
+    // hashes (with transitive propagation), and a conservative interface hash
+    // per module (constants, comptime definitions, types, signatures, traits,
+    // macros and attributes). A changed interface marks every module dirty;
+    // normal function body changes mark the owning module and its include
+    // dependents. Whole-program stages (analyze, typeof, comptime, prove,
+    // codegen) are not skipped, so they remain effectively always dirty.
+    void cache_finish_load(Program& p) {
+        using this;
+        ensure();
+        if !cache_enabled || cache_dir == null || cache_dir[0] == 0 {
+            usize ci = 0;
+            while ci < p.units.len { p.units.data[ci].dirty = true; p.units.data[ci].dirty_reason = DIRTY_MANIFEST; ci = ci + 1; };
+            return;
+        };
+        bool had_error = has_error(p.diags);
+        CacheManifest nm;
+        nm.ok = true;
+        nm.items = null;
+        nm.len = p.units.len;
+        nm.cap = p.units.len;
+        if p.units.len > 0 {
+            nm.items = libAether::v0::alloc::arena_alloc_type<CacheRecord>(*ap, p.units.len);
+            if nm.items == null {
+                usize ci = 0;
+                while ci < p.units.len { p.units.data[ci].dirty = true; p.units.data[ci].dirty_reason = DIRTY_MANIFEST; ci = ci + 1; };
+                return;
+            };
+        };
+        usize i = 0;
+        while i < p.units.len {
+            Unit* up = &p.units.data[i];
+            CacheRecord rec;
+            rec.path = up->path;
+            rec.size = up->cache_size;
+            rec.mtime = up->cache_mtime;
+            rec.hash = up->cache_hash;
+            if rec.hash == null {
+                libAether::v0::str::StrView empty_sv = libAether::v0::str::StrView { .data = "", .length = 0 };
+                rec.hash = cache_hash_text(*ap, empty_sv);
+                up->cache_hash = rec.hash;
+            };
+            CacheRecord* old = null;
+            if cache_manifest.ok { old = cache_manifest_find(cache_manifest, up->path); };
+            c8* iface = null;
+            if old != null && cache_hash_valid(old.hash) && cache_cstr_eq(old.hash, rec.hash) && cache_hash_valid(old.iface) {
+                iface = old.iface;
+            } else {
+                iface = (c8*)libAether::v0::alloc::arena_alloc_bytes(*ap, 65, 1);
+                if iface != null { cache_interface_hash(*up, *ap, iface); iface[64] = 0; };
+            };
+            up->cache_iface = iface;
+            rec.iface = iface;
+            usize dep_len = 0;
+            CacheDep* deps = cache_collect_unit_deps(p, *up, *ap, dep_len);
+            rec.deps = deps;
+            rec.dep_len = dep_len;
+            nm.items[i] = rec;
+            i = i + 1;
+        };
+        bool manifest_ok = cache_manifest.ok && !had_error;
+        if manifest_ok {
+            bool interface_changed = false;
+            bool set_changed = false;
+            i = 0;
+            while i < p.units.len {
+                Unit* up = &p.units.data[i];
+                up->dirty = false;
+                up->dirty_reason = DIRTY_NONE;
+                CacheRecord* old = cache_manifest_find(cache_manifest, up->path);
+                if old == null {
+                    up->dirty = true;
+                    up->dirty_reason = up->dirty_reason + DIRTY_NEW;
+                    set_changed = true;
+                } else {
+                    if !cache_hash_valid(old.hash) || !cache_cstr_eq(old.hash, up->cache_hash) {
+                        up->dirty = true;
+                        up->dirty_reason = up->dirty_reason + DIRTY_OWN;
+                    };
+                    if !cache_hash_valid(old.iface) || !cache_hash_valid(up->cache_iface) || !cache_cstr_eq(old.iface, up->cache_iface) {
+                        interface_changed = true;
+                    };
+                    if !cache_deps_equal(*old, nm.items[i].deps, nm.items[i].dep_len) {
+                        up->dirty = true;
+                        up->dirty_reason = up->dirty_reason + DIRTY_INCLUDE;
+                    };
+                };
+                i = i + 1;
+            };
+            usize oi = 0;
+            while oi < cache_manifest.len {
+                if cache_manifest_find(nm, cache_manifest.items[oi].path) == null { set_changed = true; break; };
+                oi = oi + 1;
+            };
+            if set_changed {
+                i = 0;
+                while i < p.units.len { p.units.data[i].dirty = true; p.units.data[i].dirty_reason = p.units.data[i].dirty_reason + DIRTY_SET; i = i + 1; };
+            };
+            if interface_changed {
+                i = 0;
+                while i < p.units.len { p.units.data[i].dirty = true; p.units.data[i].dirty_reason = p.units.data[i].dirty_reason + DIRTY_INTERFACE; i = i + 1; };
+            };
+            // Propagate dirty through include edges transitively.
+            let again = true;
+            usize guard = 0;
+            while again && guard <= p.units.len + 1 {
+                again = false;
+                guard = guard + 1;
+                i = 0;
+                while i < p.units.len {
+                    if !p.units.data[i].dirty {
+                        let hit = false;
+                        usize di = 0;
+                        CacheDep* deps = nm.items[i].deps;
+                        while di < nm.items[i].dep_len {
+                            usize k = 0;
+                            while k < p.units.len {
+                                if cache_cstr_eq(p.units.data[k].path, deps[di].path) && p.units.data[k].dirty { hit = true; break; };
+                                k = k + 1;
+                            };
+                            if hit { break; };
+                            di = di + 1;
+                        };
+                        if hit {
+                            p.units.data[i].dirty = true;
+                            p.units.data[i].dirty_reason = p.units.data[i].dirty_reason + DIRTY_INCLUDE;
+                            again = true;
+                        };
+                    };
+                    i = i + 1;
+                };
+            };
+        } else {
+            i = 0;
+            while i < p.units.len { p.units.data[i].dirty = true; p.units.data[i].dirty_reason = DIRTY_MANIFEST; i = i + 1; };
+        };
+        if cache_store && !had_error {
+            if p.units.len == 0 || nm.items != null { cache_manifest_write(*ap, cache_dir, nm); };
+        };
+        cache_manifest = nm;
+        cache_manifest_loaded = true;
+    };
+
+    // Loads main source text plus its includes. Does not analyze.
+    bool load_source(libAether::v0::str::StrView src, c8* path, Program& p) {
+        using this;
+        ensure();
+        prog_init(p);
+        c8* norm = join_normalise(libAether::v0::str::from_cstr(""), libAether::v0::str::from_cstr(path), *ap);
+        let stamp_ok = false;
+        u64 cs = u64(src.length);
+        u64 cm = 0u64;
+        if cache_enabled && read_allowed(path) {
+            if catpp_file_stamp(norm, &cs, &cm) != 0 { stamp_ok = true; }
+            else { cs = u64(src.length); cm = 0u64; };
+        };
+        cache_manifest_ensure();
+        c8* chash = null;
+        let cache_hit = false;
+        if cache_enabled {
+            chash = cache_hash_text(*ap, src);
+            if stamp_ok && chash != null {
+                Unit cu;
+                if cache_load_unit(p, *ap, cache_dir, norm, cs, cm, chash, limits.max_read_bytes, 0, cu) {
+                    p.units.push(*ap, cu);
+                    cache_hit = true;
+                };
+            };
+        };
+        if !cache_hit {
+            u32 fid = source::sm_add_file(p.sm, *ap, norm, src);
+            token::TokenList tl = lexer::lex_file(p.sm, *ap, fid, p.diags);
+            ast::AstUnit au = parser::parse_unit(p.sm, *ap, tl, p.diags, fid);
+            Unit mainu = Unit { .unit = au, .tokens = tl, .fid = fid, .path = cstr_dup(libAether::v0::str::from_cstr(norm), *ap), .diags = p.diags, .parent_unit = 0,
+                                .cache_hit = false, .dirty = false, .dirty_reason = DIRTY_NONE,
+                                .cache_hash = chash, .cache_iface = null, .cache_size = cs, .cache_mtime = cm };
+            p.units.push(*ap, mainu);
+            if cache_enabled && stamp_ok && !has_error(p.diags) && cache_store && chash != null {
+                cache_store_unit(*ap, cache_dir, norm, cs, cm, chash, 0u32, src, tl, au);
+            };
+        };
+        load_includes(p);
+        check_extern_policy(p);
+        cache_finish_load(p);
+        return !has_error(p.diags);
+    };
+
+    // Loads a file through the capability policy. A manifest stamp hit uses the
+    // stored content hash and parsed entry without reading or lexing the file.
+    bool load(c8* path, Program& p) {
+        using this;
+        ensure();
+        prog_init(p);
+        c8* norm = join_normalise(libAether::v0::str::from_cstr(""), libAether::v0::str::from_cstr(path), *ap);
+        cache_manifest_ensure();
+        let stamp_ok = false;
+        u64 cs = 0u64;
+        u64 cm = 0u64;
+        if cache_enabled && read_allowed(path) {
+            if catpp_file_stamp(norm, &cs, &cm) != 0 { stamp_ok = true; };
+        };
+        if cache_enabled && stamp_ok && cache_manifest.ok {
+            CacheRecord* old = cache_manifest_find(cache_manifest, norm);
+            if old != null && old.size == cs && old.mtime == cm && cache_hash_valid(old.hash) {
+                Unit cu;
+                if cache_load_unit(p, *ap, cache_dir, norm, cs, cm, old.hash, limits.max_read_bytes, 0, cu) {
+                    p.units.push(*ap, cu);
+                    load_includes(p);
+                    check_extern_policy(p);
+                    cache_finish_load(p);
+                    return !has_error(p.diags);
+                };
+            };
+        };
+        libAether::v0::str::StrView src;
+        if !read_text(path, src) {
+            p.main_read_failed = true;
+            if !read_allowed(path) {
+                text::TextBuf mb;
+                text::tb_init(mb);
+                text::tb_str(*ap, mb, "file access denied for `");
+                text::tb_str(*ap, mb, path);
+                text::tb_str(*ap, mb, "`; allow its directory with make_symbol_available<libAether::Sandbox::AllowDirectory<\"./dir/\", _>>()");
+                diag::diag_error(p.diags, *ap, 3003, source::span_make(0, 0, 0), text::tb_view(mb), libAether::v0::str::from_cstr("grant an AllowDirectory pattern or set unrestricted"));
+            };
+            return false;
+        };
+        return load_source(src, path, p);
+    };
+
+    ast::AstUnit* unit_array(Program& p, usize& count) {
+        using this;
+        count = p.units.len;
+        ast::AstUnit* arr = alloc_units(*ap, count + 1);
+        if arr == null { return null; };
+        for (usize i = 0; i < count; i = i + 1) { arr[i] = p.units.data[i].unit; };
+        return arr;
+    };
+
+    // Runs symbols, name resolution and typeof text resolution. No comptime.
+    bool analyze(Program& p, Analysis& out) {
+        using this;
+        ensure();
+        last_analyze_ms = 0u64;
+        last_typeof_ms = 0u64;
+        if !p.analyzed && p.units.len > 0 {
+            usize count = 0;
+            ast::AstUnit* arr = unit_array(p, count);
+            if arr != null {
+                u64 t0 = catpp_now_ms();
+                p.prog = process::analyze(arr, count, p.sm, *ap, p.diags, release);
+                p.prog.release = release;
+                last_analyze_ms = catpp_now_ms() - t0;
+                u64 t1 = catpp_now_ms();
+                process::resolve_typeof(p.prog, arr, count, p.sm, *ap, p.diags);
+                last_typeof_ms = catpp_now_ms() - t1;
+                for (usize i = 0; i < count; i = i + 1) { p.units.data[i].unit = arr[i]; };
+            };
+            p.analyzed = true;
+        };
+        out.prog = &p;
+        out.ok = !has_error(p.diags);
+        return out.ok;
+    };
+
+    // Renders diagnostics from an analysis (or loaded program) without comptime.
+    void check(Program& p, CheckResult& out) {
+        using this;
+        out.ok = !has_error(p.diags);
+        out.has_error = !out.ok;
+        out.diags = p.diags;
+        out.rendered = render_diags(p.diags, p.sm, false);
+    };
+
+    void check_analysis(Analysis& an, CheckResult& out) {
+        using this;
+        if an.prog == null { out.ok = false; out.has_error = true; return; };
+        check(*an.prog, out);
+    };
+
+    // Runs comptime globals and macro expansion. Runs analyze first if needed.
+    bool run_comptime(Analysis& an, Prepared& out) {
+        using this;
+        if an.prog == null {
+            out.prog = null;
+            out.ok = false;
+            text::tb_init(out.output);
+            return false;
+        };
+        Program& p = *an.prog;
+        if !p.analyzed {
+            Analysis tmp;
+            analyze(p, tmp);
+        };
+        last_comptime_ms = 0u64;
+        last_prove_ms = 0u64;
+        if !p.comptime_done && p.units.len > 0 {
+            usize count = 0;
+            ast::AstUnit* arr = unit_array(p, count);
+            if arr != null {
+                text::tb_init(out.output);
+                interp::Runtime rt = make_rt(&out.output);
+                u64 t0 = catpp_now_ms();
+                interp::comptime_pass_rt(p.prog, arr, count, p.sm, *ap, p.diags, &rt);
+                last_comptime_ms = catpp_now_ms() - t0;
+                for (usize i = 0; i < count; i = i + 1) { p.units.data[i].unit = arr[i]; };
+                u64 t1 = catpp_now_ms();
+                process::prove_contracts(arr, count, p.sm, *ap, p.diags, release);
+                last_prove_ms = catpp_now_ms() - t1;
+                p.comptime_done = true;
+            };
+        } else {
+            text::tb_init(out.output);
+        };
+        if !allow_extern_c && p.units.len > 0 && !has_error(p.diags) { check_extern_policy(p); };
+        out.prog = &p;
+        out.ok = !has_error(p.diags);
+        return out.ok;
+    };
+
+    bool prepare(Program& p, Prepared& out) {
+        using this;
+        Analysis an;
+        analyze(p, an);
+        return run_comptime(an, out);
+    };
+
+    bool emit_c(Prepared& pr, libAether::v0::str::StrView generator, EmitResult& out) {
+        using this;
+        ensure();
+        diag::dl_init(out.diags);
+        out.ok = false;
+        out.has_error = false;
+        out.error = libAether::v0::str::StrView { .data = "", .length = 0 };
+        out.c = libAether::v0::str::StrView { .data = "", .length = 0 };
+        if pr.prog == null {
+            out.error = libAether::v0::str::from_cstr("no prepared program");
+            out.has_error = true;
+            return false;
+        };
+        if generator.length > 0 && !text::sv_eq_cstr(generator, "AetherC") {
+            out.error = libAether::v0::str::from_cstr("generator is not implemented in v0");
+            out.has_error = true;
+            return false;
+        };
+        Program& p = *pr.prog;
+        usize count = 0;
+        ast::AstUnit* arr = unit_array(p, count);
+        if arr == null {
+            out.error = libAether::v0::str::from_cstr("out of memory");
+            out.has_error = true;
+            return false;
+        };
+        out.c = aetherc::generate_units(p.prog, arr, count, p.sm, *ap, out.diags);
+        out.has_error = has_error(out.diags);
+        out.ok = !out.has_error;
+        return out.ok;
+    };
+
+    bool emit_c_split(Prepared& pr, libAether::v0::str::StrView generator, EmitSplitResult& out) {
+        using this;
+        ensure();
+        diag::dl_init(out.diags);
+        out.ok = false;
+        out.has_error = false;
+        out.error = libAether::v0::str::StrView { .data = "", .length = 0 };
+        out.split.header = libAether::v0::str::StrView { .data = "", .length = 0 };
+        out.split.units = null;
+        out.split.count = 0;
+        out.split.combined = false;
+        if pr.prog == null {
+            out.error = libAether::v0::str::from_cstr("no prepared program");
+            out.has_error = true;
+            return false;
+        };
+        if generator.length > 0 && !text::sv_eq_cstr(generator, "AetherC") {
+            out.error = libAether::v0::str::from_cstr("generator is not implemented in v0");
+            out.has_error = true;
+            return false;
+        };
+        Program& p = *pr.prog;
+        usize count = 0;
+        ast::AstUnit* arr = unit_array(p, count);
+        if arr == null {
+            out.error = libAether::v0::str::from_cstr("out of memory");
+            out.has_error = true;
+            return false;
+        };
+        out.split = aetherc::generate_split_units(p.prog, arr, count, p.sm, *ap, out.diags);
+        out.has_error = has_error(out.diags);
+        out.ok = !out.has_error;
+        return out.ok;
+    };
+
+    RunResult run_prepared(Prepared& pr, Args args) {
+        using this;
+        RunResult out;
+        diag::dl_init(out.diags);
+        out.ok = false;
+        out.code = 1;
+        out.has_error = false;
+        text::TextBuf cap;
+        text::tb_init(cap);
+        out.output = libAether::v0::str::StrView { .data = "", .length = 0 };
+        if pr.prog == null {
+            out.has_error = true;
+            out.output = text::tb_view(cap);
+            return out;
+        };
+        Program& p = *pr.prog;
+        diag::DiagList rd;
+        diag::dl_init(rd);
+        if !p.analyzed {
+            Analysis an;
+            analyze(p, an);
+        };
+        usize count = 0;
+        ast::AstUnit* arr = unit_array(p, count);
+        if arr == null {
+            out.has_error = true;
+            return out;
+        };
+        interp::Runtime rt = make_rt(&cap);
+        i32 argc = args.argc;
+        c8** argv = args.argv;
+        i64 code = interp::run_with_program_rt(p.prog, arr, count, p.sm, *ap, argc, argv, rd, &rt);
+        for (usize i = 0; i < count; i = i + 1) { p.units.data[i].unit = arr[i]; };
+        out.diags = rd;
+        out.has_error = has_error(rd);
+        out.ok = !out.has_error && code >= 0;
+        out.code = i32(code);
+        out.output = text::tb_view(cap);
+        return out;
+    };
+
+    bool run(Prepared& pr, Args args, RunResult& out) {
+        using this;
+        out = run_prepared(pr, args);
+        return out.ok;
+    };
+
+    // Creates a persistent interpreter session over a prepared program.
+    bool session(Prepared& pr, Session& out) {
+        using this;
+        out.ready = false;
+        out.ip = null;
+        out.prog = null;
+        text::tb_init(out.output);
+        if pr.prog == null { return false; };
+        Program& p = *pr.prog;
+        if !p.analyzed {
+            Analysis an;
+            analyze(p, an);
+        };
+        if !p.comptime_done {
+            Prepared tmp;
+            Analysis an;
+            an.prog = &p;
+            run_comptime(an, tmp);
+        };
+        usize count = 0;
+        ast::AstUnit* arr = unit_array(p, count);
+        if arr == null { return false; };
+        out.rt = make_rt(&out.output);
+        out.ip = interp::session_new(*ap, p.prog, arr, count, p.sm, p.diags, &out.rt);
+        for (usize i = 0; i < count; i = i + 1) { p.units.data[i].unit = arr[i]; };
+        out.prog = &p;
+        out.ready = out.ip != null;
+        return out.ready;
+    };
+
+    void bindings_new(Bindings& b) {
+        b.items = null;
+        b.len = 0;
+        b.cap = 0;
+    };
+
+    bool bindings_add(Bindings& b, c8* name, Value v) {
+        using this;
+        ensure();
+        if b.len >= b.cap {
+            usize ncap = b.cap * 2;
+            if ncap < 8 { ncap = 8; };
+            Binding* arr = alloc_bindings(*ap, ncap);
+            if arr == null { return false; };
+            for (usize i = 0; i < b.len; i = i + 1) { arr[i] = b.items[i]; };
+            b.items = arr;
+            b.cap = ncap;
+        };
+        Binding item = Binding { .name = libAether::v0::str::from_cstr(name), .value = v };
+        b.items[b.len] = item;
+        b.len = b.len + 1;
+        return true;
+    };
+
+    bool session_bind(Session& s, c8* name, Value v) {
+        using this;
+        if !s.ready || s.ip == null { return false; };
+        interp::session_bind(*s.ip, *ap, libAether::v0::str::from_cstr(name), to_interp(v));
+        return true;
+    };
+
+    bool session_apply(Session& s, Bindings& b) {
+        using this;
+        if !s.ready || s.ip == null { return false; };
+        for (usize i = 0; i < b.len; i = i + 1) {
+            interp::session_bind(*s.ip, *ap, b.items[i].name, to_interp(b.items[i].value));
+        };
+        return true;
+    };
+
+    bool session_eval_text(Session& s, c8* text, EvalResult& out) {
+        using this;
+        out.ok = false;
+        out.has_error = true;
+        out.code = 1007u32;
+        out.val = value_void();
+        out.message = libAether::v0::str::StrView { .data = "", .length = 0 };
+        out.output = libAether::v0::str::StrView { .data = "", .length = 0 };
+        if !s.ready || s.ip == null {
+            out.message = libAether::v0::str::from_cstr("session is not ready");
+            return false;
+        };
+        text::tb_init(s.output);
+        interp::Value iv = interp::val_void();
+        libAether::v0::str::StrView msg;
+        u32 code = interp::session_eval(*s.ip, *ap, libAether::v0::str::from_cstr(text), iv, msg);
+        out.code = code;
+        out.ok = code == 0;
+        out.has_error = code != 0;
+        out.val = from_interp(iv);
+        out.message = msg;
+        out.output = text::tb_view(s.output);
+        return out.ok;
+    };
+
+    // Evaluates one expression (or statement) in a session.
+    bool eval(Session& s, c8* expr, EvalResult& out) {
+        using this;
+        return session_eval_text(s, expr, out);
+    };
+
+    // Runs statement source in a session; state changes persist.
+    bool exec(Session& s, c8* code, EvalResult& out) {
+        using this;
+        return session_eval_text(s, code, out);
+    };
+};
+
+// Full host preset for the CLI: unrestricted symbol/file access, extern("C")
+// allowed, wide limits, no output capture.
+pub Environment environment_full() {
+    Environment e = Environment();
+    e.overflow_cb = null;
+    e.unrestricted = true;
+    e.allow_extern_c = true;
+    e.capture_output = false;
+    e.limits = limits_full();
+    return e;
+};
+};

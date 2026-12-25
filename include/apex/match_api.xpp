@@ -1,0 +1,206 @@
+// APEX match API: slots, match results and match_* entry points.
+pub module libAether {
+    @static_root: true;
+
+    pub module v0 {
+        pub module apex {
+            // ---------------------------------------------------------------- match API
+            pub struct SlotValue {
+                public:
+                libAether::v0::str::StrView name;
+                ApexValue value;
+                libAether::v0::str::StrView raw;
+            };
+
+            pub struct MatchResult {
+                public:
+                bool found_path;
+                bool finished;
+                u64 path_id;
+                usize start;
+                usize end;
+                libAether::v0::str::StrView text;
+                SlotValue* slots;
+                usize slots_len;
+                usize memo_hits;
+                usize memo_misses;
+                usize memo_entries;
+            };
+
+            pub ApexPath* find_path(ApexProgram& s, u64 id) {
+                usize i = 0;
+                while i < s.paths_len {
+                    if s.paths[i].id == id { return &s.paths[i]; };
+                    i = i + 1;
+                };
+                return null;
+            };
+
+            pub ApexPath* find_path_name(ApexProgram& s, libAether::v0::str::StrView name) {
+                if name.length == 0 { return null; };
+                usize i = 0;
+                while i < s.paths_len {
+                    if libAether::v0::str::eq(s.paths[i].name, name) { return &s.paths[i]; };
+                    i = i + 1;
+                };
+                return null;
+            };
+
+            pub ApexPath* find_path_unnamed(ApexProgram& s) {
+                usize i = 0;
+                while i < s.paths_len {
+                    if s.paths[i].name.length == 0 { return &s.paths[i]; };
+                    i = i + 1;
+                };
+                return null;
+            };
+
+            pub ApexNode* find_slot_node(ApexNode* n, libAether::v0::str::StrView name) {
+                if n == null { return null; };
+                if n->kind == ApexNodeKind::Slot && libAether::v0::str::eq(n->text, name) { return n; };
+                usize i = 0;
+                while i < n->nkids {
+                    ApexNode* hit = find_slot_node(n->kids[i], name);
+                    if hit != null { return hit; };
+                    i = i + 1;
+                };
+                return null;
+            };
+
+            pub bool node_has_list_slot(ApexNode* n, libAether::v0::str::StrView name) {
+                if n == null { return false; };
+                if n->kind == ApexNodeKind::Slot && n->is_list && libAether::v0::str::eq(n->text, name) { return true; };
+                usize i = 0;
+                while i < n->nkids {
+                    if node_has_list_slot(n->kids[i], name) { return true; };
+                    i = i + 1;
+                };
+                return false;
+            };
+
+            pub bool slots_has(SlotValue* arr, usize n, libAether::v0::str::StrView name) {
+                usize i = 0;
+                while i < n {
+                    if libAether::v0::str::eq(arr[i].name, name) { return true; };
+                    i = i + 1;
+                };
+                return false;
+            };
+
+            pub void collect_slots(libAether::v0::alloc::Arena& a, Binding* env, SlotValue** out_arr, usize& out_len) {
+                out_arr[0] = null;
+                out_len = 0;
+                if env == null { return; };
+                usize total = 0;
+                Binding* c = env;
+                while c != null {
+                    total = total + 1;
+                    c = c->next;
+                };
+                if total == 0 { return; };
+                SlotValue* arr = libAether::v0::alloc::arena_alloc_type<SlotValue>(a, total);
+                if arr == null { return; };
+                usize n = 0;
+                c = env;
+                while c != null {
+                    if !slots_has(arr, n, c->name) {
+                        arr[n].name = c->name;
+                        arr[n].value = c->value;
+                        arr[n].raw = c->raw;
+                        n = n + 1;
+                    };
+                    c = c->next;
+                };
+                out_arr[0] = arr;
+                out_len = n;
+            };
+
+            pub SlotValue* result_slot(MatchResult& r, libAether::v0::str::StrView name) {
+                usize i = 0;
+                while i < r.slots_len {
+                    if libAether::v0::str::eq(r.slots[i].name, name) { return &r.slots[i]; };
+                    i = i + 1;
+                };
+                return null;
+            };
+
+            pub MatchResult empty_match_result(u64 path_id, usize start) {
+                return MatchResult {
+                    .found_path = false,
+                    .finished = false,
+                    .path_id = path_id,
+                    .start = start,
+                    .end = start,
+                    .text = libAether::v0::str::StrView { .data = null, .length = 0 },
+                    .slots = null,
+                    .slots_len = 0,
+                    .memo_hits = 0,
+                    .memo_misses = 0,
+                    .memo_entries = 0
+                };
+            };
+
+            MatchResult match_path_impl(libAether::v0::alloc::Arena& a, ApexContext& ctx, ApexProgram& s, u64 path_id, libAether::v0::str::StrView input, Unit* units, usize unit_count, usize start, bool umode) {
+                ApexPath* p = find_path(s, path_id);
+                usize lim = unit_count;
+                if !umode { lim = input.length; };
+                if p == null || start > lim {
+                    return empty_match_result(path_id, start);
+                };
+                MatchCtx m;
+                if umode { match_ctx_init_units(m, ctx, units, unit_count); }
+                else { match_ctx_init(m, ctx, input); };
+                m.progress = start;
+                m.best_env = m.env;
+                usize out = start;
+                bool ok = match_node(a, m, p->body, start, null, out);
+                usize end = m.progress;
+                if ok { end = out; };
+                if end > lim { end = lim; };
+                if end < start { end = start; };
+                Binding* env = m.best_env;
+                if ok { env = m.env; };
+                SlotValue* slots = null;
+                usize slots_len = 0;
+                collect_slots(a, env, &slots, slots_len);
+                MatchResult r = empty_match_result(path_id, start);
+                r.found_path = true;
+                r.finished = ok;
+                r.end = end;
+                r.text = in_slice(a, m, start, end);
+                r.slots = slots;
+                r.slots_len = slots_len;
+                r.memo_hits = m.memo_hits;
+                r.memo_misses = m.memo_misses;
+                r.memo_entries = m.memo_entries;
+                return r;
+            };
+
+            pub MatchResult match_path_at(libAether::v0::alloc::Arena& a, ApexContext& ctx, ApexProgram& s, u64 path_id, libAether::v0::str::StrView input, usize start) {
+                return match_path_impl(a, ctx, s, path_id, input, null, 0, start, false);
+            };
+
+            pub MatchResult match_path(libAether::v0::alloc::Arena& a, ApexContext& ctx, ApexProgram& s, u64 path_id, libAether::v0::str::StrView input) {
+                return match_path_at(a, ctx, s, path_id, input, 0);
+            };
+
+            pub MatchResult match_default(libAether::v0::alloc::Arena& a, ApexContext& ctx, ApexProgram& s, libAether::v0::str::StrView input) {
+                return match_path_at(a, ctx, s, 0, input, 0);
+            };
+
+            // Unit-domain match API for token and AST streams. `units` live in
+            // the caller's arena; start/end in the result are unit indices.
+            pub MatchResult match_units_path_at(libAether::v0::alloc::Arena& a, ApexContext& ctx, ApexProgram& s, u64 path_id, Unit* units, usize unit_count, usize start) {
+                return match_path_impl(a, ctx, s, path_id, libAether::v0::str::StrView { .data = "", .length = 0 }, units, unit_count, start, true);
+            };
+
+            pub MatchResult match_units_path(libAether::v0::alloc::Arena& a, ApexContext& ctx, ApexProgram& s, u64 path_id, Unit* units, usize unit_count) {
+                return match_units_path_at(a, ctx, s, path_id, units, unit_count, 0);
+            };
+
+            pub MatchResult match_units_default(libAether::v0::alloc::Arena& a, ApexContext& ctx, ApexProgram& s, Unit* units, usize unit_count) {
+                return match_units_path_at(a, ctx, s, 0, units, unit_count, 0);
+            };
+        };
+    };
+};

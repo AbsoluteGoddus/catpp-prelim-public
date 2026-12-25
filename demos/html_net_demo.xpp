@@ -1,0 +1,74 @@
+// Manual demo: serve one HTML page over a real loopback TCP socket.
+// Run: ./build/catpp.exe demos/html_net_demo.xpp -g AetherC --run
+@static_include: ["../include/libAether/HTML.xpp", "../include/libAether/Net.xpp", "../include/libAether/v0/print.xpp"];
+
+extern("C") {
+    i32 fflush(void* stream);
+};
+
+libAether::Net::Response demo_handler(libAether::Net::Request req) {
+    libAether::Net::Response resp;
+    if !req.path.equals_cstr("/") {
+        resp.status = 404u16;
+        resp.content_type.append_cstr("text/plain");
+        resp.body.append_cstr("not found");
+        return resp;
+    };
+    resp.status = 200u16;
+    resp.content_type.append_cstr("text/html; charset=utf-8");
+    libAether::HTML::Builder b;
+    b.raw("<!DOCTYPE html>");
+    b.open("html");
+    b.open("head");
+    b.open("title");
+    b.text("Catpp HTML + Net demo");
+    b.close("title");
+    b.close("head");
+    b.open("body");
+    b.open("h1");
+    b.text("Hello from X++");
+    b.close("h1");
+    b.begin("p");
+    b.attr("class", "note");
+    b.end_begin();
+    b.text("Served over a real TCP socket by libAether::Net.");
+    b.close("p");
+    b.begin("a");
+    b.attr("href", "/?a=1&b=2");
+    b.end_begin();
+    b.text("a & b < c");
+    b.close("a");
+    b.close("body");
+    b.close("html");
+    resp.body = b.build();
+    b.destroy();
+    return resp;
+};
+
+i32 main() {
+    libAether::Net::Server srv;
+    libAether::v0::alloc::Result<u16, libAether::Net::Error> lr = srv.listen(0u16);
+    u16 port = 0u16;
+    switch (lr) {
+        libAether::v0::alloc::Result<u16, libAether::Net::Error>::Success: { port = lr.val; };
+        libAether::v0::alloc::Result<u16, libAether::Net::Error>::Error: { return 1; };
+    };
+    libAether::v0::print::print("http://127.0.0.1:%u/\n", u32(port));
+    fflush(null);
+    let done = false;
+    let rc = 0;
+    while !done {
+        libAether::v0::alloc::Result<usize, libAether::Net::Error> served = srv.serve_one(&demo_handler);
+        switch (served) {
+            libAether::v0::alloc::Result<usize, libAether::Net::Error>::Success: { done = true; };
+            libAether::v0::alloc::Result<usize, libAether::Net::Error>::Error: {
+                switch (served.err) {
+                    libAether::Net::Error::TimedOut: { };
+                    default: { done = true; rc = 2; };
+                };
+            };
+        };
+    };
+    srv.close();
+    return rc;
+};

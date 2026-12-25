@@ -1,0 +1,343 @@
+// Catpp v0 workspace split: complete.
+pub module workspace {
+    @static_root: true;
+
+// ------------------------------------------------------------------ completion
+
+libAether::v0::str::StrView selection_range(libAether::v0::alloc::Arena& a, query::Doc& d, query::Symbol& s) {
+    query::LspPos p1 = query::doc_pos(d, s.start);
+    query::LspPos p2 = query::doc_pos(d, s.end);
+    text::TextBuf b;
+    text::tb_init(b);
+    o_str(a, b, "{\"start\":{\"line\":");
+    o_num(a, b, i64(p1.line));
+    o_str(a, b, ",\"character\":");
+    o_num(a, b, i64(p1.character));
+    o_str(a, b, "},\"end\":{\"line\":");
+    o_num(a, b, i64(p2.line));
+    o_str(a, b, ",\"character\":");
+    o_num(a, b, i64(p2.character));
+    o_str(a, b, "}}");
+    return text::tb_view(b);
+};
+
+void append_completion_symbol(libAether::v0::alloc::Arena& a, text::TextBuf& b, query::Doc& d, query::Symbol& s, bool& first, usize& count) {
+    if count >= usize(MAX_ITEMS) { return; };
+    if !first { text::tb_putc(a, b, ','); };
+    first = false;
+    count = count + 1;
+    o_str(a, b, "{\"label\":");
+    o_sv(a, b, s.name);
+    o_str(a, b, ",\"kind\":");
+    let k = 1;
+    if s.kind == query::SK_FUNCTION { k = 3; }
+    else if s.kind == query::SK_STRUCT || s.kind == query::SK_CLASS { k = 7; }
+    else if s.kind == query::SK_ENUM { k = 13; }
+    else if s.kind == query::SK_MODULE || s.kind == query::SK_EXTENSION { k = 9; }
+    else if s.kind == query::SK_VARIABLE || s.kind == query::SK_PARAM { k = 6; }
+    else if s.kind == query::SK_PROPERTY { k = 10; };
+    o_num(a, b, k);
+    o_str(a, b, ",\"detail\":");
+    text::TextBuf det;
+    text::tb_init(det);
+    text::tb_view_add(a, det, s.detail);
+    o_str(a, det, "  -  ");
+    if s.scope.length > 0 { text::tb_view_add(a, det, s.scope); } else { o_str(a, det, "file scope"); };
+    o_sv(a, b, text::tb_view(det));
+    o_str(a, b, ",\"sortText\":");
+    o_sv(a, b, s.name);
+    if s.kind == query::SK_FUNCTION {
+        o_str(a, b, ",\"insertText\":");
+        o_sv(a, b, snippet_text(a, s));
+        o_str(a, b, ",\"insertTextFormat\":2");
+    } else if s.kind == query::SK_CLASS || s.kind == query::SK_STRUCT {
+        for (usize ci = 0; ci < d.sym_count; ci = ci + 1) {
+            query::Symbol* cs = &d.syms[ci];
+            if cs->kind == query::SK_FUNCTION && seq(cs->name, s.name) && seq(cs->scope, s.qname) {
+                o_str(a, b, ",\"insertText\":");
+                o_sv(a, b, snippet_text(a, *cs));
+                o_str(a, b, ",\"insertTextFormat\":2");
+                break;
+            };
+        };
+    };
+    if s.doc.length > 0 {
+        o_str(a, b, ",\"documentation\":{\"kind\":\"markdown\",\"value\":");
+        o_sv(a, b, s.doc);
+        o_str(a, b, "}");
+    };
+    if s.readonly {
+        o_str(a, b, ",\"tags\":[1]");
+    };
+    if s.start < s.end && d.text.length > 0 {
+        o_str(a, b, ",\"data\":{\"uri\":");
+        o_sv(a, b, d.uri);
+        o_str(a, b, ",\"start\":");
+        o_num(a, b, i64(s.start));
+        o_str(a, b, ",\"end\":");
+        o_num(a, b, i64(s.end));
+        o_str(a, b, "}");
+    };
+    o_str(a, b, "}");
+};
+
+u32 preceding_separator(libAether::v0::str::StrView before) {
+    usize i = before.length;
+    while i > 0 && (before.data[i - 1] == 32 || before.data[i - 1] == 9 || before.data[i - 1] == 10 || before.data[i - 1] == 13) { i = i - 1; };
+    if i >= 2 && before.data[i - 2] == ':' && before.data[i - 1] == ':' { return 1; };
+    if i >= 2 && before.data[i - 2] == '-' && before.data[i - 1] == '>' { return 2; };
+    if i >= 1 && before.data[i - 1] == '.' { return 3; };
+    return 0;
+};
+
+libAether::v0::str::StrView owner_before(libAether::v0::str::StrView before, u32 sep) {
+    if sep == 0 { return esv(); };
+    usize end = before.length;
+    while end > 0 && (before.data[end - 1] == 32 || before.data[end - 1] == 9) { end = end - 1; };
+    if sep == 1 { end = end - 2; } else if sep == 2 { end = end - 2; } else { end = end - 1; };
+    while end > 0 && (before.data[end - 1] == 32 || before.data[end - 1] == 9) { end = end - 1; };
+    let start = end;
+    while start > 0 {
+        let c = u8(before.data[start - 1]);
+        if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 { start = start - 1; }
+        else { break; };
+    };
+    return libAether::v0::str::slice(before, start, end);
+};
+
+bool starts_prefix(libAether::v0::str::StrView s, libAether::v0::str::StrView p) {
+    if p.length > s.length { return false; };
+    for (usize i = 0; i < p.length; i = i + 1) {
+        if s.data[i] != p.data[i] { return false; };
+    };
+    return true;
+};
+
+bool is_keyword_name(libAether::v0::str::StrView s) {
+    return token::token_is_keyword(s) || seqc(s, "trait");
+};
+
+bool is_decl_keyword(libAether::v0::str::StrView s) {
+    return is_keyword_name(s);
+};
+
+libAether::v0::str::StrView keyword_table(u32 idx) {
+    if idx == 0 { return csv("if"); }
+    if idx == 1 { return csv("else"); }
+    if idx == 2 { return csv("switch"); }
+    if idx == 3 { return csv("default"); }
+    if idx == 4 { return csv("case"); }
+    if idx == 5 { return csv("for"); }
+    if idx == 6 { return csv("while"); }
+    if idx == 7 { return csv("foreach"); }
+    if idx == 8 { return csv("in"); }
+    if idx == 9 { return csv("loop"); }
+    if idx == 10 { return csv("break"); }
+    if idx == 11 { return csv("continue"); }
+    if idx == 12 { return csv("return"); }
+    if idx == 13 { return csv("goto"); }
+    if idx == 14 { return csv("label"); }
+    if idx == 15 { return csv("using"); }
+    if idx == 16 { return csv("let"); }
+    if idx == 17 { return csv("struct"); }
+    if idx == 18 { return csv("class"); }
+    if idx == 19 { return csv("enum"); }
+    if idx == 20 { return csv("extension"); }
+    if idx == 21 { return csv("extend"); }
+    if idx == 22 { return csv("by"); }
+    if idx == 23 { return csv("module"); }
+    if idx == 24 { return csv("namespace"); }
+    if idx == 25 { return csv("define"); }
+    if idx == 26 { return csv("import"); }
+    if idx == 27 { return csv("use"); }
+    if idx == 28 { return csv("as"); }
+    if idx == 29 { return csv("const"); }
+    if idx == 30 { return csv("static"); }
+    if idx == 31 { return csv("comptime"); }
+    if idx == 32 { return csv("extern"); }
+    if idx == 33 { return csv("public"); }
+    if idx == 34 { return csv("private"); }
+    if idx == 35 { return csv("pub"); }
+    if idx == 36 { return csv("discard"); }
+    if idx == 37 { return csv("require"); }
+    if idx == 38 { return csv("provide"); }
+    if idx == 39 { return csv("lax"); }
+    if idx == 40 { return csv("true"); }
+    if idx == 41 { return csv("false"); }
+    if idx == 42 { return csv("null"); }
+    if idx == 43 { return csv("this"); }
+    if idx == 44 { return csv("method"); }
+    if idx == 45 { return csv("type"); }
+    if idx == 46 { return csv("operator"); }
+    if idx == 47 { return csv("sizeof"); }
+    if idx == 48 { return csv("alignof"); }
+    if idx == 49 { return csv("typeof"); }
+    if idx == 50 { return csv("emit"); }
+    return esv();
+};
+
+void emit_completion_for_owner(Workspace& s, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView owner_qname, libAether::v0::str::StrView prefix, text::TextBuf& b, bool& first, usize& count) {
+    for (usize di = 0; di < s.docs.len; di = di + 1) {
+        query::Doc& od = s.docs.data[di];
+        for (usize i = 0; i < od.sym_count; i = i + 1) {
+            query::Symbol* m = &od.syms[i];
+            if !seq(m->scope, owner_qname) { continue; };
+            if m->name.length == 0 || !starts_prefix(m->name, prefix) { continue; };
+            append_completion_symbol(a, b, od, *m, first, count);
+            if count >= usize(MAX_ITEMS) { return; };
+        };
+    };
+    let oname = last_qname_seg(owner_qname);
+    for (usize di = 0; di < s.docs.len; di = di + 1) {
+        query::Doc& od = s.docs.data[di];
+        for (usize j = 1; j + 2 < od.tokens.len; j = j + 1) {
+            token::Token et = od.tokens.items[j];
+            if et.kind != token::TokenKind::Ident || !seqc(et.text, "extend") { continue; };
+            let by = j + 1;
+            let found_by = false;
+            while by < od.tokens.len && by < j + 12 {
+                token::TokenKind bk = od.tokens.items[by].kind;
+                if bk == token::TokenKind::Semi || bk == token::TokenKind::Eof || bk == token::TokenKind::LBrace { break; };
+                if bk == token::TokenKind::Ident && seqc(od.tokens.items[by].text, "by") { found_by = true; break; };
+                by = by + 1;
+            };
+            if !found_by || by <= j + 1 { continue; };
+            let tlast = by - 1;
+            if od.tokens.items[tlast].kind != token::TokenKind::Ident || !seq(od.tokens.items[tlast].text, oname) { continue; };
+            let k = by + 1;
+            while k < od.tokens.len {
+                token::TokenKind kk = od.tokens.items[k].kind;
+                if kk == token::TokenKind::Semi || kk == token::TokenKind::Eof { break; };
+                if kk == token::TokenKind::Ident {
+                    let e_end = k;
+                    while e_end + 2 < od.tokens.len && od.tokens.items[e_end + 1].kind == token::TokenKind::ColonColon && od.tokens.items[e_end + 2].kind == token::TokenKind::Ident { e_end = e_end + 2; };
+                    SymRef ex = resolve_chain_loose(s, od, i64(di), k, e_end);
+                    if ex.ok {
+                        query::Symbol& es = s.docs.data[usize(ex.doc)].syms[usize(ex.sym)];
+                        for (usize ed = 0; ed < s.docs.len; ed = ed + 1) {
+                            query::Doc& xd = s.docs.data[ed];
+                            for (usize xi = 0; xi < xd.sym_count; xi = xi + 1) {
+                                query::Symbol* m = &xd.syms[xi];
+                                if !seq(m->scope, es.qname) || m->name.length == 0 || !starts_prefix(m->name, prefix) { continue; };
+                                append_completion_symbol(a, b, xd, *m, first, count);
+                                if count >= usize(MAX_ITEMS) { return; };
+                            };
+                        };
+                    };
+                    k = e_end + 1;
+                } else { k = k + 1; };
+            };
+        };
+    };
+};
+
+pub libAether::v0::str::StrView completion_json(Workspace& s, libAether::v0::alloc::Arena& a, json::JVal params) {
+    ensure_workspace(s, a);
+    libAether::v0::str::StrView uri = json::jstr(json::jget(json::jget(params, "textDocument"), "uri"));
+    query::Doc* dp = doc_at(s, a, uri);
+    i64 didx = find_doc(s, uri);
+    query::Doc& d = *dp;
+    json::JVal posj = json::jget(params, "position");
+    u32 off = query::pos_offset(d.text, u32(json::jint(json::jget(posj, "line"), 0)), u32(json::jint(json::jget(posj, "character"), 0)));
+    libAether::v0::str::StrView prefix = esv();
+    let owner_end = off;
+    token::Token tk = query::token_at(d, off);
+    if tk.kind == token::TokenKind::Ident && tk.span.start <= off && off <= tk.span.end {
+        prefix = libAether::v0::str::slice(tk.text, 0, usize(off - tk.span.start));
+        owner_end = tk.span.start;
+    };
+    libAether::v0::str::StrView owner_text = libAether::v0::str::slice(d.text, 0, owner_end);
+    u32 sep = preceding_separator(owner_text);
+    text::TextBuf b;
+    text::tb_init(b);
+    o_str(a, b, "{\"isIncomplete\":true,\"items\":[");
+    let first = true;
+    let count = usize(0);
+    if sep != 0 {
+        usize low = query::token_lower_bound(d, owner_end);
+        if sep == 1 {
+            if low >= 3 {
+                usize chain_end = low - 2;
+                if d.tokens.items[chain_end].kind == token::TokenKind::Ident {
+                    usize chain_start = colon_chain_start(d, chain_end);
+                    SymRef owner = resolve_chain_range(s, d, didx, chain_start, chain_end, true);
+                    if owner.ok {
+                        query::Symbol& os = s.docs.data[usize(owner.doc)].syms[usize(owner.sym)];
+                        if is_named_container_kind(os.kind) { emit_completion_for_owner(s, a, os.qname, prefix, b, first, count); };
+                    };
+                };
+            };
+        } else {
+            if low >= 3 {
+                usize recv_i = low - 2;
+                token::Token recv = d.tokens.items[recv_i];
+                let owner_q = esv();
+                let c8_anon = false;
+                if recv.kind == token::TokenKind::Ident {
+                    if seqc(recv.text, "this") {
+                        owner_q = enclosing_type_qname(d, off);
+                    } else {
+                        SymRef rr = resolve_ref(s, d, recv_i, off, didx);
+                        if rr.ok {
+                            query::Doc& rd = s.docs.data[usize(rr.doc)];
+                            query::Symbol& rs = rd.syms[usize(rr.sym)];
+                            if rs.kind == query::SK_VARIABLE && rs.anon_c8 && sv_starts(rs.detail, "anonymous type ") { owner_q = rs.qname; }
+                            else if rs.kind == query::SK_VARIABLE && rs.anon_c8 { c8_anon = true; }
+                            else if is_type_kind(rs.kind) || rs.kind == query::SK_EXTENSION || rs.kind == query::SK_TRAIT { owner_q = rs.qname; }
+                            else {
+                                let ty = symbol_type_text(rs);
+                                if ty.length > 0 {
+                                    SymRef tr = resolve_type_symbol(s, rd, rr.doc, ty);
+                                    if tr.ok { owner_q = s.docs.data[usize(tr.doc)].syms[usize(tr.sym)].qname; };
+                                };
+                            };
+                        };
+                    };
+                };
+                if c8_anon {
+                    let names = ["data", "length"];
+                    for (usize i = 0; i < 2; i = i + 1) {
+                        let nm = csv(names[i]);
+                        if !starts_prefix(nm, prefix) { continue; };
+                        if !first { text::tb_putc(a, b, ','); };
+                        first = false;
+                        o_str(a, b, "{\"label\":");
+                        o_sv(a, b, nm);
+                        o_str(a, b, ",\"kind\":10,\"detail\":\"anonymous field\"}");
+                    };
+                } else if owner_q.length > 0 {
+                    emit_completion_for_owner(s, a, owner_q, prefix, b, first, count);
+                };
+            };
+        };
+    } else {
+        for (u32 k = 0; k < 51; k = k + 1) {
+            let kw = keyword_table(k);
+            if !starts_prefix(kw, prefix) { continue; };
+            if count >= 300 { break; };
+            if !first { text::tb_putc(a, b, ','); };
+            first = false;
+            count = count + 1;
+            o_str(a, b, "{\"label\":");
+            o_sv(a, b, kw);
+            o_str(a, b, ",\"kind\":14,\"detail\":\"X++ keyword\",\"sortText\":");
+            o_sv(a, b, kw);
+            o_str(a, b, "}");
+        };
+        for (usize di = 0; di < s.docs.len; di = di + 1) {
+            query::Doc& od = s.docs.data[di];
+            for (usize i = 0; i < od.sym_count; i = i + 1) {
+                query::Symbol* sym = &od.syms[i];
+                if !starts_prefix(sym->name, prefix) { continue; };
+                append_completion_symbol(a, b, od, *sym, first, count);
+                if count >= usize(MAX_ITEMS) { break; };
+            };
+            if count >= 300 { break; };
+        };
+    };
+    o_str(a, b, "]}");
+    return text::tb_view(b);
+};
+
+
+};

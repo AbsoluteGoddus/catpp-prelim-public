@@ -1,0 +1,1097 @@
+// Catpp v0 process split: mono.
+pub module process {
+    @static_root: true;
+
+// ---------------------------------------------------------------- AST reference walk
+
+struct Walk {
+    Program* prog;
+    diag::DiagList* diags;
+    libAether::v0::alloc::Arena* arena;
+    ast::AstUnit* unit;
+    u32 uid;
+    ProvideList* provides;
+};
+
+source::Span node_span(Walk& w, u32 node) {
+    ast::AstNode* n = ast::ast_get(*w.unit, node);
+    if n == null { return source::span_make(w.uid, 0, 0); };
+    return n->span;
+};
+
+void tmpl_arity_error(Walk& w, source::Span sp, libAether::v0::str::StrView name, usize need, usize got, bool variadic) {
+    text::TextBuf mb;
+    text::tb_init(mb);
+    text::tb_str(*w.arena, mb, "template arity: `");
+    text::tb_view_add(*w.arena, mb, name);
+    text::tb_str(*w.arena, mb, "` needs ");
+    if variadic { text::tb_str(*w.arena, mb, "at least "); };
+    text::tb_u32(*w.arena, mb, u32(need));
+    text::tb_str(*w.arena, mb, " type argument(s), got ");
+    text::tb_u32(*w.arena, mb, u32(got));
+    proc_err(*w.diags, *w.arena, 3006, sp, text::tb_view(mb), sv_lit("pass the template arguments the declaration expects"));
+};
+
+void check_type_ref(Walk& w, libAether::v0::str::StrView scope, libAether::v0::str::StrView gen, source::Span sp, libAether::v0::str::StrView type_text, bool report_unknown) {
+    // `typeof(...)` type texts are resolved by resolve_typeof after analyze.
+    if libAether::v0::str::starts_with(type_text, sv_lit("typeof(")) { return; };
+    libAether::v0::str::StrView base = type_base(*w.prog, *w.arena, type_text);
+    if base.length == 0 { return; };
+    if is_builtin_type(base) { return; };
+    // `let name = ...` at file scope is parsed as a Global with type text `let`.
+    if text::sv_eq_cstr(base, "let") { return; };
+    // Member pointer types start with the `method` keyword; the target and
+    // return types are checked by their own uses.
+    if text::sv_eq_cstr(base, "method") { return; };
+    // Built-in type introspection function: `fn_result<F>`.
+    if text::sv_eq_cstr(base, "fn_result") { return; };
+    if gen_has(gen, base) { return; };
+    i32 hit = resolve_name(*w.prog, *w.arena, scope, base);
+    if hit != 0 {
+        check_private(*w.prog, *w.diags, *w.arena, hit, scope, w.uid, sp);
+        ProcSym ts = w.prog->syms[usize(hit - 1)];
+        if ts.kind == ProcKind::PKStruct || ts.kind == ProcKind::PKEnumStruct {
+            libAether::v0::str::StrView* pn = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(*w.arena, 16);
+            bool* pv = libAether::v0::alloc::arena_alloc_type<bool>(*w.arena, 16);
+            bool* pa = libAether::v0::alloc::arena_alloc_type<bool>(*w.arena, 16);
+            usize np = 0;
+            if pn != null && pv != null && pa != null { np = mono_parse_params(ts.type_text, pn, pv, pa, 16); };
+            if np > 0 {
+                usize fixed = 0;
+                bool variadic = false;
+                for (usize pi = 0; pi < np; pi = pi + 1) {
+                    if pa[pi] { variadic = true; } else { fixed = fixed + 1; };
+                };
+                typetext::TypeText tt;
+                usize got = 0;
+                if typetext::parse(w.prog->type_pattern, *w.arena, type_text, tt) && tt.has_generic { got = tt.generic_args.len; };
+                if got < fixed || (!variadic && got != fixed) {
+                    tmpl_arity_error(w, sp, ts.name, fixed, got, variadic);
+                };
+            };
+        };
+        return;
+    };
+    // Generic type path like `Result<u8*, E>::Error`: resolve the type before `::`.
+    if (!report_unknown) { return; };
+    libAether::v0::str::StrView msg = sv_cat3(*w.arena, sv_lit("unknown name `"), base, sv_lit("`"));
+    proc_err(*w.diags, *w.arena, 3001, sp, msg, sv_lit("check the spelling, or declare the item before you use it"));
+};
+
+void check_path_ref(Walk& w, libAether::v0::str::StrView scope, libAether::v0::str::StrView gen, source::Span sp, libAether::v0::str::StrView text) {
+    if text.length == 0 { return; };
+    // A path through a generic type (`Result<u32, E>::Success`) names a variant:
+    // resolve the type before the generic arguments only.
+    for (usize i = 0; i < text.length; i = i + 1) {
+        if u8(text.data[i]) == 60 {
+            libAether::v0::str::StrView base = type_base(*w.prog, *w.arena, text);
+            if base.length > 0 && !is_builtin_type(base) && !gen_has(gen, base) {
+                i32 hit = resolve_name(*w.prog, *w.arena, scope, base);
+                if hit != 0 { check_private(*w.prog, *w.diags, *w.arena, hit, scope, w.uid, sp); };
+            };
+            return;
+        };
+    };
+    if is_builtin_type(text) { return; };
+    if gen_has(gen, text) { return; };
+    i32 hit = resolve_name(*w.prog, *w.arena, scope, text);
+    if hit != 0 {
+        check_private(*w.prog, *w.diags, *w.arena, hit, scope, w.uid, sp);
+        return;
+    };
+    // Static-style table creation `Var::table()` / `SendableVar::table()`.
+    {
+        i32 qsep0 = -1;
+        for (usize i = 0; i + 1 < text.length; i = i + 1) {
+            if u8(text.data[i]) == 58 && u8(text.data[i + 1]) == 58 { qsep0 = i32(i); };
+        };
+        if qsep0 >= 0 {
+            libAether::v0::str::StrView p0 = libAether::v0::str::slice(text, 0, usize(qsep0));
+            libAether::v0::str::StrView m0 = libAether::v0::str::slice(text, usize(qsep0) + 2, text.length);
+            if (text::sv_eq_cstr(last_segment(p0), "Var") || text::sv_eq_cstr(last_segment(p0), "SendableVar")) && text::sv_eq_cstr(m0, "table") { return; };
+        };
+    };
+    // Qualified member path `Type::member`: accept a type that resolves when a
+    // method with that name exists (this includes extension methods such as
+    // `Counter::twice`).
+    i32 qsep = -1;
+    for (usize i = 0; i + 1 < text.length; i = i + 1) {
+        if u8(text.data[i]) == 58 && u8(text.data[i + 1]) == 58 { qsep = i32(i); };
+    };
+    if qsep >= 0 {
+        libAether::v0::str::StrView prefix = libAether::v0::str::slice(text, 0, usize(qsep));
+        libAether::v0::str::StrView mname = libAether::v0::str::slice(text, usize(qsep) + 2, text.length);
+        i32 th = resolve_name(*w.prog, *w.arena, scope, prefix);
+        if th != 0 {
+            if w.prog->sym_key_ready {
+                u32 si = sym_bucket_head(*w.prog, mname);
+                while si != 0 {
+                    u32 sidx = sym_node_idx(si);
+                    ProcSym ms = w.prog->syms[usize(sidx - 1)];
+                    if ms.kind == ProcKind::PKFunction && ms.owner != 0 && libAether::v0::str::eq(ms.name, mname) { return; };
+                    si = sym_next_in_bucket(*w.prog, si);
+                };
+            } else {
+                for (usize i = 0; i < w.prog->len; i = i + 1) {
+                    ProcSym ms = w.prog->syms[i];
+                    if ms.kind != ProcKind::PKFunction { continue; };
+                    if ms.owner == 0 { continue; };
+                    if libAether::v0::str::eq(ms.name, mname) { return; };
+                };
+            };
+        };
+    };
+    // The first segment may be a local variable or field (not in the symbol table):
+    // for member access on a local like `p.x`, the parser produces a Member node,
+    // not a Path. A qualified path that does not resolve is an unknown name.
+    libAether::v0::str::StrView msg = sv_cat3(*w.arena, sv_lit("unknown name `"), text, sv_lit("`"));
+    proc_err(*w.diags, *w.arena, 3001, sp, msg, sv_lit("check the spelling and the module path"));
+};
+
+// Collects type parameter names of a function from its TypeParam children.
+libAether::v0::str::StrView fn_generics(libAether::v0::alloc::Arena& a, ast::AstUnit& u, u32 fn_node, libAether::v0::str::StrView outer_gen) {
+    text::TextBuf b;
+    text::tb_init(b);
+    text::tb_view_add(a, b, outer_gen);
+    ast::AstNode* fn = ast::ast_get(u, fn_node);
+    if fn != null {
+        u32 c = fn->first_child;
+        while c != 0 {
+            ast::AstNode* cn = ast::ast_get(u, c);
+            if cn == null { break; };
+            if cn->kind == ast::NodeKind::TypeParam {
+                text::tb_view_add(a, b, cn->text);
+                text::tb_putc(a, b, ';');
+            };
+            c = cn->next_sibling;
+        };
+    };
+    return text::tb_view(b);
+};
+
+// True when `use_scope` is the same module as `owner_mod` or nested inside it.
+bool use_inside_module(libAether::v0::str::StrView use_scope, libAether::v0::str::StrView owner_mod) {
+    if owner_mod.length == 0 { return true; };
+    if libAether::v0::str::eq(use_scope, owner_mod) { return true; };
+    if libAether::v0::str::starts_with(use_scope, owner_mod) {
+        if use_scope.length > owner_mod.length + 1 && u8(use_scope.data[owner_mod.length]) == 58 && u8(use_scope.data[owner_mod.length + 1]) == 58 { return true; };
+    };
+    return false;
+};
+
+// Declaring type (index into prog.syms) of a struct field or method, or 0 when
+// `s` is not a member of a struct / enum struct variant.
+u32 member_type_index(Program& prog, ProcSym s) {
+    if s.kind == ProcKind::PKField {
+        if s.owner == 0 || s.owner > u32(prog.len) { return 0; };
+        ProcSym ow = prog.syms[usize(s.owner - 1)];
+        if ow.kind == ProcKind::PKStruct || ow.kind == ProcKind::PKEnumStruct { return s.owner; };
+        if ow.kind == ProcKind::PKVariant && ow.owner != 0 && ow.owner <= u32(prog.len) { return ow.owner; };
+        return 0;
+    };
+    if s.kind == ProcKind::PKFunction && s.owner != 0 && s.owner <= u32(prog.len) {
+        ProcSym ow = prog.syms[usize(s.owner - 1)];
+        if ow.kind == ProcKind::PKStruct || ow.kind == ProcKind::PKEnumStruct { return s.owner; };
+    };
+    return 0;
+};
+
+// Struct fields and methods are private to the module that declares the type
+// unless marked `pub`. Member accesses carry only the member name, so this is
+// conservative: a use is reported only when at least one matching member was
+// found and no matching member is public or in the same module.
+void check_member_ref(Walk& w, libAether::v0::str::StrView scope, source::Span sp, libAether::v0::str::StrView name) {
+    if name.length == 0 { return; };
+    Program& prog = *w.prog;
+    bool found = false;
+    bool allowed = false;
+    u32 shown = 0;
+    if prog.sym_key_ready {
+        u32 si = sym_bucket_head(prog, name);
+        while si != 0 {
+            u32 sidx = sym_node_idx(si);
+            ProcSym s = prog.syms[usize(sidx - 1)];
+            u32 ti = member_type_index(prog, s);
+            if ti != 0 && libAether::v0::str::eq(s.name, name) {
+                ProcSym ts = prog.syms[usize(ti - 1)];
+                found = true;
+                // Payload fields of an enum struct variant are as visible as the
+                // enum struct type itself (a `pub` enum struct has public payload).
+                bool member_pub = s.flags.is_pub;
+                if s.kind == ProcKind::PKField && s.owner != 0 && s.owner <= u32(prog.len) {
+                    ProcSym ow = prog.syms[usize(s.owner - 1)];
+                    if ow.kind == ProcKind::PKVariant {
+                        if ow.flags.is_pub { member_pub = true; }
+                        else if ow.owner != 0 && ow.owner <= u32(prog.len) {
+                            if prog.syms[usize(ow.owner - 1)].flags.is_pub { member_pub = true; };
+                        };
+                    };
+                };
+                libAether::v0::str::StrView owner_mod = module_of(ts.qname);
+                // Member accesses within the declaring file are allowed (rXPP demos
+                // use fields of a module-local struct from the file's main).
+                if member_pub || use_inside_module(scope, owner_mod) || ts.unit == w.uid { allowed = true; break; };
+                if shown == 0 { shown = sidx; };
+            };
+            si = sym_next_in_bucket(prog, si);
+        };
+    } else {
+        for (usize i = 0; i < prog.len; i = i + 1) {
+            ProcSym s = prog.syms[i];
+            if !libAether::v0::str::eq(s.name, name) { continue; };
+            u32 ti = member_type_index(prog, s);
+            if ti == 0 { continue; };
+            ProcSym ts = prog.syms[usize(ti - 1)];
+            found = true;
+            // Payload fields of an enum struct variant are as visible as the
+            // enum struct type itself (a `pub` enum struct has public payload).
+            bool member_pub = s.flags.is_pub;
+            if s.kind == ProcKind::PKField && s.owner != 0 && s.owner <= u32(prog.len) {
+                ProcSym ow = prog.syms[usize(s.owner - 1)];
+                if ow.kind == ProcKind::PKVariant {
+                    if ow.flags.is_pub { member_pub = true; }
+                    else if ow.owner != 0 && ow.owner <= u32(prog.len) {
+                        if prog.syms[usize(ow.owner - 1)].flags.is_pub { member_pub = true; };
+                    };
+                };
+            };
+            libAether::v0::str::StrView owner_mod = module_of(ts.qname);
+            // Member accesses within the declaring file are allowed (rXPP demos
+            // use fields of a module-local struct from the file's main).
+            if member_pub || use_inside_module(scope, owner_mod) || ts.unit == w.uid { allowed = true; break; };
+            if shown == 0 { shown = u32(i + 1); };
+        };
+    };
+    if !found || allowed || shown == 0 { return; };
+    ProcSym ms = prog.syms[usize(shown - 1)];
+    libAether::v0::str::StrView msg = sv_cat3(*w.arena, sv_lit("`"), ms.qname, sv_lit("` is private to its module; mark it `pub`"));
+    proc_err(*w.diags, *w.arena, 3002, sp, msg, sv_lit("add `pub` before the member or move the use inside the same module"));
+};
+
+void check_ast(Walk& w, u32 node_id, libAether::v0::str::StrView scope, libAether::v0::str::StrView gen) {
+    ast::AstNode* n = ast::ast_get(*w.unit, node_id);
+    if n == null { return; };
+    libAether::v0::str::StrView new_scope = scope;
+    libAether::v0::str::StrView new_gen = gen;
+    if n->kind == ast::NodeKind::Call && n->first_child != 0 {
+        ast::AstNode* cal = ast::ast_get(*w.unit, n->first_child);
+        if cal != null && (cal->kind == ast::NodeKind::Ident || cal->kind == ast::NodeKind::Path) {
+            usize got = 0;
+            u32 tc = cal->next_sibling;
+            while tc != 0 {
+                ast::AstNode* tn = ast::ast_get(*w.unit, tc);
+                if tn == null || tn->kind != ast::NodeKind::TypeArg { break; };
+                got = got + 1;
+                tc = tn->next_sibling;
+            };
+            if got > 0 {
+                i32 fh = resolve_name(*w.prog, *w.arena, scope, cal->text);
+                if fh != 0 {
+                    ProcSym fs = w.prog->syms[usize(fh - 1)];
+                    if fs.kind == ProcKind::PKFunction && fs.unit == w.uid {
+                        ast::AstUnit* fu = w.unit;
+                        ast::AstNode* fnn = ast::ast_get(*fu, fs.node);
+                        if fnn != null {
+                            usize fixed = 0;
+                            bool variadic = false;
+                            u32 fch = fnn->first_child;
+                            while fch != 0 {
+                                ast::AstNode* fc = ast::ast_get(*fu, fch);
+                                if fc == null { break; };
+                                if fc->kind == ast::NodeKind::TypeParam {
+                                    if is_type_array_constraint(fc->text2) { variadic = true; } else { fixed = fixed + 1; };
+                                };
+                                fch = fc->next_sibling;
+                            };
+                            if got < fixed || (!variadic && got != fixed) {
+                                tmpl_arity_error(w, n->span, fs.name, fixed, got, variadic);
+                            };
+                        };
+                    };
+                };
+            };
+        };
+    };
+    switch (n->kind) {
+        ast::NodeKind::Module: {
+            // A top-level module with @static_root: true (value 2) replaces
+            // the file's implicit module as the root of its module path.
+            if n->payload == 2 { new_scope = n->text; }
+            else { new_scope = qualify(*w.arena, scope, n->text); };
+            break;
+        };
+        ast::NodeKind::Namespace: {
+            new_scope = qualify(*w.arena, scope, n->text);
+            break;
+        };
+        ast::NodeKind::Struct: {
+            new_scope = qualify(*w.arena, scope, n->text);
+            if n->text2.length > 0 { new_gen = add_gen_names(*w.arena, gen, n->text2); };
+            break;
+        };
+        ast::NodeKind::EnumDecl: {
+            new_scope = qualify(*w.arena, scope, n->text);
+            break;
+        };
+        ast::NodeKind::EnumStruct: {
+            new_scope = qualify(*w.arena, scope, n->text);
+            if n->text2.length > 0 { new_gen = add_gen_names(*w.arena, gen, n->text2); };
+            break;
+        };
+        ast::NodeKind::Extension: {
+            break;
+        };
+        ast::NodeKind::Function: {
+            new_gen = fn_generics(*w.arena, *w.unit, node_id, gen);
+            break;
+        };
+        ast::NodeKind::TypeRef: {
+            check_type_ref(w, scope, gen, n->span, n->text, true);
+            break;
+        };
+        ast::NodeKind::Let: {
+            // Local declaration: text2 is the written type (empty for `let`).
+            if n->text2.length > 0 { check_type_ref(w, scope, gen, n->span, n->text2, true); };
+            break;
+        };
+        ast::NodeKind::Global: {
+            if n->text2.length > 0 { check_type_ref(w, scope, gen, n->span, n->text2, true); };
+            break;
+        };
+        ast::NodeKind::StructInit: {
+            // `Name { .field = v }`, possibly with generic arguments.
+            libAether::v0::str::StrView base = type_base(*w.prog, *w.arena, n->text);
+            if base.length > 0 && !is_builtin_type(base) && !gen_has(gen, base) {
+                i32 hit = resolve_name(*w.prog, *w.arena, scope, base);
+                if hit != 0 {
+                    check_private(*w.prog, *w.diags, *w.arena, hit, scope, w.uid, n->span);
+                } else {
+                    libAether::v0::str::StrView msg = sv_cat3(*w.arena, sv_lit("unknown name `"), base, sv_lit("`"));
+                    proc_err(*w.diags, *w.arena, 3001, n->span, msg, sv_lit("check the spelling, or declare the type before you use it"));
+                };
+            };
+            break;
+        };
+        ast::NodeKind::Member: {
+            check_member_ref(w, scope, n->span, n->text);
+            break;
+        };
+        ast::NodeKind::Path: {
+            check_path_ref(w, scope, gen, n->span, n->text);
+            break;
+        };
+        ast::NodeKind::Case: {
+            // Switch label `Type::Variant` (may be generic).
+            if n->text.length > 0 {
+                let has_colon = false;
+                for (usize i = 0; i < n->text.length; i = i + 1) {
+                    if u8(n->text.data[i]) == 58 { has_colon = true; };
+                };
+                if has_colon { check_path_ref(w, scope, gen, n->span, n->text); };
+            };
+            break;
+        };
+        ast::NodeKind::Ident: {
+            // Only a call target needs resolution here; local variables and
+            // fields share the Ident node kind, so unknown names are ignored.
+            if n->parent != 0 {
+                ast::AstNode* pn = ast::ast_get(*w.unit, n->parent);
+                if pn != null && pn->kind == ast::NodeKind::Call && pn->first_child == node_id {
+                    i32 hit = resolve_name(*w.prog, *w.arena, scope, n->text);
+                    if hit != 0 { check_private(*w.prog, *w.diags, *w.arena, hit, scope, w.uid, n->span); };
+                };
+            };
+            break;
+        };
+        default: { break; };
+    };
+    u32 c = n->first_child;
+    while c != 0 {
+        ast::AstNode* cn = ast::ast_get(*w.unit, c);
+        if cn == null { break; };
+        check_ast(w, c, new_scope, new_gen);
+        c = cn->next_sibling;
+    };
+};
+
+// ---------------------------------------------------------------- extend validation
+
+void validate_extends(Walk& w, ProvideList& provides) {
+    Program& prog = *w.prog;
+    for (usize ei = 0; ei < prog.len; ei = ei + 1) {
+        ProcSym ex = prog.syms[ei];
+        if ex.kind != ProcKind::PKExtend { continue; };
+        // Node ids are per unit: only check extends from the unit we walk now.
+        if ex.unit != w.uid { continue; };
+        // qname is `<scope>#extend:<target>`; recover the written scope.
+        libAether::v0::str::StrView q = ex.qname;
+        libAether::v0::str::StrView scope = sv_empty();
+        for (usize i = 0; i + 8 <= q.length; i = i + 1) {
+            if u8(q.data[i]) == 35 && u8(q.data[i + 1]) == 101 && u8(q.data[i + 2]) == 120 && u8(q.data[i + 3]) == 116 && u8(q.data[i + 4]) == 101 && u8(q.data[i + 5]) == 110 && u8(q.data[i + 6]) == 100 && u8(q.data[i + 7]) == 58 {
+                scope = libAether::v0::str::slice(q, 0, i);
+                break;
+            };
+        };
+        ast::AstNode* xn = ast::ast_get(*w.unit, ex.node);
+        if xn == null { continue; };
+        // Target type = text before generic arguments. `extend Box<T> by X` uses Box.
+        libAether::v0::str::StrView target_base = type_base(prog, *w.arena, xn->text);
+        // The parser stores the extend target in node text; fall back to the
+        // symbol name when text was empty.
+        if target_base.length == 0 { target_base = type_base(prog, *w.arena, ex.name); };
+        i32 ti = resolve_name(prog, *w.arena, scope, target_base);
+        u32 target_idx = 0;
+        if ti != 0 {
+            ProcSym ts = prog.syms[usize(ti - 1)];
+            if ts.kind == ProcKind::PKStruct { target_idx = u32(ti); };
+        };
+        if target_idx == 0 {
+            libAether::v0::str::StrView msg = sv_cat3(*w.arena, sv_lit("`extend` target `"), target_base, sv_lit("` is not a known struct type"));
+            proc_err(*w.diags, *w.arena, 4002, xn->span, msg, sv_lit("extend a struct declared in this program"));
+            continue;
+        };
+        // Extension names are the Ident/Path children of the extend node.
+        u32 c = xn->first_child;
+        while c != 0 {
+            ast::AstNode* cn = ast::ast_get(*w.unit, c);
+            if cn == null { break; };
+            if cn->kind == ast::NodeKind::Ident || cn->kind == ast::NodeKind::Path {
+                if text::sv_eq_cstr(last_segment(cn->text), "Copyable") || text::sv_eq_cstr(last_segment(cn->text), "Sendable") {
+                    c = cn->next_sibling;
+                    continue;
+                };
+                i32 xi = resolve_name(prog, *w.arena, scope, cn->text);
+                if xi == 0 || prog.syms[usize(xi - 1)].kind != ProcKind::PKExtension {
+                    libAether::v0::str::StrView msg = sv_cat3(*w.arena, sv_lit("unknown extension `"), cn->text, sv_lit("`"));
+                    proc_err(*w.diags, *w.arena, 4002, cn->span, msg, sv_lit("write `extend Type by ExtensionName;` with a declared extension"));
+                } else {
+                    // Record the binding so monomorphization can inject the
+                    // extension methods into generic instances of the target.
+                    prog_bind_ext(prog, *w.arena, target_idx, u32(xi), prog.syms[usize(target_idx - 1)].qname, prog.syms[usize(xi - 1)].qname);
+                    // Validate every method of this extension against the target.
+                    for (usize mi = 0; mi < prog.len; mi = mi + 1) {
+                        ProcSym m = prog.syms[mi];
+                        if m.kind != ProcKind::PKFunction { continue; };
+                        if m.owner != u32(xi) { continue; };
+                        if m.section == ProcSection::PSPlain { continue; };
+                        source::Span msp = source::span_make(w.uid, 0, 0);
+                        ast::AstNode* mn = ast::ast_get(*w.unit, m.node);
+                        if mn != null { msp = mn->span; };
+                        // Generic and non-generic (or differently generic) methods
+                        // with the same name and arity are overloads, not duplicates.
+                        let m_generic = false;
+                        if mn != null {
+                            u32 mc = mn->first_child;
+                            while mc != 0 {
+                                ast::AstNode* mcn = ast::ast_get(*w.unit, mc);
+                                if mcn == null { break; };
+                                if mcn->kind == ast::NodeKind::TypeParam { m_generic = true; break; };
+                                mc = mcn->next_sibling;
+                            };
+                        };
+                        // Duplicate inside one extension.
+                        for (usize mj = mi + 1; mj < prog.len; mj = mj + 1) {
+                            ProcSym o = prog.syms[mj];
+                            if o.kind == ProcKind::PKFunction && o.owner == u32(xi) && o.section != ProcSection::PSPlain && libAether::v0::str::eq(o.name, m.name) && o.params == m.params {
+                                let o_generic = false;
+                                ast::AstNode* on = ast::ast_get(*w.unit, o.node);
+                                if on != null && o.unit == w.uid {
+                                    u32 oc = on->first_child;
+                                    while oc != 0 {
+                                        ast::AstNode* ocn = ast::ast_get(*w.unit, oc);
+                                        if ocn == null { break; };
+                                        if ocn->kind == ast::NodeKind::TypeParam { o_generic = true; break; };
+                                        oc = ocn->next_sibling;
+                                    };
+                                };
+                                if !m_generic && !o_generic {
+                                    libAether::v0::str::StrView msg = sv_cat3(*w.arena, sv_lit("duplicate method `"), m.name, sv_lit("` in extension"));
+                                    proc_err(*w.diags, *w.arena, 4002, msp, msg, sv_lit("remove one method or change the parameter count"));
+                                };
+                            };
+                        };
+                        if m.section == ProcSection::PSRequire {
+                            // require: concrete method with the same name and arity.
+                            if find_method_on(prog, target_idx, m.name, m.params, true) == 0 {
+                                libAether::v0::str::StrView msg = sv_cat3(*w.arena, sv_lit("extension requires method `"), m.name, sv_lit("` but the target has no matching method"));
+                                proc_err(*w.diags, *w.arena, 4002, msp, msg, sv_lit("add the required method to the target type, or remove it from `require`"));
+                            };
+                        } else if m.section == ProcSection::PSDefine {
+                            if find_method_on(prog, target_idx, m.name, 0, false) != 0 {
+                                libAether::v0::str::StrView msg = sv_cat3(*w.arena, sv_lit("`define` method `"), m.name, sv_lit("` collides with a method on the target"));
+                                proc_err(*w.diags, *w.arena, 4002, msp, msg, sv_lit("rename the method or move it to `provide`"));
+                            };
+                        } else if m.section == ProcSection::PSProvide {
+                            // provide: two provided methods with the same name/arity on one target collide.
+                            for (usize pi = 0; pi < provides.len; pi = pi + 1) {
+                                ProvideRec pr = provides.items[pi];
+                                if pr.target == target_idx && pr.ext != u32(xi) && libAether::v0::str::eq(pr.name, m.name) && pr.params == m.params {
+                                    libAether::v0::str::StrView msg = sv_cat3(*w.arena, sv_lit("two extensions provide method `"), m.name, sv_lit("` for the same target"));
+                                    proc_err(*w.diags, *w.arena, 4002, msp, msg, sv_lit("rename one method or provide it in only one extension"));
+                                };
+                            };
+                            ProvideRec rec = ProvideRec { .target = target_idx, .ext = u32(xi), .name = m.name, .params = m.params };
+                            provide_add(provides, *w.arena, rec);
+                        };
+                    };
+                };
+            };
+            c = cn->next_sibling;
+        };
+    };
+};
+
+// ---------------------------------------------------------------- lambda captures
+
+u32 ast_next(ast::AstUnit& u, u32 id) {
+    ast::AstNode* n = ast::ast_get(u, id);
+    if n == null { return 0; };
+    return n->next_sibling;
+};
+
+struct LocalNames {
+    libAether::v0::str::StrView* items;
+    usize len;
+    usize cap;
+
+    public:
+    bool push(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView name) {
+        using this;
+        if name.length == 0 { return true; };
+        libAether::v0::str::StrView* p = items;
+        usize l = len;
+        usize c = cap;
+        if !libAether::v0::vec::append<libAether::v0::str::StrView>(a, &p, l, c, name, 16) { return false; };
+        items = p;
+        len = l;
+        cap = c;
+        return true;
+    };
+};
+
+void ln_init(LocalNames& n) {
+    n.items = null;
+    n.len = 0;
+    n.cap = 0;
+};
+
+void ln_push(LocalNames& n, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView name) {
+    n.push(a, name);
+};
+
+bool ln_has(LocalNames& n, libAether::v0::str::StrView name) {
+    for (usize i = 0; i < n.len; i = i + 1) {
+        if libAether::v0::str::eq(n.items[i], name) { return true; };
+    };
+    return false;
+};
+
+void lambda_capture_err(Walk& w, source::Span sp, libAether::v0::str::StrView name, bool by_ref, bool undefined) {
+    text::TextBuf b;
+    text::tb_init(b);
+    if undefined {
+        text::tb_str(*w.arena, b, "lambda capture of undefined name `");
+        text::tb_view_add(*w.arena, b, name);
+        text::tb_str(*w.arena, b, "`");
+        proc_err(*w.diags, *w.arena, 3004, sp, text::tb_view(b), sv_lit("declare the variable before the lambda, or capture a name in scope"));
+        return;
+    };
+    if by_ref {
+        text::tb_str(*w.arena, b, "`&` capture of `");
+        text::tb_view_add(*w.arena, b, name);
+        text::tb_str(*w.arena, b, "` is not allowed: it is not a variable");
+        proc_err(*w.diags, *w.arena, 3004, sp, text::tb_view(b), sv_lit("capture a local variable, parameter or global variable by reference"));
+    } else {
+        text::tb_str(*w.arena, b, "lambda capture of `");
+        text::tb_view_add(*w.arena, b, name);
+        text::tb_str(*w.arena, b, "` is not allowed: it is not a variable");
+        proc_err(*w.diags, *w.arena, 3004, sp, text::tb_view(b), sv_lit("capture a local variable, parameter or global variable"));
+    };
+};
+
+// Checks every lambda capture against the names in scope at that point.
+void check_lambda_captures(Walk& w, u32 node_id, LocalNames& names, libAether::v0::str::StrView scope) {
+    ast::AstNode* n = ast::ast_get(*w.unit, node_id);
+    if n == null { return; };
+    if n->kind == ast::NodeKind::Module {
+        ast::AstNode* par = ast::ast_get(*w.unit, n->parent);
+        if n->payload == 2 || (par != null && par->kind == ast::NodeKind::Module && n->parent == 1 && n->payload == 2) {
+            scope = n->text;
+        } else {
+            scope = qualify(*w.arena, scope, n->text);
+        };
+    } else if n->kind == ast::NodeKind::Namespace {
+        scope = qualify(*w.arena, scope, n->text);
+    } else if n->kind == ast::NodeKind::Function {
+        usize saved = names.len;
+        u32 ch = n->first_child;
+        while ch != 0 {
+            ast::AstNode* c = ast::ast_get(*w.unit, ch);
+            if c == null { break; };
+            if c->kind == ast::NodeKind::Param && c->text.length > 0 { ln_push(names, *w.arena, c->text); };
+            ch = c->next_sibling;
+        };
+        ch = n->first_child;
+        while ch != 0 {
+            ast::AstNode* c = ast::ast_get(*w.unit, ch);
+            if c == null { break; };
+            if c->kind != ast::NodeKind::Param { check_lambda_captures(w, ch, names, scope); };
+            ch = ast_next(*w.unit, ch);
+        };
+        names.len = saved;
+        return;
+    } else if n->kind == ast::NodeKind::Block {
+        usize saved = names.len;
+        u32 ch = n->first_child;
+        while ch != 0 {
+            ast::AstNode* c = ast::ast_get(*w.unit, ch);
+            if c == null { break; };
+            check_lambda_captures(w, ch, names, scope);
+            if c->kind == ast::NodeKind::Let && c->text.length > 0 { ln_push(names, *w.arena, c->text); };
+            ch = ast_next(*w.unit, ch);
+        };
+        names.len = saved;
+        return;
+    } else if n->kind == ast::NodeKind::For {
+        usize saved = names.len;
+        if n->text.length > 0 { ln_push(names, *w.arena, n->text); };
+        u32 ch = n->first_child;
+        while ch != 0 {
+            check_lambda_captures(w, ch, names, scope);
+            ch = ast_next(*w.unit, ch);
+        };
+        names.len = saved;
+        return;
+    } else if n->kind == ast::NodeKind::Lambda {
+        u32 ch = n->first_child;
+        while ch != 0 {
+            ast::AstNode* c = ast::ast_get(*w.unit, ch);
+            if c == null { break; };
+            if c->kind != ast::NodeKind::Capture { break; };
+            libAether::v0::str::StrView cname = c->text;
+            bool by_ref = c->payload == 1;
+            if !ln_has(names, cname) {
+                i32 hit = resolve_name(*w.prog, *w.arena, scope, cname);
+                if hit == 0 {
+                    lambda_capture_err(w, c->span, cname, by_ref, true);
+                } else {
+                    ProcSym cs = w.prog->syms[usize(hit - 1)];
+                    if cs.kind != ProcKind::PKGlobal {
+                        lambda_capture_err(w, c->span, cname, by_ref, false);
+                    };
+                };
+            };
+            ch = ast_next(*w.unit, ch);
+        };
+        usize saved = names.len;
+        ch = n->first_child;
+        while ch != 0 {
+            ast::AstNode* c = ast::ast_get(*w.unit, ch);
+            if c == null { break; };
+            if c->kind == ast::NodeKind::Capture { ln_push(names, *w.arena, c->text); }
+            else if c->kind == ast::NodeKind::Param && c->text.length > 0 { ln_push(names, *w.arena, c->text); };
+            ch = ast_next(*w.unit, ch);
+        };
+        ch = n->first_child;
+        while ch != 0 {
+            ast::AstNode* c = ast::ast_get(*w.unit, ch);
+            if c == null { break; };
+            if c->kind != ast::NodeKind::Capture && c->kind != ast::NodeKind::Param {
+                check_lambda_captures(w, ch, names, scope);
+            };
+            ch = ast_next(*w.unit, ch);
+        };
+        names.len = saved;
+        return;
+    };
+    u32 ch = n->first_child;
+    while ch != 0 {
+        check_lambda_captures(w, ch, names, scope);
+        ch = ast_next(*w.unit, ch);
+    };
+};
+
+// ---------------------------------------------------------------- entry point
+
+// Validates the root `main` signature: `i32 main()`, `i32 main(i32 argc,
+// c8** argv)`, or `i32 main(str[] args)`.
+void check_main_signature(Program& prog, ast::AstUnit* units, usize count, libAether::v0::alloc::Arena& a, diag::DiagList& diags) {
+    u32 sym_idx = 0;
+    for (usize i = 0; i < prog.len; i = i + 1) {
+        ProcSym s = prog.syms[i];
+        if s.kind != ProcKind::PKFunction || s.owner != 0 { continue; };
+        if s.section != ProcSection::PSPlain || s.unit != 0 { continue; };
+        if !text::sv_eq_cstr(s.name, "main") { continue; };
+        sym_idx = u32(i + 1);
+        break;
+    };
+    if sym_idx == 0 { return; };
+    ProcSym ms = prog.syms[usize(sym_idx - 1)];
+    if usize(ms.unit) >= count { return; };
+    ast::AstUnit* u = &units[usize(ms.unit)];
+    ast::AstNode* fn = ast::ast_get(*u, ms.node);
+    if fn == null { return; };
+    if !main_type_is_i32(prog, a, fn->text2) {
+        proc_err(diags, a, 4001, fn->span, sv_lit("`main` must return `i32`"), sv_lit("change the return type of `main` to `i32`"));
+        return;
+    };
+    libAether::v0::str::StrView p0 = sv_empty();
+    libAether::v0::str::StrView p1 = sv_empty();
+    usize np = 0;
+    u32 ch = fn->first_child;
+    while ch != 0 {
+        ast::AstNode* c = ast::ast_get(*u, ch);
+        if c == null { break; };
+        if c->kind == ast::NodeKind::Param {
+            if np == 0 { p0 = c->text2; }
+            else if np == 1 { p1 = c->text2; };
+            np = np + 1;
+        };
+        ch = c->next_sibling;
+    };
+    if np == 0 { return; };
+    if np == 2 && main_param_is_i32(prog, a, p0) && main_param_is_argv(prog, a, p1) { return; };
+    if np == 1 && main_param_is_str_array(prog, a, p0) { return; };
+    proc_err(diags, a, 4001, fn->span, sv_lit("`main` must take no parameters, `(i32 argc, c8** argv)`, or `(str[] args)`"), sv_lit("use one of the supported `main` signatures"));
+};
+
+pub Program analyze(ast::AstUnit* units, usize count, source::SourceManager& sm, libAether::v0::alloc::Arena& a, diag::DiagList& diags, bool release) {
+    Program prog;
+    prog_init(prog);
+    prog.release = release;
+    for (usize ui = 0; ui < count; ui = ui + 1) {
+        collect_unit(prog, a, units[ui], u32(ui));
+    };
+    sym_index_build(prog, a);
+    Walk w;
+    w.prog = &prog;
+    w.diags = &diags;
+    w.arena = &a;
+    w.unit = null;
+    w.uid = 0;
+    w.provides = null;
+    // Reference checks and privacy, per unit.
+    for (usize ui = 0; ui < count; ui = ui + 1) {
+        w.unit = &units[ui];
+        w.uid = u32(ui);
+        check_ast(w, u32(1), sv_empty(), sv_empty());
+    };
+    // Lambda capture validation (one pass per unit).
+    for (usize ui = 0; ui < count; ui = ui + 1) {
+        w.unit = &units[ui];
+        w.uid = u32(ui);
+        LocalNames lnames;
+        ln_init(lnames);
+        check_lambda_captures(w, u32(1), lnames, sv_empty());
+    };
+    // Extension validation (one pass over all extends in all units).
+    ProvideList provides;
+    provides.items = null;
+    provides.len = 0;
+    provides.cap = 0;
+    for (usize ui = 0; ui < count; ui = ui + 1) {
+        w.unit = &units[ui];
+        w.uid = u32(ui);
+        w.provides = &provides;
+        validate_extends(w, provides);
+    };
+    resolve_let_globals(prog, units, count, a);
+    check_main_signature(prog, units, count, a, diags);
+    check_operators(prog, units, count, sm, a, diags);
+    check_enums(units, count, a, diags);
+    prove_contracts(units, count, sm, a, diags, release);
+    return prog;
+};
+
+// ---------------------------------------------------------------- enum validation
+
+// Literal text on the right of a simple `tag == value` variant condition.
+libAether::v0::str::StrView enum_cond_eq_text(ast::AstUnit& u, u32 cond_id, libAether::v0::str::StrView tag) {
+    ast::AstNode* c = ast::ast_get(u, cond_id);
+    if c == null || c->kind != ast::NodeKind::Binary { return sv_empty(); };
+    if c->text.length != 2 || u8(c->text.data[0]) != 61 || u8(c->text.data[1]) != 61 { return sv_empty(); };
+    ast::AstNode* l = ast::ast_get(u, c->first_child);
+    if l == null || l->kind != ast::NodeKind::Ident || !libAether::v0::str::eq(l->text, tag) { return sv_empty(); };
+    u32 r = l->next_sibling;
+    ast::AstNode* rn = ast::ast_get(u, r);
+    if rn == null { return sv_empty(); };
+    if rn->kind == ast::NodeKind::Cast {
+        u32 ex = rn->first_child;
+        ast::AstNode* ty = ast::ast_get(u, ex);
+        if ty == null { return sv_empty(); };
+        ast::AstNode* lit = ast::ast_get(u, ty->next_sibling);
+        if lit == null { return sv_empty(); };
+        return lit->text;
+    };
+    return rn->text;
+};
+
+void check_enums(ast::AstUnit* units, usize count, libAether::v0::alloc::Arena& a, diag::DiagList& diags) {
+    for (usize ui = 0; ui < count; ui = ui + 1) {
+        ast::AstUnit& u = units[ui];
+        for (usize ni = 1; ni <= u.len; ni = ni + 1) {
+            ast::AstNode* en = ast::ast_get(u, u32(ni));
+            if en == null || en->kind != ast::NodeKind::EnumStruct { continue; };
+            libAether::v0::str::StrView tag = sv_empty();
+            let has_default = false;
+            // Shared functions and tag fields.
+            u32 c = en->first_child;
+            while c != 0 {
+                ast::AstNode* cn = ast::ast_get(u, c);
+                if cn == null { break; };
+                if cn->kind == ast::NodeKind::Field && cn->flags.is_tag { tag = cn->text; };
+                if cn->kind == ast::NodeKind::Variant && cn->flags.is_default_variant { has_default = true; };
+                c = cn->next_sibling;
+            };
+            // Override marking and condition overlap.
+            let overlap = false;
+            u32 v1 = en->first_child;
+            while v1 != 0 {
+                ast::AstNode* va = ast::ast_get(u, v1);
+                if va == null { break; };
+                if va->kind == ast::NodeKind::Variant {
+                    u32 fc = va->first_child;
+                    while fc != 0 {
+                        ast::AstNode* m = ast::ast_get(u, fc);
+                        if m == null { break; };
+                        if m->kind == ast::NodeKind::Function {
+                            u32 sc = en->first_child;
+                            while sc != 0 {
+                                ast::AstNode* sm = ast::ast_get(u, sc);
+                                if sm == null { break; };
+                                if sm->kind == ast::NodeKind::Function && libAether::v0::str::eq(sm->text, m->text) && !m->flags.is_override {
+                                    proc_err(diags, a, 4030, m->span, sv_lit("variant function overrides a shared function and must be marked `override`"), sv_lit("write `override` on the variant function"));
+                                    break;
+                                };
+                                sc = sm->next_sibling;
+                            };
+                        };
+                        if tag.length > 0 && !va->flags.is_default_variant && m->kind == ast::NodeKind::Binary {
+                            libAether::v0::str::StrView ta = enum_cond_eq_text(u, fc, tag);
+                            if ta.length > 0 {
+                                u32 v2 = va->next_sibling;
+                                while v2 != 0 {
+                                    ast::AstNode* vb = ast::ast_get(u, v2);
+                                    if vb == null { break; };
+                                    if vb->kind == ast::NodeKind::Variant && !vb->flags.is_default_variant {
+                                        u32 fb = vb->first_child;
+                                        while fb != 0 {
+                                            ast::AstNode* mb = ast::ast_get(u, fb);
+                                            if mb == null { break; };
+                                            if mb->kind == ast::NodeKind::Binary {
+                                                libAether::v0::str::StrView tb = enum_cond_eq_text(u, fb, tag);
+                                                if tb.length > 0 && libAether::v0::str::eq(ta, tb) && !overlap {
+                                                    overlap = true;
+                                                    proc_err(diags, a, 4030, mb->span, sv_lit("enum variants have overlapping value tag conditions"), sv_lit("make the variant conditions disjoint, or use a `default:` variant"));
+                                                };
+                                            };
+                                            fb = mb->next_sibling;
+                                        };
+                                    };
+                                    v2 = vb->next_sibling;
+                                };
+                            };
+                        };
+                        fc = m->next_sibling;
+                    };
+                };
+                v1 = va->next_sibling;
+            };
+            if tag.length > 0 && !has_default {
+                proc_err(diags, a, 4030, en->span, sv_lit("enum with a value tag needs a `default:` variant when coverage cannot be proven"), sv_lit("add `default: { };` to the enum"));
+            };
+        };
+    };
+};
+
+// ---------------------------------------------------------------- monomorphization
+//
+// One shared place for generic instantiation (used by the interpreter,
+// AetherC and later AetherLLVM). A generic declaration node is cloned into the
+// given AST unit with type-parameter substitution, and the clone is cached by
+// declaration node and argument list.
+
+pub struct MonoSubst {
+    libAether::v0::str::StrView from;
+    libAether::v0::str::StrView to;
+    // True for value/reference parameters (`N: u32`, `r: u32&`): their
+    // arguments are expressions and are spliced as parsed AST, not as text.
+    bool is_value;
+    // True for a variadic type array `Ts: type[]`: `to` is the comma-joined
+    // argument list and `Ts[i]` selects element i.
+    bool is_array;
+};
+
+// True for a variadic type-array constraint such as `type[]` or `types[]`.
+pub bool is_type_array_constraint(libAether::v0::str::StrView cons) {
+    libAether::v0::str::StrView t = proc_trim(cons);
+    if t.length < 3 { return false; };
+    if u8(t.data[t.length - 1]) != 93 || u8(t.data[t.length - 2]) != 91 { return false; };
+    libAether::v0::str::StrView base = proc_trim(libAether::v0::str::slice(t, 0, t.length - 2));
+    if text::sv_eq_cstr(base, "type") { return true; };
+    if text::sv_eq_cstr(base, "types") { return true; };
+    return false;
+};
+
+pub bool tmpl_constraint_is_trait(ast::AstUnit& unit, libAether::v0::str::StrView cons) {
+    libAether::v0::str::StrView t = proc_trim(cons);
+    if t.length == 0 { return false; };
+    libAether::v0::str::StrView last = t;
+    for (usize i = 0; i + 2 <= t.length; i = i + 1) {
+        if u8(t.data[i]) == 58 && u8(t.data[i + 1]) == 58 { last = libAether::v0::str::slice(t, i + 2, t.length); };
+    };
+    for (usize i = 0; i < unit.len; i = i + 1) {
+        ast::AstNode n = unit.nodes[i];
+        if n.kind != ast::NodeKind::Function || !n.flags.is_trait { continue; };
+        if libAether::v0::str::eq(n.text, t) || libAether::v0::str::eq(n.text, last) { return true; };
+    };
+    return false;
+};
+
+// Returns the `idx`-th (0-based) comma-separated element of a joined list.
+pub libAether::v0::str::StrView mono_nth_arg(libAether::v0::str::StrView joined, usize idx) {
+    usize k = 0;
+    usize st = 0;
+    i32 depth = 0;
+    for (usize i = 0; i <= joined.length; i = i + 1) {
+        u8 c = 0;
+        if i < joined.length { c = u8(joined.data[i]); };
+        if i == joined.length || (c == 44 && depth == 0) {
+            if k == idx { return proc_trim(libAether::v0::str::slice(joined, st, i)); };
+            k = k + 1;
+            st = i + 1;
+        } else if c == 60 || c == 40 || c == 123 {
+            depth = depth + 1;
+        } else if c == 62 || c == 41 || c == 125 {
+            if depth > 0 { depth = depth - 1; };
+        };
+    };
+    return libAether::v0::str::from_cstr("");
+};
+
+pub struct MonoInst {
+    libAether::v0::str::StrView key;
+    u32 node_id;
+};
+
+pub struct MonoCache {
+    MonoInst* items;
+    usize len;
+    usize cap;
+
+    public:
+    bool push(libAether::v0::alloc::Arena& a, MonoInst item) {
+        using this;
+        MonoInst* p = items;
+        usize l = len;
+        usize c = cap;
+        if !libAether::v0::vec::append<MonoInst>(a, &p, l, c, item, 8) { return false; };
+        items = p;
+        len = l;
+        cap = c;
+        return true;
+    };
+};
+
+pub void mono_init(MonoCache& c) {
+    c.items = null;
+    c.len = 0;
+    c.cap = 0;
+};
+
+libAether::v0::str::StrView proc_trim(libAether::v0::str::StrView s) {
+    usize a0 = 0;
+    usize b0 = s.length;
+    while a0 < b0 && (u8(s.data[a0]) == 32 || u8(s.data[a0]) == 9) { a0 = a0 + 1; };
+    while b0 > a0 && (u8(s.data[b0 - 1]) == 32 || u8(s.data[b0 - 1]) == 9) { b0 = b0 - 1; };
+    return libAether::v0::str::slice(s, a0, b0);
+};
+
+bool p_ident_start(u8 c) {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+};
+
+bool p_ident_cont(u8 c) {
+    return p_ident_start(c) || (c >= 48 && c <= 57);
+};
+
+// Replaces whole identifiers that match a substitution's `from` with its `to`.
+pub libAether::v0::str::StrView mono_subst(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView s, process::MonoSubst* subs, usize nsubs) {
+    if nsubs == 0 || s.length == 0 || s.data == null { return s; };
+    text::TextBuf b;
+    text::tb_init(b);
+    usize i = 0;
+    while i < s.length {
+        u8 c = u8(s.data[i]);
+        if p_ident_start(c) {
+            usize st = i;
+            i = i + 1;
+            while i < s.length {
+                if p_ident_cont(u8(s.data[i])) { i = i + 1; } else { break; };
+            };
+            libAether::v0::str::StrView word = libAether::v0::str::slice(s, st, i);
+            bool done = false;
+            for (usize k = 0; k < nsubs; k = k + 1) {
+                if libAether::v0::str::eq(subs[k].from, word) {
+                    if subs[k].is_array {
+                        // `Ts[i]` selects element i of the type array.
+                        usize q = i;
+                        while q < s.length && (u8(s.data[q]) == 32 || u8(s.data[q]) == 9) { q = q + 1; };
+                        if q < s.length && u8(s.data[q]) == 91 {
+                            usize r = q + 1;
+                            i64 idx = 0;
+                            let any = false;
+                            while r < s.length && u8(s.data[r]) >= 48 && u8(s.data[r]) <= 57 {
+                                idx = idx * 10 + i64(u8(s.data[r]) - 48);
+                                any = true;
+                                r = r + 1;
+                            };
+                            if any && r < s.length && u8(s.data[r]) == 93 {
+                                libAether::v0::str::StrView elem = mono_nth_arg(subs[k].to, usize(idx));
+                                text::tb_view_add(a, b, elem);
+                                i = r + 1;
+                                done = true;
+                                break;
+                            };
+                        };
+                        // `Ts...` expands the whole pack (no trailing dots).
+                        if q + 2 < s.length && u8(s.data[q]) == 46 && u8(s.data[q + 1]) == 46 && u8(s.data[q + 2]) == 46 {
+                            text::tb_view_add(a, b, subs[k].to);
+                            i = q + 3;
+                            done = true;
+                            break;
+                        };
+                    };
+                    text::tb_view_add(a, b, subs[k].to);
+                    done = true;
+                    break;
+                };
+            };
+            if !done { text::tb_view_add(a, b, word); };
+        } else {
+            text::tb_putc(a, b, c8(c));
+            i = i + 1;
+        };
+    };
+    return text::tb_view(b);
+};
+
+pub u32 mono_cache_get(MonoCache& cache, libAether::v0::str::StrView key) {
+    for (usize i = 0; i < cache.len; i = i + 1) {
+        if libAether::v0::str::eq(cache.items[i].key, key) { return cache.items[i].node_id; };
+    };
+    return 0;
+};
+
+pub void mono_cache_put(MonoCache& cache, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView key, u32 node_id) {
+    MonoInst item = MonoInst { .key = key, .node_id = node_id };
+    cache.push(a, item);
+};
+
+pub u32 mono_append_node(ast::AstUnit& unit, libAether::v0::alloc::Arena& a, ast::AstNode n) {
+    if !unit.push(a, n) { return 0; };
+    return u32(unit.len);
+};
+
+
+};

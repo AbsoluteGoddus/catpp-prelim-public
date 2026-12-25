@@ -1,0 +1,338 @@
+// Catpp v0 shared frontend: token and AST dump writers (both views).
+// Implicit module of this file: `dump`.
+//
+// Implements the proposal in spec/drafts/v0/11-formats.md:
+// - human view: aligned token columns / indented AST tree with spans;
+// - agent view: TSV tokens / JSON Lines AST with ids, parent and children.
+// Header line: `# catpp tokens v1 [agent ]file=<path>` (same for ast).
+
+pub module dump {
+    @static_root: true;
+
+void tb_span(text::TextBuf& b, libAether::v0::alloc::Arena& a, source::SourceManager& sm, source::Span sp) {
+    source::LineCol s = source::sm_line_col(sm, sp);
+    source::LineCol e = source::sm_line_col(sm, source::span_make(sp.file, sp.end, sp.end));
+    text::tb_u32(a, b, s.line);
+    text::tb_putc(a, b, ':');
+    text::tb_u32(a, b, s.col);
+    text::tb_putc(a, b, '-');
+    text::tb_u32(a, b, e.line);
+    text::tb_putc(a, b, ':');
+    text::tb_u32(a, b, e.col);
+};
+
+void tb_spaces(text::TextBuf& b, libAether::v0::alloc::Arena& a, usize n) {
+    for (usize i = 0; i < n; i = i + 1) {
+        text::tb_putc(a, b, ' ');
+    };
+};
+
+usize digits_usize(usize v) {
+    usize n = 1;
+    while v >= 10 {
+        v = v / 10;
+        n = n + 1;
+    };
+    return n;
+};
+
+// Token dump: aligned columns for humans, TSV for agents.
+pub void dump_tokens(text::TextBuf& out, libAether::v0::alloc::Arena& a, source::SourceManager& sm, u32 file_id, token::TokenList& tl, bool agent) {
+    // Header
+    text::tb_str(a, out, "# catpp tokens v1 ");
+    if agent { text::tb_str(a, out, "agent "); };
+    text::tb_str(a, out, "file=");
+    text::tb_str(a, out, source::sm_path(sm, file_id));
+    text::tb_putc(a, out, '\n');
+
+    if agent {
+        text::tb_str(a, out, "idx\tkind\tspan\tvalue\tleading\n");
+        for (usize i = 0; i < tl.len; i = i + 1) {
+            token::Token t = tl.items[i];
+            text::tb_u64(a, out, u64(i));
+            text::tb_putc(a, out, '\t');
+            text::tb_view_add(a, out, token::token_kind_word(t.kind));
+            text::tb_putc(a, out, '\t');
+            tb_span(out, a, sm, t.span);
+            text::tb_putc(a, out, '\t');
+            text::tb_json_escape(a, out, t.text.data, t.text.length);
+            text::tb_putc(a, out, '\t');
+            text::tb_json_string(a, out, t.leading.data, t.leading.length);
+            text::tb_putc(a, out, '\n');
+        };
+        return;
+    };
+
+    // Human view: compute column widths.
+    usize idxw = digits_usize(tl.len);
+    if idxw < 3 { idxw = 3; };
+    usize kindw = 4;
+    usize spanw = 4;
+    for (usize i = 0; i < tl.len; i = i + 1) {
+        token::Token t = tl.items[i];
+        libAether::v0::str::StrView kw = token::token_kind_word(t.kind);
+        if kw.length > kindw { kindw = kw.length; };
+        text::TextBuf sb;
+        text::tb_init(sb);
+        tb_span(sb, a, sm, t.span);
+        if sb.len > spanw { spanw = sb.len; };
+    };
+
+    // Column header
+    tb_spaces(out, a, idxw + 2);
+    text::tb_str(a, out, "idx");
+    tb_spaces(out, a, kindw - 3 + 2);
+    text::tb_str(a, out, "kind");
+    tb_spaces(out, a, spanw - 4 + 2);
+    text::tb_str(a, out, "span");
+    tb_spaces(out, a, 2);
+    text::tb_str(a, out, "value\n");
+
+    for (usize i = 0; i < tl.len; i = i + 1) {
+        token::Token t = tl.items[i];
+        libAether::v0::str::StrView kw = token::token_kind_word(t.kind);
+        text::TextBuf sb;
+        text::tb_init(sb);
+        tb_span(sb, a, sm, t.span);
+        // idx right aligned
+        usize idig = digits_usize(i);
+        tb_spaces(out, a, idxw - idig);
+        text::tb_u64(a, out, u64(i));
+        tb_spaces(out, a, 2);
+        // kind left aligned (kind words are short, mostly the same width)
+        text::tb_view_add(a, out, kw);
+        tb_spaces(out, a, 2 + kindw - kw.length);
+        // span left aligned
+        text::tb_view_add(a, out, text::tb_view(sb));
+        tb_spaces(out, a, 2 + spanw - sb.len);
+        // value with escapes
+        text::tb_escape_human(a, out, t.text.data, t.text.length);
+        if t.leading.length > 0 {
+            text::tb_str(a, out, " (");
+            text::tb_escape_human(a, out, t.leading.data, t.leading.length);
+            text::tb_str(a, out, ")");
+        };
+        text::tb_putc(a, out, '\n');
+    };
+};
+
+// ---------------------------------------------------------------- AST human summary
+
+void tb_child_list(text::TextBuf& b, libAether::v0::alloc::Arena& a, ast::AstUnit& unit, ast::AstNode* n) {
+    u32 cur = n->first_child;
+    while cur != 0 {
+        ast::AstNode* c = ast::ast_get(unit, cur);
+        if c == null { break; };
+        text::tb_view_add(a, b, c->text);
+        if c->next_sibling != 0 { text::tb_str(a, b, ", "); };
+        cur = c->next_sibling;
+    };
+};
+
+void tb_params_summary(text::TextBuf& b, libAether::v0::alloc::Arena& a, ast::AstUnit& unit, ast::AstNode* n) {
+    text::tb_putc(a, b, '(');
+    u32 cur = n->first_child;
+    let first = true;
+    while cur != 0 {
+        ast::AstNode* c = ast::ast_get(unit, cur);
+        if c == null { break; };
+        if c->kind == ast::NodeKind::Param {
+            if !first { text::tb_str(a, b, ", "); };
+            first = false;
+            text::tb_view_add(a, b, c->text);
+            if c->text2.length > 0 {
+                if c->text.length > 0 { text::tb_str(a, b, ": "); };
+                text::tb_view_add(a, b, c->text2);
+            };
+        };
+        cur = c->next_sibling;
+    };
+    text::tb_putc(a, b, ')');
+};
+
+bool meta_is(c8* got, c8* want) {
+    return text::sv_eq_cstr(libAether::v0::str::from_cstr(got), want);
+};
+
+// Human summary text for one node.
+libAether::v0::str::StrView human_summary(libAether::v0::alloc::Arena& a, ast::AstUnit& unit, ast::AstNode* n) {
+    text::TextBuf b;
+    text::tb_init(b);
+    c8* mode = token::summary_mode(n->kind);
+    if meta_is(mode, "text") {
+        text::tb_view_add(a, b, n->text);
+    } else if meta_is(mode, "textcolon") {
+        text::tb_view_add(a, b, n->text);
+        if n->text2.length > 0 { text::tb_str(a, b, ": "); text::tb_view_add(a, b, n->text2); };
+    } else if meta_is(mode, "param") {
+        text::tb_view_add(a, b, n->text);
+        if n->text2.length > 0 {
+            if n->text.length > 0 { text::tb_str(a, b, ": "); };
+            text::tb_view_add(a, b, n->text2);
+        };
+    } else if meta_is(mode, "const") {
+        text::tb_str(a, b, token::summary_arg(n->kind));
+    } else if meta_is(mode, "extend") {
+        text::tb_view_add(a, b, n->text);
+        text::tb_str(a, b, " by ");
+        tb_child_list(b, a, unit, n);
+    } else if meta_is(mode, "function") {
+        text::tb_view_add(a, b, n->text);
+        tb_params_summary(b, a, unit, n);
+        if n->text2.length > 0 { text::tb_str(a, b, " -> "); text::tb_view_add(a, b, n->text2); };
+        if n->payload == 1 { text::tb_str(a, b, " [require]"); };
+        if n->payload == 2 { text::tb_str(a, b, " [provide]"); };
+        if n->payload == 3 { text::tb_str(a, b, " [define]"); };
+    } else if meta_is(mode, "extern_fn") {
+        text::tb_view_add(a, b, n->text);
+        tb_params_summary(b, a, unit, n);
+        if n->text2.length > 0 { text::tb_str(a, b, " -> "); text::tb_view_add(a, b, n->text2); };
+    } else if meta_is(mode, "at") {
+        text::tb_str(a, b, "@");
+        text::tb_view_add(a, b, n->text);
+    } else if meta_is(mode, "member") {
+        if n->payload == 1 { text::tb_str(a, b, "->"); } else { text::tb_str(a, b, "."); };
+        text::tb_view_add(a, b, n->text);
+    } else if meta_is(mode, "capture") {
+        if n->payload == 1 { text::tb_str(a, b, "&"); };
+        text::tb_view_add(a, b, n->text);
+    };
+    return text::tb_view(b);
+};
+
+// ---------------------------------------------------------------- AST agent JSON fields
+
+void j_key(text::TextBuf& b, libAether::v0::alloc::Arena& a, c8* key) {
+    text::tb_putc(a, b, ',');
+    text::tb_json_string(a, b, key, libAether::v0::str::cstr_len(key));
+    text::tb_putc(a, b, ':');
+};
+
+void j_name(text::TextBuf& b, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView v) {
+    j_key(b, a, "name");
+    text::tb_json_string(a, b, v.data, v.length);
+};
+
+void j_text_field(text::TextBuf& b, libAether::v0::alloc::Arena& a, c8* key, libAether::v0::str::StrView v) {
+    j_key(b, a, key);
+    text::tb_json_string(a, b, v.data, v.length);
+};
+
+void dump_agent_fields(text::TextBuf& b, libAether::v0::alloc::Arena& a, ast::AstNode* n) {
+    c8* mode = token::agent_mode(n->kind);
+    if meta_is(mode, "name") {
+        j_name(b, a, n->text);
+    } else if meta_is(mode, "name_text") {
+        j_name(b, a, n->text);
+        if n->text2.length > 0 { j_text_field(b, a, token::agent_arg(n->kind), n->text2); };
+    } else if meta_is(mode, "text") {
+        j_text_field(b, a, token::agent_arg(n->kind), n->text);
+    } else if meta_is(mode, "variant") {
+        j_name(b, a, n->text);
+        if n->payload > 0 {
+            j_key(b, a, "value");
+            text::tb_u64(a, b, n->payload - 1);
+        };
+    } else if meta_is(mode, "function") {
+        j_name(b, a, n->text);
+        if n->text2.length > 0 { j_text_field(b, a, "type", n->text2); };
+        if n->payload == 1 { j_text_field(b, a, "section", libAether::v0::str::from_cstr("require")); };
+        if n->payload == 2 { j_text_field(b, a, "section", libAether::v0::str::from_cstr("provide")); };
+        if n->payload == 3 { j_text_field(b, a, "section", libAether::v0::str::from_cstr("define")); };
+    } else if meta_is(mode, "int") {
+        j_key(b, a, "value");
+        text::tb_u64(a, b, n->payload);
+    } else if meta_is(mode, "float") {
+        j_key(b, a, "value");
+        text::tb_view_add(a, b, n->text);
+    } else if meta_is(mode, "string") {
+        j_key(b, a, "value");
+        text::tb_json_string(a, b, n->text2.data, n->text2.length);
+    } else if meta_is(mode, "bool") {
+        j_key(b, a, "value");
+        if n->payload != 0 { text::tb_str(a, b, "true"); } else { text::tb_str(a, b, "false"); };
+    } else if meta_is(mode, "member") {
+        j_name(b, a, n->text);
+        if n->payload == 1 { j_key(b, a, "arrow"); text::tb_str(a, b, "true"); };
+    } else if meta_is(mode, "true_key") {
+        j_key(b, a, token::agent_arg(n->kind));
+        text::tb_str(a, b, "true");
+    } else if meta_is(mode, "for") {
+        j_key(b, a, "has_init");
+        if (n->payload & 1) != 0 { text::tb_str(a, b, "true"); } else { text::tb_str(a, b, "false"); };
+        j_key(b, a, "has_cond");
+        if (n->payload & 2) != 0 { text::tb_str(a, b, "true"); } else { text::tb_str(a, b, "false"); };
+        j_key(b, a, "has_step");
+        if (n->payload & 4) != 0 { text::tb_str(a, b, "true"); } else { text::tb_str(a, b, "false"); };
+    };
+};
+
+// Dumps one node and then its children, depth first (pre-order). Node ids are
+// the stable 1-based ids from the table; they need not be increasing because a
+// postfix node (member, call, index) is created after its base expression.
+void dump_ast_walk(text::TextBuf& out, libAether::v0::alloc::Arena& a, source::SourceManager& sm, ast::AstUnit& unit, u32 id, bool agent, u32 depth) {
+    ast::AstNode* n = ast::ast_get(unit, id);
+    if n == null { return; };
+    if agent {
+            text::tb_str(a, out, "{\"id\":");
+            text::tb_u64(a, out, u64(id));
+            text::tb_str(a, out, ",\"kind\":");
+            libAether::v0::str::StrView kn = ast::node_kind_name(n->kind);
+            text::tb_json_string(a, out, kn.data, kn.length);
+            text::tb_str(a, out, ",\"span\":\"");
+            tb_span(out, a, sm, n->span);
+            text::tb_putc(a, out, '"');
+            text::tb_str(a, out, ",\"parent\":");
+            if n->parent == 0 { text::tb_str(a, out, "null"); } else { text::tb_u64(a, out, u64(n->parent)); };
+            if n->first_child != 0 {
+                text::tb_str(a, out, ",\"children\":[");
+                let first = true;
+                u32 cur = n->first_child;
+                while cur != 0 {
+                    ast::AstNode* c = ast::ast_get(unit, cur);
+                    if c == null { break; };
+                    if !first { text::tb_putc(a, out, ','); };
+                    first = false;
+                    text::tb_u64(a, out, u64(cur));
+                    cur = c->next_sibling;
+                };
+                text::tb_putc(a, out, ']');
+            };
+            dump_agent_fields(out, a, n);
+            text::tb_str(a, out, "}\n");
+    } else {
+            tb_spaces(out, a, usize(depth) * 2);
+            text::tb_view_add(a, out, ast::node_kind_name(n->kind));
+            libAether::v0::str::StrView summ = human_summary(a, unit, n);
+            if summ.length > 0 {
+                text::tb_putc(a, out, ' ');
+                text::tb_view_add(a, out, summ);
+            };
+            text::tb_str(a, out, "  @");
+            tb_span(out, a, sm, n->span);
+            text::tb_putc(a, out, '\n');
+    };
+    u32 cur = n->first_child;
+    while cur != 0 {
+        ast::AstNode* c = ast::ast_get(unit, cur);
+        if c == null { break; };
+        u32 next = c->next_sibling;
+        dump_ast_walk(out, a, sm, unit, cur, agent, depth + 1);
+        cur = next;
+    };
+};
+
+// AST dump: indented tree (human) or JSON Lines (agent).
+pub void dump_ast(text::TextBuf& out, libAether::v0::alloc::Arena& a, source::SourceManager& sm, u32 file_id, ast::AstUnit& unit, bool agent) {
+    text::tb_str(a, out, "# catpp ast v1 ");
+    if agent { text::tb_str(a, out, "agent "); };
+    text::tb_str(a, out, "file=");
+    text::tb_str(a, out, source::sm_path(sm, file_id));
+    text::tb_putc(a, out, '\n');
+    for (usize i = 0; i < unit.len; i = i + 1) {
+        ast::AstNode* n = ast::ast_get(unit, u32(i + 1));
+        if n == null { continue; };
+        if n->parent == 0 { dump_ast_walk(out, a, sm, unit, u32(i + 1), agent, 0); };
+    };
+};
+};

@@ -1,0 +1,138 @@
+// Catpp v0 shared frontend: source files, spans and line/column lookup.
+// Implicit module of this file: `source`.
+//
+// Spans hold byte offsets into the file text. `start` is inclusive and `end`
+// is exclusive. `file` is the 0-based file id from SourceManager. A synthetic
+// span uses file = 0, start = 0, end = 0.
+
+pub module source {
+    @static_root: true;
+
+pub struct Span {
+        public:
+    u32 file;
+    u32 start;
+    u32 end;
+};
+
+pub struct SourceFile {
+        public:
+    c8* path;
+    libAether::v0::str::StrView text;
+};
+
+pub struct SourceManager {
+        public:
+    SourceFile* files;
+    usize len;
+    usize cap;
+
+        public:
+    u32 add_file(libAether::v0::alloc::Arena& a, c8* path, libAether::v0::str::StrView text) {
+        using this;
+        SourceFile* f = files;
+        usize l = len;
+        usize c = cap;
+        SourceFile* grown = libAether::v0::vec::grow<SourceFile>(a, f, l, c, l + 1, 4);
+        if grown == null { return 0; };
+        files = grown;
+        cap = c;
+        files[len].path = path;
+        files[len].text = text;
+        len = len + 1;
+        return u32(len - 1);
+    };
+};
+
+pub struct LineCol {
+        public:
+    u32 line;
+    u32 col;
+};
+
+pub void sm_init(SourceManager& sm) {
+    sm.files = null;
+    sm.len = 0;
+    sm.cap = 0;
+};
+
+pub u32 sm_add_file(SourceManager& sm, libAether::v0::alloc::Arena& a, c8* path, libAether::v0::str::StrView text) {
+    return sm.add_file(a, path, text);
+};
+
+pub bool sm_has_file(SourceManager& sm, u32 file) {
+    return usize(file) < sm.len;
+};
+
+pub c8* sm_path(SourceManager& sm, u32 file) {
+    if !sm_has_file(sm, file) { return "<none>"; };
+    return sm.files[usize(file)].path;
+};
+
+pub libAether::v0::str::StrView sm_text(SourceManager& sm, u32 file) {
+    if !sm_has_file(sm, file) {
+        return libAether::v0::str::StrView { .data = null, .length = 0 };
+    };
+    return sm.files[usize(file)].text;
+};
+
+pub libAether::v0::str::StrView sm_slice(libAether::v0::str::StrView s, u32 start, u32 stop) {
+    usize len = s.length;
+    usize a = usize(start);
+    usize b = usize(stop);
+    if b > len { b = len; };
+    if a > len { a = len; };
+    if a >= b {
+        if s.data == null { return libAether::v0::str::StrView { .data = s.data, .length = 0 }; };
+        return libAether::v0::str::StrView { .data = s.data + a, .length = 0 };
+    };
+    return libAether::v0::str::StrView { .data = s.data + a, .length = b - a };
+};
+
+// The source text covered by `sp` in the given source manager.
+pub libAether::v0::str::StrView sm_span_text(SourceManager& sm, Span sp) {
+    return sm_slice(sm_text(sm, sp.file), sp.start, sp.end);
+};
+
+pub Span span_make(u32 file, u32 start, u32 end) {
+    return Span { .file = file, .start = start, .end = end };
+};
+
+// Joins two spans. A zero-length span at offset 0 with file 0 is "none" only
+// when `a.end == 0`. Otherwise the result covers both spans.
+pub Span span_join(Span a, Span b) {
+    if a.file == 0 && a.start == 0 && a.end == 0 { return b; };
+    if b.file == 0 && b.start == 0 && b.end == 0 { return a; };
+    u32 file = a.file;
+    u32 start = a.start;
+    u32 end = a.end;
+    if b.start < start { start = b.start; };
+    if b.end > end { end = b.end; };
+    return Span { .file = file, .start = start, .end = end };
+};
+
+// 1-based line and column of byte offset `offset`. Columns count bytes.
+pub LineCol sm_line_col_at(SourceManager& sm, u32 file, u32 offset) {
+    libAether::v0::str::StrView t = sm_text(sm, file);
+    u8* d = (u8*)t.data;
+    u32 line = 1;
+    u32 col = 1;
+    if d == null { return LineCol { .line = 1, .col = 1 }; };
+    usize n = t.length;
+    usize stop = usize(offset);
+    if stop > n { stop = n; };
+    for (usize i = 0; i < stop; i = i + 1) {
+        if d[i] == 10 {
+            line = line + 1;
+            col = 1;
+        } else {
+            col = col + 1;
+        };
+    };
+    return LineCol { .line = line, .col = col };
+};
+
+pub LineCol sm_line_col(SourceManager& sm, Span sp) {
+    return sm_line_col_at(sm, sp.file, sp.start);
+};
+};

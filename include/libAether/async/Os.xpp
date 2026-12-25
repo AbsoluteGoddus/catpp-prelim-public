@@ -1,0 +1,129 @@
+// Shared OS layer for libAether::async. Declarations only: every function
+// declared here is a C library or Win32 entry point; the logic lives in X++.
+@static_include: ["../v0.xpp"];
+
+pub module libAether {
+    @static_root: true;
+
+    pub module async {
+        pub extern("C") {
+            void* calloc(usize count, usize size);
+            void exit(i32 code);
+
+            void* CreateThread(void* attrs, usize stack, u32(void*) start, void* param, u32 flags, u32* tid);
+            u32 WaitForSingleObject(void* handle, u32 ms);
+            u32 CloseHandle(void* handle);
+            u32 GetCurrentThreadId();
+            void ExitThread(u32 code);
+            void Sleep(u32 ms);
+            u32 SwitchToThread();
+
+            void InitializeSRWLock(void* lock);
+            void AcquireSRWLockExclusive(void* lock);
+            void ReleaseSRWLockExclusive(void* lock);
+            void InitializeConditionVariable(void* cond);
+            u32 SleepConditionVariableSRW(void* cond, void* lock, u32 ms, u32 flags);
+            void WakeAllConditionVariable(void* cond);
+
+            i32 _InterlockedCompareExchange(i32* target, i32 value, i32 compare);
+            i32 _InterlockedExchange(i32* target, i32 value);
+            i32 _InterlockedExchangeAdd(i32* target, i32 value);
+            i64 _InterlockedCompareExchange64(i64* target, i64 value, i64 compare);
+            i64 _InterlockedExchange64(i64* target, i64 value);
+            i64 _InterlockedExchangeAdd64(i64* target, i64 value);
+
+            void* GetStdHandle(i32 which);
+            u32 WriteFile(void* handle, void* data, u32 count, u32* written, void* overlapped);
+
+            u32 TlsAlloc();
+            void* TlsGetValue(u32 slot);
+            u32 TlsSetValue(u32 slot, void* value);
+        };
+
+        pub struct ThreadState {
+            public:
+            void* handle;
+            u32 tid;
+            i32 launched;
+            i32 finished;
+            i32 joined;
+            i32 paused;
+            i32 paused_ack;
+            i32 terminate_req;
+            i32 aborted;
+            u64 owner_tid;
+            u64 lock;
+            u64 cond;
+            void*(void*) run;
+            void* ctx;
+            void* result;
+        };
+
+        // TLS slot index; 0xFFFFFFFF (TLS_OUT_OF_INDEXES) means "not allocated".
+        u32 g_tls_slot = 4294967295;
+        i32 g_tls_guard = 0;
+
+        pub u32 async_tls_slot() {
+            u32 slot = g_tls_slot;
+            if slot != 4294967295 { return slot; };
+            while _InterlockedCompareExchange(&g_tls_guard, 1, 0) != 0 {
+                SwitchToThread();
+            };
+            slot = g_tls_slot;
+            if slot == 4294967295 {
+                slot = TlsAlloc();
+                if slot != 4294967295 { g_tls_slot = slot; };
+            };
+            _InterlockedExchange(&g_tls_guard, 0);
+            return g_tls_slot;
+        };
+
+        pub ThreadState* async_current_thread() {
+            u32 slot = async_tls_slot();
+            if slot == 4294967295 { return null; };
+            return (ThreadState*)TlsGetValue(slot);
+        };
+
+        pub u64 async_self_id() {
+            return u64(GetCurrentThreadId());
+        };
+
+        pub void async_lock(ThreadState* s) {
+            AcquireSRWLockExclusive(&s->lock);
+        };
+
+        pub void async_unlock(ThreadState* s) {
+            ReleaseSRWLockExclusive(&s->lock);
+        };
+
+        pub void async_wait_cv(ThreadState* s) {
+            SleepConditionVariableSRW(&s->cond, &s->lock, 4294967295, 0);
+        };
+
+        pub void async_broadcast(ThreadState* s) {
+            WakeAllConditionVariable(&s->cond);
+        };
+
+        pub u32 async_strlen(c8* s) {
+            u32 n = 0;
+            while s[n] != 0 { n = n + 1; };
+            return n;
+        };
+
+        pub void async_write_err(c8* s) {
+            void* h = GetStdHandle(-12);
+            u32 written = 0;
+            WriteFile(h, (void*)s, async_strlen(s), &written, null);
+        };
+
+        // Fatal runtime error in the same format as the old C helper, then exit(1).
+        pub void async_fail(c8* code, c8* msg) {
+            async_write_err("runtime error[");
+            async_write_err(code);
+            async_write_err("]: ");
+            async_write_err(msg);
+            async_write_err("\n");
+            exit(1);
+        };
+    };
+};

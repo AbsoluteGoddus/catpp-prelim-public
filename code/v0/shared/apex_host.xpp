@@ -1,0 +1,874 @@
+// Catpp v0 host side of APEX token/AST matching (implicit module `apex_host`).
+//
+// APEX itself lives in libAether::v0::apex and works on text or on unit
+// arrays (apex::Unit). This module builds those unit arrays from host_lex
+// token lists and host_parse AST nodes, registers the token/AST primitive
+// names, and returns a small arena-owned result that the interpreter turns
+// into the ApexMatch / ApexSlot builtin structs.
+
+pub module apex_host {
+    @static_root: true;
+
+pub struct HostSlot {
+        public:
+    bool present;
+    libAether::v0::str::StrView name;
+    libAether::v0::str::StrView raw;
+    i64 int_value;
+    f64 float_value;
+    u32 tag;
+    bool bool_value;
+    u32 byte_start;
+    u32 byte_end;
+    usize unit_start;
+    usize unit_end;
+    u32 node_id;
+};
+
+pub struct HostResult {
+        public:
+    bool found_path;
+    bool finished;
+    u32 err_code;
+    u32 err_line;
+    u32 err_col;
+    libAether::v0::str::StrView err_message;
+    libAether::v0::str::StrView pattern;
+    u64 path_id;
+    usize start;
+    usize end;
+    libAether::v0::str::StrView text;
+    HostSlot* slots;
+    usize slots_len;
+};
+
+// One registered pattern: a named set of APEX definitions shared by all
+// macros in this compilation. `header_start` is the byte offset of `source`
+// inside the combined pattern header.
+pub struct PatternEntry {
+        public:
+    libAether::v0::str::StrView name;
+    libAether::v0::str::StrView source;
+    usize header_start;
+    u32 defs;
+};
+
+pub struct HostPatternResult {
+        public:
+    bool ok;
+    u32 code;
+    u32 line;
+    u32 col;
+    libAether::v0::str::StrView message;
+    u32 defs;
+};
+
+// Cached program for one (macro, pattern set version, pattern) key.
+pub struct ApexCacheEntry {
+        public:
+    libAether::v0::str::StrView pattern;
+    libAether::v0::str::StrView macro_name;
+    u32 macro_file;
+    u32 macro_start;
+    u32 macro_end;
+    u32 pattern_version;
+    u32 err_code;
+    u32 err_line;
+    u32 err_col;
+    libAether::v0::str::StrView err_message;
+    libAether::v0::apex::ApexContext ctx;
+    libAether::v0::apex::ApexProgram program;
+};
+
+pub struct FileEntry {
+        public:
+    libAether::v0::str::StrView path;
+    libAether::v0::str::StrView content;
+};
+
+pub class ApexHost {
+        public:
+    PatternEntry* patterns;
+    usize patterns_len;
+    usize patterns_cap;
+    ApexCacheEntry* cache;
+    usize cache_len;
+    usize cache_cap;
+    libAether::v0::str::StrView header;
+    u32 pattern_version;
+    u32 cache_hits;
+    u32 cache_misses;
+    u32 cache_compiles;
+    FileEntry* files;
+    usize files_len;
+    usize files_cap;
+
+        public:
+    bool push_file(libAether::v0::alloc::Arena& a, FileEntry f) {
+        using this;
+        FileEntry* p = files;
+        usize l = files_len;
+        usize c = files_cap;
+        if !libAether::v0::vec::append<FileEntry>(a, &p, l, c, f, 4) { return false; };
+        files = p;
+        files_len = l;
+        files_cap = c;
+        return true;
+    };
+
+    bool push_pattern(libAether::v0::alloc::Arena& a, PatternEntry entry) {
+        using this;
+        PatternEntry* p = patterns;
+        usize l = patterns_len;
+        usize c = patterns_cap;
+        if !libAether::v0::vec::append<PatternEntry>(a, &p, l, c, entry, 4) { return false; };
+        patterns = p;
+        patterns_len = l;
+        patterns_cap = c;
+        return true;
+    };
+
+    bool reserve_cache(libAether::v0::alloc::Arena& a, usize need) {
+        using this;
+        ApexCacheEntry* p = cache;
+        usize l = cache_len;
+        usize c = cache_cap;
+        ApexCacheEntry* grown = libAether::v0::vec::grow<ApexCacheEntry>(a, p, l, c, need, 8);
+        if grown == null { return false; };
+        cache = grown;
+        cache_cap = c;
+        return true;
+    };
+
+
+    bool read_file_cached(libAether::v0::alloc::Arena& a, c8* path, libAether::v0::str::StrView& out) {
+        using this;
+        libAether::v0::str::StrView pv = libAether::v0::str::from_cstr(path);
+    if this != null {
+        usize i = 0;
+        while i < files_len {
+            if libAether::v0::str::eq(files[i].path, pv) {
+                out = files[i].content;
+                return true;
+            };
+            i = i + 1;
+        };
+    };
+    libAether::v0::io::FileText ft = libAether::v0::io::read_file(path);
+    if !ft.ok { return false; };
+    libAether::v0::str::StrView raw = libAether::v0::str::StrView { .data = (c8*)ft.data, .length = ft.len };
+    out = copy_str(a, raw);
+    if this != null {
+        FileEntry fe = FileEntry { .path = copy_str(a, pv), .content = out };
+        if !push_file(a, fe) { return true; };
+    };
+    return true;
+};
+
+    HostPatternResult register_pattern(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView name, libAether::v0::str::StrView source) {
+        using this;
+        if this == null { return pattern_err(4010, 1, 1, pattern_err_msg(a, name, libAether::v0::str::from_cstr("pattern registry is unavailable"))); };
+    if name.length == 0 { return pattern_err(4010, 1, 1, libAether::v0::str::from_cstr("pattern name is empty")); };
+    usize gi = 0;
+    while gi < patterns_len {
+        if libAether::v0::str::eq(patterns[gi].name, name) {
+            if libAether::v0::str::eq(patterns[gi].source, source) {
+                return HostPatternResult { .ok = true, .code = 0, .line = 0, .col = 0, .message = sv_empty(), .defs = patterns[gi].defs };
+            };
+            text::TextBuf db;
+            text::tb_init(db);
+            text::tb_str(a, db, "pattern `");
+            text::tb_view_add(a, db, name);
+            text::tb_str(a, db, "` is already registered with different source");
+            return pattern_err(4010, 1, 1, copy_str(a, text::tb_view(db)));
+        };
+        gi = gi + 1;
+    };
+    libAether::v0::apex::ApexContext ctx = host_ctx(a);
+    libAether::v0::apex::ApexProgram program;
+    if !libAether::v0::apex::parse_pattern_source(a, ctx, source, program) {
+        usize off = usize(program.err.span.start);
+        return pattern_err(program.err.code, u32(libAether::v0::apex::line_of(source, off)), u32(libAether::v0::apex::col_of(source, off)), pattern_err_msg(a, name, program.err.message));
+    };
+    u32 defs = u32(program.defs_len + program.slot_defs_len);
+    if defs == 0 {
+        text::TextBuf eb;
+        text::tb_init(eb);
+        text::tb_str(a, eb, "pattern `");
+        text::tb_view_add(a, eb, name);
+        text::tb_str(a, eb, "` has no definitions");
+        return pattern_err(4010, 1, 1, copy_str(a, text::tb_view(eb)));
+    };
+    // Cross-pattern duplicate definitions are rejected so one definition
+    // namespace stays unambiguous.
+    if patterns_len > 0 {
+        libAether::v0::apex::ApexProgram ex;
+        if libAether::v0::apex::parse_pattern_source(a, ctx, header, ex) {
+            usize i = 0;
+            while i < program.defs_len {
+                if libAether::v0::apex::find_any_def(ex, program.defs[i].name) != null {
+                    usize off = usize(program.defs[i].span.start);
+                    text::TextBuf b;
+                    text::tb_init(b);
+                    text::tb_str(a, b, "definition `");
+                    text::tb_view_add(a, b, program.defs[i].name);
+                    text::tb_str(a, b, "` is already defined by another pattern");
+                    return pattern_err(4010, u32(libAether::v0::apex::line_of(source, off)), u32(libAether::v0::apex::col_of(source, off)), pattern_err_msg(a, name, text::tb_view(b)));
+                };
+                i = i + 1;
+            };
+            i = 0;
+            while i < program.slot_defs_len {
+                if libAether::v0::apex::find_any_def(ex, program.slot_defs[i].name) != null {
+                    usize off = usize(program.slot_defs[i].span.start);
+                    text::TextBuf b;
+                    text::tb_init(b);
+                    text::tb_str(a, b, "definition `");
+                    text::tb_view_add(a, b, program.slot_defs[i].name);
+                    text::tb_str(a, b, "` is already defined by another pattern");
+                    return pattern_err(4010, u32(libAether::v0::apex::line_of(source, off)), u32(libAether::v0::apex::col_of(source, off)), pattern_err_msg(a, name, text::tb_view(b)));
+                };
+                i = i + 1;
+            };
+        };
+    };
+    PatternEntry pe = PatternEntry { .name = copy_str(a, name), .source = copy_str(a, source), .header_start = 0, .defs = defs };
+    if !push_pattern(a, pe) { return pattern_err(4010, 1, 1, pattern_err_msg(a, name, libAether::v0::str::from_cstr("out of memory registering pattern"))); };
+    rebuild_pattern_header(a, this);
+    pattern_version = pattern_version + 1;
+    cache_len = 0;
+    return HostPatternResult { .ok = true, .code = 0, .line = 0, .col = 0, .message = sv_empty(), .defs = defs };
+};
+
+    HostResult* match_tokens(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView pattern, libAether::v0::str::StrView macro_name, source::Span macro_span, u64 path_id, token::TokenList& list, source::SourceManager& sm, u32 fid) {
+        using this;
+        HostResult* out = host_result_new(a, pattern);
+    if out == null { return null; };
+    out->path_id = path_id;
+    ApexCacheEntry* ce = cache_get_or_compile(this, a, pattern, macro_name, macro_span);
+    if ce == null { return out; };
+    if ce->err_code != 0 {
+        out->err_code = ce->err_code;
+        out->err_line = ce->err_line;
+        out->err_col = ce->err_col;
+        out->err_message = copy_str(a, ce->err_message);
+        return out;
+    };
+    libAether::v0::apex::ApexContext ctx = ce->ctx;
+    libAether::v0::apex::ApexProgram program = ce->program;
+    libAether::v0::apex::Unit* units = null;
+    usize n = build_token_units(a, list, &units);
+    libAether::v0::apex::MatchResult r = libAether::v0::apex::match_units_path(a, ctx, program, path_id, units, n);
+    out->found_path = r.found_path;
+    out->finished = r.finished;
+    out->start = r.start;
+    out->end = r.end;
+    if r.found_path {
+        out->text = token_span_text(sm, fid, units, n, r.start, r.end, r.text);
+    };
+    if r.slots_len > 0 {
+        HostSlot* arr = libAether::v0::alloc::arena_alloc_type<HostSlot>(a, r.slots_len);
+        if arr != null {
+            usize i = 0;
+            while i < r.slots_len {
+                libAether::v0::apex::SlotValue sv = r.slots[i];
+                HostSlot hs;
+                hs.present = true;
+                hs.name = sv.name;
+                hs.raw = sv.raw;
+                hs.int_value = sv.value.i;
+                hs.float_value = sv.value.f;
+                hs.tag = sv.value.tag;
+                hs.bool_value = sv.value.b;
+                hs.byte_start = 0;
+                hs.byte_end = 0;
+                hs.unit_start = sv.value.start;
+                hs.unit_end = sv.value.end;
+                hs.node_id = 0;
+                if hs.unit_start < hs.unit_end && hs.unit_start < n && hs.unit_end <= n {
+                    hs.raw = token_span_text(sm, fid, units, n, hs.unit_start, hs.unit_end, sv.raw);
+                    hs.byte_start = units[hs.unit_start].byte_start;
+                    hs.byte_end = units[hs.unit_end - 1].byte_end;
+                };
+                arr[i] = hs;
+                i = i + 1;
+            };
+            out->slots = arr;
+            out->slots_len = r.slots_len;
+        };
+    };
+    return out;
+};
+
+    HostResult* match_ast(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView pattern, libAether::v0::str::StrView macro_name, source::Span macro_span, u64 path_id, ast::AstUnit& unit, u32 node_id) {
+        using this;
+        HostResult* out = host_result_new(a, pattern);
+    if out == null { return null; };
+    out->path_id = path_id;
+    ApexCacheEntry* ce = cache_get_or_compile(this, a, pattern, macro_name, macro_span);
+    if ce == null { return out; };
+    if ce->err_code != 0 {
+        out->err_code = ce->err_code;
+        out->err_line = ce->err_line;
+        out->err_col = ce->err_col;
+        out->err_message = copy_str(a, ce->err_message);
+        return out;
+    };
+    libAether::v0::apex::ApexContext ctx = ce->ctx;
+    libAether::v0::apex::ApexProgram program = ce->program;
+    u32 root = ast_match_root(unit, node_id);
+    libAether::v0::apex::Unit* units = null;
+    usize n = 0;
+    if root != 0 {
+        u32 total = ast_subtree_count(unit, root, 0);
+        if total == 0 { total = 1; };
+        units = libAether::v0::alloc::arena_alloc_type<libAether::v0::apex::Unit>(a, usize(total));
+        if units != null {
+            usize nn = 0;
+            ast_fill_preorder(unit, root, a, units, nn, usize(total), 0);
+            n = nn;
+        };
+    };
+    libAether::v0::apex::MatchResult r = libAether::v0::apex::match_units_path(a, ctx, program, path_id, units, n);
+    out->found_path = r.found_path;
+    out->finished = r.finished;
+    out->start = r.start;
+    out->end = r.end;
+    if r.found_path { out->text = r.text; };
+    if r.slots_len > 0 {
+        HostSlot* arr = libAether::v0::alloc::arena_alloc_type<HostSlot>(a, r.slots_len);
+        if arr != null {
+            usize i = 0;
+            while i < r.slots_len {
+                libAether::v0::apex::SlotValue sv = r.slots[i];
+                HostSlot hs;
+                hs.present = true;
+                hs.name = sv.name;
+                hs.raw = sv.raw;
+                hs.int_value = sv.value.i;
+                hs.float_value = sv.value.f;
+                hs.tag = sv.value.tag;
+                hs.bool_value = sv.value.b;
+                hs.byte_start = 0;
+                hs.byte_end = 0;
+                hs.unit_start = sv.value.start;
+                hs.unit_end = sv.value.end;
+                hs.node_id = 0;
+                if units != null && hs.unit_start < hs.unit_end && hs.unit_start < n && hs.unit_end <= n {
+                    hs.byte_start = units[hs.unit_start].byte_start;
+                    hs.byte_end = units[hs.unit_end - 1].byte_end;
+                    hs.node_id = units[hs.unit_start].node_id;
+                };
+                arr[i] = hs;
+                i = i + 1;
+            };
+            out->slots = arr;
+            out->slots_len = r.slots_len;
+        };
+    };
+    return out;
+};
+};
+
+pub ApexHost* apex_state_new(libAether::v0::alloc::Arena& a) {
+    ApexHost* st = libAether::v0::alloc::arena_alloc_type<ApexHost>(a, 1);
+    if st == null { return null; };
+    st->patterns = null;
+    st->patterns_len = 0;
+    st->patterns_cap = 0;
+    st->cache = null;
+    st->cache_len = 0;
+    st->cache_cap = 0;
+    st->header = sv_empty();
+    st->pattern_version = 0;
+    st->cache_hits = 0;
+    st->cache_misses = 0;
+    st->cache_compiles = 0;
+    st->files = null;
+    st->files_len = 0;
+    st->files_cap = 0;
+    return st;
+};
+
+libAether::v0::str::StrView sv_empty() {
+    return libAether::v0::str::StrView { .data = "", .length = 0 };
+};
+
+libAether::v0::str::StrView copy_str(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView s) {
+    if s.length == 0 { return sv_empty(); };
+    u8* raw = libAether::v0::alloc::arena_alloc_bytes(a, s.length, 1);
+    if raw == null { return sv_empty(); };
+    usize i = 0;
+    while i < s.length {
+        raw[i] = u8(s.data[i]);
+        i = i + 1;
+    };
+    return libAether::v0::str::StrView { .data = (c8*)raw, .length = s.length };
+};
+
+// Reads a source file once per compilation and returns the cached text.
+// `path` is a null-terminated host path resolved by the interpreter.
+
+// Primitive names are accepted by compile_source when registered in the
+// context; the unit matcher itself dispatches on the unit label and flags.
+i64 dummy_prim(libAether::v0::alloc::Arena* a, libAether::v0::str::StrView v, usize pos, libAether::v0::apex::Span sp, void* user) {
+    return -1;
+};
+
+void add_prim(libAether::v0::alloc::Arena& a, libAether::v0::apex::ApexContext& c, libAether::v0::str::StrView name) {
+    if name.length == 0 { return; };
+    libAether::v0::apex::ctx_add_prim(a, c, name, &dummy_prim, null);
+};
+
+void add_prim_list(libAether::v0::alloc::Arena& a, libAether::v0::apex::ApexContext& c, c8* text) {
+    libAether::v0::str::StrView all = libAether::v0::str::from_cstr(text);
+    usize start = 0;
+    usize i = 0;
+    while i <= all.length {
+        if i == all.length || u8(all.data[i]) == 59 {
+            if i > start {
+                add_prim(a, c, libAether::v0::str::slice(all, start, i));
+            };
+            start = i + 1;
+        };
+        i = i + 1;
+    };
+};
+
+bool host_alpha_byte(u8 ch) {
+    return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122);
+};
+
+bool host_digit_byte(u8 ch) {
+    return ch >= 48 && ch <= 57;
+};
+
+bool host_alnum_byte(u8 ch) {
+    return host_alpha_byte(ch) || host_digit_byte(ch);
+};
+
+bool host_space_byte(u8 ch) {
+    return ch == 32 || (ch >= 9 && ch <= 13);
+};
+
+bool host_pred_is_alpha(libAether::v0::alloc::Arena* a, libAether::v0::str::StrView v, libAether::v0::apex::Span sp, void* user) {
+    if v.length == 0 { return false; };
+    usize i = 0;
+    while i < v.length {
+        if !host_alpha_byte(u8(v.data[i])) { return false; };
+        i = i + 1;
+    };
+    return true;
+};
+
+bool host_pred_is_alnum(libAether::v0::alloc::Arena* a, libAether::v0::str::StrView v, libAether::v0::apex::Span sp, void* user) {
+    if v.length == 0 { return false; };
+    usize i = 0;
+    while i < v.length {
+        if !host_alnum_byte(u8(v.data[i])) { return false; };
+        i = i + 1;
+    };
+    return true;
+};
+
+bool host_pred_is_digit(libAether::v0::alloc::Arena* a, libAether::v0::str::StrView v, libAether::v0::apex::Span sp, void* user) {
+    if v.length == 0 { return false; };
+    usize i = 0;
+    while i < v.length {
+        if !host_digit_byte(u8(v.data[i])) { return false; };
+        i = i + 1;
+    };
+    return true;
+};
+
+bool host_pred_is_space(libAether::v0::alloc::Arena* a, libAether::v0::str::StrView v, libAether::v0::apex::Span sp, void* user) {
+    if v.length == 0 { return false; };
+    usize i = 0;
+    while i < v.length {
+        if !host_space_byte(u8(v.data[i])) { return false; };
+        i = i + 1;
+    };
+    return true;
+};
+
+bool host_pred_is_identifier(libAether::v0::alloc::Arena* a, libAether::v0::str::StrView v, libAether::v0::apex::Span sp, void* user) {
+    if v.length == 0 { return false; };
+    u8 first = u8(v.data[0]);
+    if !(host_alpha_byte(first) || first == 95) { return false; };
+    usize i = 1;
+    while i < v.length {
+        u8 ch = u8(v.data[i]);
+        if !(host_alnum_byte(ch) || ch == 95) { return false; };
+        i = i + 1;
+    };
+    return true;
+};
+
+bool host_pred_not_empty(libAether::v0::alloc::Arena* a, libAether::v0::str::StrView v, libAether::v0::apex::Span sp, void* user) {
+    return v.length > 0;
+};
+
+pub libAether::v0::apex::ApexContext host_ctx(libAether::v0::alloc::Arena& a) {
+    libAether::v0::apex::ApexContext c = libAether::v0::apex::ctx_default();
+    libAether::v0::apex::ctx_add_pred(a, c, libAether::v0::str::from_cstr("is_alpha"), &host_pred_is_alpha, null);
+    libAether::v0::apex::ctx_add_pred(a, c, libAether::v0::str::from_cstr("is_alnum"), &host_pred_is_alnum, null);
+    libAether::v0::apex::ctx_add_pred(a, c, libAether::v0::str::from_cstr("is_digit"), &host_pred_is_digit, null);
+    libAether::v0::apex::ctx_add_pred(a, c, libAether::v0::str::from_cstr("is_space"), &host_pred_is_space, null);
+    libAether::v0::apex::ctx_add_pred(a, c, libAether::v0::str::from_cstr("is_identifier"), &host_pred_is_identifier, null);
+    libAether::v0::apex::ctx_add_pred(a, c, libAether::v0::str::from_cstr("not_empty"), &host_pred_not_empty, null);
+    add_prim_list(a, c, "token;ident;number;literal;keyword;punct;error;eof;bof;detail");
+    add_prim_list(a, c, "node;module;namespace;struct;field;enum_decl;enum_struct;variant;extension;extend");
+    add_prim_list(a, c, "function;param;type_param;extern_block;extern_fn;attribute;global;let;block;if;while;for");
+    add_prim_list(a, c, "switch;case;default_case;emit;return;break;continue;using;label;goto;type_ref;type_arg");
+    add_prim_list(a, c, "path;ident;int_lit;float_lit;string_lit;char_lit;bool_lit;null_lit;this;binary;unary");
+    add_prim_list(a, c, "assign;call;member;index;cast;struct_init;field_init;array_init;tuple_init;error;type_alias");
+    add_prim_list(a, c, "arrow_call;generic_expr;lambda;capture");
+    return c;
+};
+
+bool token_is_punct(token::TokenKind k) {
+    if k == token::TokenKind::Bof || k == token::TokenKind::Eof { return false; };
+    if k == token::TokenKind::Ident || k == token::TokenKind::Int || k == token::TokenKind::Float { return false; };
+    if k == token::TokenKind::String || k == token::TokenKind::Char || k == token::TokenKind::Error { return false; };
+    return true;
+};
+
+libAether::v0::str::StrView visible_token_text(token::TokenList& list, usize ord) {
+    usize k = 0;
+    usize i = 0;
+    while i < list.len {
+        token::Token t = list.items[i];
+        if t.kind != token::TokenKind::Bof && t.kind != token::TokenKind::Eof {
+            if k == ord { return t.text; };
+            k = k + 1;
+        };
+        i = i + 1;
+    };
+    return sv_empty();
+};
+
+usize visible_token_count(token::TokenList& list) {
+    usize k = 0;
+    usize i = 0;
+    while i < list.len {
+        token::Token t = list.items[i];
+        if t.kind != token::TokenKind::Bof && t.kind != token::TokenKind::Eof { k = k + 1; };
+        i = i + 1;
+    };
+    return k;
+};
+
+bool tok_eq_c(token::TokenList& list, usize ord, c8* s) {
+    return text::sv_eq_cstr(visible_token_text(list, ord), s);
+};
+
+// One token unit with the same fields for host snippets and parser tokens.
+pub libAether::v0::apex::Unit token_unit_of(token::Token t) {
+    libAether::v0::apex::Unit u;
+    u.text = t.text;
+    u.alt = sv_empty();
+    u.label = token::token_kind_word(t.kind);
+    u.raw = t.text;
+    u.detail = sv_empty();
+    u.flags = 1;
+    if token_is_punct(t.kind) { u.flags = 5; };
+    u.node_id = 0;
+    u.byte_start = t.span.start;
+    u.byte_end = t.span.end;
+    return u;
+};
+
+// Builds one Unit per token, without Bof and Eof. host_lex wraps snippets in
+// `i32 __exec_snippet() { ... };`; drop that wrapper so a pattern sees the
+// user tokens. Token spans stay in the HeldTokens source manager.
+pub usize build_token_units(libAether::v0::alloc::Arena& a, token::TokenList& list, libAether::v0::apex::Unit** out) {
+    out[0] = null;
+    if list.len == 0 { return 0; };
+    libAether::v0::apex::Unit* arr = libAether::v0::alloc::arena_alloc_type<libAether::v0::apex::Unit>(a, list.len);
+    if arr == null { return 0; };
+    usize total = visible_token_count(list);
+    usize skip_pre = 0;
+    usize skip_post = 0;
+    if total >= 7 && tok_eq_c(list, 0, "i32") && tok_eq_c(list, 1, "__exec_snippet") && tok_eq_c(list, 2, "(") && tok_eq_c(list, 3, ")") && tok_eq_c(list, 4, "{") {
+        if total >= 11 && tok_eq_c(list, 5, "return") && tok_eq_c(list, 6, "(") {
+            skip_pre = 7;
+            skip_post = 4;
+        } else {
+            skip_pre = 5;
+            skip_post = 2;
+        };
+    };
+    usize keep = total;
+    if keep > skip_pre + skip_post { keep = keep - skip_pre - skip_post; } else { keep = 0; };
+    usize n = 0;
+    usize k = 0;
+    usize i = 0;
+    while i < list.len {
+        token::Token t = list.items[i];
+        if t.kind != token::TokenKind::Bof && t.kind != token::TokenKind::Eof {
+            if k >= skip_pre && n < keep {
+                arr[n] = token_unit_of(t);
+                n = n + 1;
+            };
+            k = k + 1;
+        };
+        i = i + 1;
+    };
+    out[0] = arr;
+    return n;
+};
+
+// Reads source text for a token unit span; returns `fallback` when empty.
+libAether::v0::str::StrView token_span_text(source::SourceManager& sm, u32 fid, libAether::v0::apex::Unit* units, usize unit_count, usize start, usize end, libAether::v0::str::StrView fallback) {
+    if units == null || start >= end || start >= unit_count || end > unit_count { return fallback; };
+    libAether::v0::str::StrView src = source::sm_text(sm, fid);
+    u32 bs = units[start].byte_start;
+    u32 be = units[end - 1].byte_end;
+    if bs > src.length { bs = u32(src.length); };
+    if be > src.length { be = u32(src.length); };
+    if be <= bs { return fallback; };
+    return libAether::v0::str::slice(src, usize(bs), usize(be));
+};
+
+libAether::v0::str::StrView pattern_err_msg(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView pname, libAether::v0::str::StrView base) {
+    text::TextBuf b;
+    text::tb_init(b);
+    text::tb_str(a, b, "pattern `");
+    text::tb_view_add(a, b, pname);
+    text::tb_str(a, b, "`: ");
+    text::tb_view_add(a, b, base);
+    return copy_str(a, text::tb_view(b));
+};
+
+HostPatternResult pattern_err(u32 code, u32 line, u32 col, libAether::v0::str::StrView message) {
+    return HostPatternResult { .ok = false, .code = code, .line = line, .col = col, .message = message, .defs = 0 };
+};
+
+// Rebuilds the shared pattern header: every pattern source, separated by \n.
+void rebuild_pattern_header(libAether::v0::alloc::Arena& a, ApexHost* st) {
+    if st == null { return; };
+    usize total = 0;
+    usize i = 0;
+    while i < st->patterns_len {
+        total = total + st->patterns[i].source.length + 1;
+        i = i + 1;
+    };
+    if total == 0 { st->header = sv_empty(); return; };
+    u8* raw = libAether::v0::alloc::arena_alloc_bytes(a, total, 1);
+    if raw == null { st->header = sv_empty(); return; };
+    usize off = 0;
+    i = 0;
+    while i < st->patterns_len {
+        st->patterns[i].header_start = off;
+        usize j = 0;
+        while j < st->patterns[i].source.length {
+            raw[off] = u8(st->patterns[i].source.data[j]);
+            off = off + 1;
+            j = j + 1;
+        };
+        raw[off] = 10;
+        off = off + 1;
+        i = i + 1;
+    };
+    st->header = libAether::v0::str::StrView { .data = (c8*)raw, .length = total };
+};
+
+// Registers a named pattern fragment (definitions only). Re-registering the
+// same name and source is idempotent and does not touch the program cache.
+
+// Maps a compile error span back to the pattern text or to the registered
+// pattern source that owns that part of the combined header.
+void fill_compile_error(libAether::v0::alloc::Arena& a, ApexHost* st, ApexCacheEntry* e, libAether::v0::str::StrView pattern, usize header_len, libAether::v0::apex::ApexProgram& program) {
+    e->err_code = program.err.code;
+    usize off = usize(program.err.span.start);
+    if header_len > 0 && off < header_len && st != null && st->patterns_len > 0 {
+        usize gi = 0;
+        usize pick = 0;
+        while gi < st->patterns_len {
+            if st->patterns[gi].header_start <= off { pick = gi; };
+            gi = gi + 1;
+        };
+        usize local = off - st->patterns[pick].header_start;
+        if local > st->patterns[pick].source.length { local = st->patterns[pick].source.length; };
+        e->err_line = u32(libAether::v0::apex::line_of(st->patterns[pick].source, local));
+        e->err_col = u32(libAether::v0::apex::col_of(st->patterns[pick].source, local));
+        text::TextBuf mb;
+        text::tb_init(mb);
+        text::tb_view_add(a, mb, program.err.message);
+        text::tb_str(a, mb, " in pattern `");
+        text::tb_view_add(a, mb, st->patterns[pick].name);
+        text::tb_str(a, mb, "`");
+        e->err_message = copy_str(a, text::tb_view(mb));
+        return;
+    };
+    usize poff = off;
+    if poff >= header_len { poff = poff - header_len; } else { poff = 0; };
+    if poff > pattern.length { poff = pattern.length; };
+    e->err_line = u32(libAether::v0::apex::line_of(pattern, poff));
+    e->err_col = u32(libAether::v0::apex::col_of(pattern, poff));
+    e->err_message = copy_str(a, program.err.message);
+};
+
+ApexCacheEntry* cache_get_or_compile(ApexHost* st, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView pattern, libAether::v0::str::StrView macro_name, source::Span macro_span) {
+    if st != null {
+        usize ci = 0;
+        while ci < st->cache_len {
+            ApexCacheEntry* ce = &st->cache[ci];
+            if ce->pattern_version == st->pattern_version && ce->macro_file == macro_span.file && ce->macro_start == macro_span.start && ce->macro_end == macro_span.end && libAether::v0::str::eq(ce->macro_name, macro_name) && libAether::v0::str::eq(ce->pattern, pattern) {
+                st->cache_hits = st->cache_hits + 1;
+                return ce;
+            };
+            ci = ci + 1;
+        };
+        st->cache_misses = st->cache_misses + 1;
+    };
+    ApexCacheEntry* e = null;
+    if st != null {
+        if !st->reserve_cache(a, st->cache_len + 1) { return null; };
+        e = &st->cache[st->cache_len];
+        st->cache_len = st->cache_len + 1;
+        st->cache_compiles = st->cache_compiles + 1;
+    } else {
+        e = libAether::v0::alloc::arena_alloc_type<ApexCacheEntry>(a, 1);
+        if e == null { return null; };
+    };
+    e->pattern = copy_str(a, pattern);
+    e->macro_name = copy_str(a, macro_name);
+    e->macro_file = macro_span.file;
+    e->macro_start = macro_span.start;
+    e->macro_end = macro_span.end;
+    e->pattern_version = 0;
+    if st != null { e->pattern_version = st->pattern_version; };
+    e->err_code = 0;
+    e->err_line = 0;
+    e->err_col = 0;
+    e->err_message = sv_empty();
+    libAether::v0::apex::ApexContext ctx = host_ctx(a);
+    libAether::v0::str::StrView fullsrc = pattern;
+    usize header_len = 0;
+    if st != null && st->header.length > 0 {
+        usize total = st->header.length + pattern.length;
+        u8* raw = libAether::v0::alloc::arena_alloc_bytes(a, total, 1);
+        if raw != null {
+            usize i = 0;
+            while i < st->header.length { raw[i] = u8(st->header.data[i]); i = i + 1; };
+            i = 0;
+            while i < pattern.length { raw[st->header.length + i] = u8(pattern.data[i]); i = i + 1; };
+            fullsrc = libAether::v0::str::StrView { .data = (c8*)raw, .length = total };
+            header_len = st->header.length;
+        };
+    };
+    libAether::v0::apex::ApexProgram program;
+    bool ok = libAether::v0::apex::compile_source(a, ctx, fullsrc, program);
+    e->ctx = ctx;
+    e->program = program;
+    if !ok { fill_compile_error(a, st, e, pattern, header_len, program); };
+    return e;
+};
+
+HostResult* host_result_new(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView pattern) {
+    HostResult* out = libAether::v0::alloc::arena_alloc_type<HostResult>(a, 1);
+    if out == null { return null; };
+    out->found_path = false;
+    out->finished = false;
+    out->err_code = 0;
+    out->err_line = 0;
+    out->err_col = 0;
+    out->err_message = sv_empty();
+    out->pattern = copy_str(a, pattern);
+    out->path_id = 0;
+    out->start = 0;
+    out->end = 0;
+    out->text = sv_empty();
+    out->slots = null;
+    out->slots_len = 0;
+    return out;
+};
+
+// Token-domain match. Pattern compile errors are returned in err_code and
+// err_message (0 = compiled) for the interpreter to report with origins.
+
+u32 ast_subtree_count(ast::AstUnit& u, u32 id, u32 depth) {
+    if id == 0 || usize(id) > u.len || depth > 256 { return 0; };
+    ast::AstNode node = u.nodes[usize(id - 1)];
+    u32 total = 1;
+    u32 ch = node.first_child;
+    while ch != 0 && usize(ch) <= u.len {
+        total = total + ast_subtree_count(u, ch, depth + 1);
+        ch = u.nodes[usize(ch - 1)].next_sibling;
+    };
+    return total;
+};
+
+void ast_fill_preorder(ast::AstUnit& u, u32 id, libAether::v0::alloc::Arena& a, libAether::v0::apex::Unit* arr, usize& n, usize cap, u32 depth) {
+    if id == 0 || usize(id) > u.len || n >= cap || depth > 256 { return; };
+    ast::AstNode node = u.nodes[usize(id - 1)];
+    libAether::v0::str::StrView kname = ast::node_kind_name(node.kind);
+    libAether::v0::apex::Unit un;
+    un.text = node.text;
+    un.alt = kname;
+    un.label = kname;
+    un.detail = node.text2;
+    if node.text.length > 0 { un.raw = node.text; } else { un.raw = kname; };
+    if (node.kind == ast::NodeKind::Field || node.kind == ast::NodeKind::Param) && node.text2.length > 0 {
+        if node.text.length > 0 {
+            text::TextBuf rb;
+            text::tb_init(rb);
+            text::tb_view_add(a, rb, node.text2);
+            text::tb_str(a, rb, " ");
+            text::tb_view_add(a, rb, node.text);
+            un.raw = text::tb_view(rb);
+        } else {
+            un.raw = node.text2;
+        };
+    };
+    un.flags = 2;
+    un.node_id = id;
+    un.byte_start = node.span.start;
+    un.byte_end = node.span.end;
+    arr[n] = un;
+    n = n + 1;
+    u32 ch = node.first_child;
+    while ch != 0 && usize(ch) <= u.len {
+        ast_fill_preorder(u, ch, a, arr, n, cap, depth + 1);
+        ch = u.nodes[usize(ch - 1)].next_sibling;
+    };
+};
+
+// Snippet roots from host_parse are a Block with a single Return wrapper;
+// match the expression/statement inside so a pattern sees the real node first.
+u32 ast_match_root(ast::AstUnit& u, u32 node_id) {
+    if node_id == 0 || usize(node_id) > u.len { return 0; };
+    ast::AstNode node = u.nodes[usize(node_id - 1)];
+    if node.kind == ast::NodeKind::Block {
+        u32 count = 0;
+        u32 only = 0;
+        u32 ch = node.first_child;
+        while ch != 0 && usize(ch) <= u.len {
+            count = count + 1;
+            only = ch;
+            ch = u.nodes[usize(ch - 1)].next_sibling;
+        };
+        if count == 1 {
+            ast::AstNode inner = u.nodes[usize(only - 1)];
+            if inner.kind == ast::NodeKind::Return && inner.first_child != 0 { return inner.first_child; };
+            return only;
+        };
+        return node_id;
+    };
+    if node.kind == ast::NodeKind::Return && node.first_child != 0 { return node.first_child; };
+    return node_id;
+};
+
+// AST-domain match over the preorder stream of a node's subtree.
+
+pub HostSlot* host_find_slot(HostResult* r, libAether::v0::str::StrView name) {
+    if r == null || r->slots == null { return null; };
+    usize i = 0;
+    while i < r->slots_len {
+        if libAether::v0::str::eq(r->slots[i].name, name) { return &r->slots[i]; };
+        i = i + 1;
+    };
+    return null;
+};
+};

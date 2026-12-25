@@ -1,0 +1,1274 @@
+// Catpp v0 api split: cache.
+pub module catpp {
+    @static_root: true;
+
+// ---------------------------------------------------------------- path helpers
+
+bool is_sep(c8 c) {
+    if c == '/' { return true; };
+    if c == '\\' { return true; };
+    return false;
+};
+
+c8* cstr_dup(libAether::v0::str::StrView v, libAether::v0::alloc::Arena& a) {
+    u8* raw = libAether::v0::alloc::arena_alloc_bytes(a, v.length + 1, 1);
+    if raw == null { return ""; };
+    for (usize i = 0; i < v.length; i = i + 1) { raw[i] = u8(v.data[i]); };
+    raw[v.length] = 0;
+    return (c8*)raw;
+};
+
+libAether::v0::str::StrView dir_of(c8* path) {
+    libAether::v0::str::StrView p = libAether::v0::str::from_cstr(path);
+    i32 last = -1;
+    for (usize i = 0; i < p.length; i = i + 1) {
+        if is_sep(p.data[i]) { last = i32(i); };
+    };
+    if last < 0 { return libAether::v0::str::from_cstr(""); };
+    return libAether::v0::str::slice(p, 0, usize(last) + 1);
+};
+
+c8* join_normalise(libAether::v0::str::StrView dir, libAether::v0::str::StrView rel, libAether::v0::alloc::Arena& a) {
+    text::TextBuf raw;
+    text::tb_init(raw);
+    let rel_abs = false;
+    if rel.length > 0 && is_sep(rel.data[0]) { rel_abs = true; };
+    if rel.length >= 2 && rel.data[1] == ':' { rel_abs = true; };
+    if !rel_abs { text::tb_view_add(a, raw, dir); };
+    text::tb_view_add(a, raw, rel);
+    libAether::v0::str::StrView p = text::tb_view(raw);
+    text::TextBuf out;
+    text::tb_init(out);
+    usize i = 0;
+    if p.length >= 2 && p.data[1] == ':' {
+        text::tb_putc(a, out, p.data[0]);
+        text::tb_putc(a, out, ':');
+        i = 2;
+    };
+    if i < p.length && is_sep(p.data[i]) {
+        text::tb_putc(a, out, '/');
+        i = i + 1;
+    };
+    usize prefix_len = out.len;
+    u32 stack_cap = 512;
+    u32* stack = libAether::v0::alloc::arena_alloc_type<u32>(a, usize(stack_cap));
+    if stack == null { return cstr_dup(p, a); };
+    u32 top = 0;
+    while i < p.length {
+        while i < p.length && is_sep(p.data[i]) { i = i + 1; };
+        usize start = i;
+        while i < p.length && !is_sep(p.data[i]) { i = i + 1; };
+        usize seg_len = i - start;
+        if seg_len == 0 { continue; };
+        if seg_len == 1 && p.data[start] == '.' { continue; };
+        if seg_len == 2 && p.data[start] == '.' && p.data[start + 1] == '.' {
+            if top > 0 {
+                top = top - 1;
+                out.len = usize(stack[usize(top)]);
+                stack[usize(top)] = 0;
+                if out.len > prefix_len && out.len > 0 && is_sep(out.data[out.len - 1]) { out.len = out.len - 1; };
+            } else {
+                if out.len > prefix_len { text::tb_putc(a, out, '/'); };
+                if top < stack_cap { stack[usize(top)] = u32(out.len); };
+                top = top + 1;
+                text::tb_str(a, out, "..");
+            };
+            continue;
+        };
+        if out.len > prefix_len { text::tb_putc(a, out, '/'); };
+        if top < stack_cap { stack[usize(top)] = u32(out.len); };
+        top = top + 1;
+        for (usize k = start; k < i; k = k + 1) { text::tb_putc(a, out, p.data[k]); };
+    };
+    return cstr_dup(text::tb_view(out), a);
+};
+
+bool path_under_root(libAether::v0::str::StrView root, c8* path) {
+    if root.length == 0 { return true; };
+    libAether::v0::str::StrView f = libAether::v0::str::from_cstr(path);
+    if f.length < root.length { return false; };
+    for (usize i = 0; i < root.length; i = i + 1) {
+        if f.data[i] != root.data[i] { return false; };
+    };
+    if f.length == root.length { return true; };
+    u8 c = u8(f.data[root.length]);
+    return c == 47 || c == 92;
+};
+
+ast::AstUnit* alloc_units(libAether::v0::alloc::Arena& a, usize n) {
+    return libAether::v0::alloc::arena_alloc_type<ast::AstUnit>(a, n);
+};
+
+Binding* alloc_bindings(libAether::v0::alloc::Arena& a, usize n) {
+    return libAether::v0::alloc::arena_alloc_type<Binding>(a, n);
+};
+
+
+// ---------------------------------------------------------------- parsed-include cache
+
+extern("C") {
+    i32 catpp_file_stamp(c8* path, u64* out_size, u64* out_mtime);
+    c8* catpp_cache_read_file(c8* dir, c8* name, u64* out_len);
+    u64 catpp_now_ms();
+    i32 catpp_cache_write_file(c8* dir, c8* name, u8* data, u64 len);
+    u64 catpp_fnv64(u8* data, u64 len);
+    i32 catpp_view_offset(c8* p, u64 len, c8* base, u64 base_len, u64* out_off);
+    u64 catpp_f64_bits(f64 v);
+    f64 catpp_f64_from_bits(u64 u);
+};
+
+// Cache format changes bump CACHE_FORMAT_VERSION; semantic changes in the
+// parsed data or hash boundary bump CACHE_COMPILER_VERSION. Old entries and
+// manifests are rejected cleanly and rebuilt.
+u32 CACHE_FORMAT_VERSION = 3u32;
+u32 CACHE_COMPILER_VERSION = 1u32;
+u32 CACHE_TOKEN_KINDS = 55u32;
+u32 CACHE_NODE_KINDS = 61u32;
+c8* CACHE_MANIFEST_NAME = "manifest.bin";
+
+// Module dirty reasons. The dirty set is metadata today: only lex and parse
+// are skipped for clean modules (cache_hit). Analyze, typeof, comptime,
+// prove_contracts and codegen still run on the whole program for every build.
+u32 DIRTY_NONE = 0u32;
+u32 DIRTY_MANIFEST = 1u32;   // cache off, or manifest missing/old/incomplete
+u32 DIRTY_NEW = 2u32;        // no old record for this path
+u32 DIRTY_OWN = 4u32;        // this file's content hash changed
+u32 DIRTY_INCLUDE = 8u32;    // include edges or an included input hash changed
+u32 DIRTY_INTERFACE = 16u32; // an interface hash changed somewhere: all modules dirty
+u32 DIRTY_SET = 32u32;       // the set of module paths changed: all modules dirty
+
+pub struct CacheDep {
+        public:
+    c8* path;
+    c8* hash;
+};
+
+pub struct CacheRecord {
+        public:
+    c8* path;
+    u64 size;
+    u64 mtime;
+    c8* hash;
+    c8* iface;
+    CacheDep* deps;
+    usize dep_len;
+};
+
+pub struct CacheManifest {
+        public:
+    bool ok;
+    CacheRecord* items;
+    usize len;
+    usize cap;
+};
+
+
+token::TokenKind cache_token_kind_from_u32(u32 v) {
+    if v == 0u32 { return token::TokenKind::Bof; };
+    if v == 1u32 { return token::TokenKind::Eof; };
+    if v == 2u32 { return token::TokenKind::Ident; };
+    if v == 3u32 { return token::TokenKind::Int; };
+    if v == 4u32 { return token::TokenKind::Float; };
+    if v == 5u32 { return token::TokenKind::String; };
+    if v == 6u32 { return token::TokenKind::Char; };
+    if v == 7u32 { return token::TokenKind::Error; };
+    if v == 8u32 { return token::TokenKind::LParen; };
+    if v == 9u32 { return token::TokenKind::RParen; };
+    if v == 10u32 { return token::TokenKind::LBrace; };
+    if v == 11u32 { return token::TokenKind::RBrace; };
+    if v == 12u32 { return token::TokenKind::LBracket; };
+    if v == 13u32 { return token::TokenKind::RBracket; };
+    if v == 14u32 { return token::TokenKind::Semi; };
+    if v == 15u32 { return token::TokenKind::Comma; };
+    if v == 16u32 { return token::TokenKind::Colon; };
+    if v == 17u32 { return token::TokenKind::ColonColon; };
+    if v == 18u32 { return token::TokenKind::Dot; };
+    if v == 19u32 { return token::TokenKind::DotDot; };
+    if v == 20u32 { return token::TokenKind::Arrow; };
+    if v == 21u32 { return token::TokenKind::FatArrow; };
+    if v == 22u32 { return token::TokenKind::At; };
+    if v == 23u32 { return token::TokenKind::Assign; };
+    if v == 24u32 { return token::TokenKind::Eq; };
+    if v == 25u32 { return token::TokenKind::Ne; };
+    if v == 26u32 { return token::TokenKind::Lt; };
+    if v == 27u32 { return token::TokenKind::Le; };
+    if v == 28u32 { return token::TokenKind::Gt; };
+    if v == 29u32 { return token::TokenKind::Ge; };
+    if v == 30u32 { return token::TokenKind::Plus; };
+    if v == 31u32 { return token::TokenKind::Minus; };
+    if v == 32u32 { return token::TokenKind::Star; };
+    if v == 33u32 { return token::TokenKind::Slash; };
+    if v == 34u32 { return token::TokenKind::Percent; };
+    if v == 35u32 { return token::TokenKind::Bang; };
+    if v == 36u32 { return token::TokenKind::Tilde; };
+    if v == 37u32 { return token::TokenKind::Amp; };
+    if v == 38u32 { return token::TokenKind::AmpAmp; };
+    if v == 39u32 { return token::TokenKind::Pipe; };
+    if v == 40u32 { return token::TokenKind::PipePipe; };
+    if v == 41u32 { return token::TokenKind::Caret; };
+    if v == 42u32 { return token::TokenKind::PlusEq; };
+    if v == 43u32 { return token::TokenKind::MinusEq; };
+    if v == 44u32 { return token::TokenKind::StarEq; };
+    if v == 45u32 { return token::TokenKind::SlashEq; };
+    if v == 46u32 { return token::TokenKind::Question; };
+    if v == 47u32 { return token::TokenKind::PlusPlus; };
+    if v == 48u32 { return token::TokenKind::MinusMinus; };
+    if v == 49u32 { return token::TokenKind::PercentEq; };
+    if v == 50u32 { return token::TokenKind::AmpEq; };
+    if v == 51u32 { return token::TokenKind::PipeEq; };
+    if v == 52u32 { return token::TokenKind::CaretEq; };
+    if v == 53u32 { return token::TokenKind::Section; };
+    if v == 54u32 { return token::TokenKind::HashIdent; };
+    return token::TokenKind::HashIdent;
+};
+ast::NodeKind cache_node_kind_from_u32(u32 v) {
+    if v == 0u32 { return ast::NodeKind::Module; };
+    if v == 1u32 { return ast::NodeKind::Namespace; };
+    if v == 2u32 { return ast::NodeKind::Struct; };
+    if v == 3u32 { return ast::NodeKind::Field; };
+    if v == 4u32 { return ast::NodeKind::EnumDecl; };
+    if v == 5u32 { return ast::NodeKind::EnumStruct; };
+    if v == 6u32 { return ast::NodeKind::Variant; };
+    if v == 7u32 { return ast::NodeKind::Extension; };
+    if v == 8u32 { return ast::NodeKind::Extend; };
+    if v == 9u32 { return ast::NodeKind::Function; };
+    if v == 10u32 { return ast::NodeKind::Param; };
+    if v == 11u32 { return ast::NodeKind::TypeParam; };
+    if v == 12u32 { return ast::NodeKind::ExternBlock; };
+    if v == 13u32 { return ast::NodeKind::ExternFn; };
+    if v == 14u32 { return ast::NodeKind::Attribute; };
+    if v == 15u32 { return ast::NodeKind::Global; };
+    if v == 16u32 { return ast::NodeKind::Let; };
+    if v == 17u32 { return ast::NodeKind::Block; };
+    if v == 18u32 { return ast::NodeKind::If; };
+    if v == 19u32 { return ast::NodeKind::While; };
+    if v == 20u32 { return ast::NodeKind::For; };
+    if v == 21u32 { return ast::NodeKind::Switch; };
+    if v == 22u32 { return ast::NodeKind::Case; };
+    if v == 23u32 { return ast::NodeKind::DefaultCase; };
+    if v == 24u32 { return ast::NodeKind::Return; };
+    if v == 25u32 { return ast::NodeKind::Break; };
+    if v == 26u32 { return ast::NodeKind::Continue; };
+    if v == 27u32 { return ast::NodeKind::Using; };
+    if v == 28u32 { return ast::NodeKind::Label; };
+    if v == 29u32 { return ast::NodeKind::Goto; };
+    if v == 30u32 { return ast::NodeKind::TypeRef; };
+    if v == 31u32 { return ast::NodeKind::TypeArg; };
+    if v == 32u32 { return ast::NodeKind::Path; };
+    if v == 33u32 { return ast::NodeKind::Ident; };
+    if v == 34u32 { return ast::NodeKind::IntLit; };
+    if v == 35u32 { return ast::NodeKind::FloatLit; };
+    if v == 36u32 { return ast::NodeKind::StringLit; };
+    if v == 37u32 { return ast::NodeKind::CharLit; };
+    if v == 38u32 { return ast::NodeKind::BoolLit; };
+    if v == 39u32 { return ast::NodeKind::NullLit; };
+    if v == 40u32 { return ast::NodeKind::This; };
+    if v == 41u32 { return ast::NodeKind::Binary; };
+    if v == 42u32 { return ast::NodeKind::Unary; };
+    if v == 43u32 { return ast::NodeKind::Assign; };
+    if v == 44u32 { return ast::NodeKind::Call; };
+    if v == 45u32 { return ast::NodeKind::Member; };
+    if v == 46u32 { return ast::NodeKind::Index; };
+    if v == 47u32 { return ast::NodeKind::Cast; };
+    if v == 48u32 { return ast::NodeKind::StructInit; };
+    if v == 49u32 { return ast::NodeKind::FieldInit; };
+    if v == 50u32 { return ast::NodeKind::ArrayInit; };
+    if v == 51u32 { return ast::NodeKind::TupleInit; };
+    if v == 52u32 { return ast::NodeKind::Error; };
+    if v == 53u32 { return ast::NodeKind::TypeAlias; };
+    if v == 54u32 { return ast::NodeKind::ArrowCall; };
+    if v == 55u32 { return ast::NodeKind::GenericExpr; };
+    if v == 56u32 { return ast::NodeKind::Emit; };
+    if v == 57u32 { return ast::NodeKind::Lambda; };
+    if v == 58u32 { return ast::NodeKind::Capture; };
+    if v == 59u32 { return ast::NodeKind::TraitApply; };
+    if v == 60u32 { return ast::NodeKind::Contract; };
+    return ast::NodeKind::Contract;
+};
+
+struct CacheReader {
+    u8* data;
+    usize len;
+    usize pos;
+    bool ok;
+    c8* src_data;
+    usize src_len;
+};
+
+void cache_w_room(libAether::v0::alloc::Arena& a, text::TextBuf& b, usize need) {
+    if b.data == null || b.len + need + 1 > b.cap {
+        b.reserve(a, b.len + need + 64);
+    };
+};
+
+void cache_w_u8(libAether::v0::alloc::Arena& a, text::TextBuf& b, u8 v) {
+    cache_w_room(a, b, 1);
+    if b.data == null { return; };
+    b.data[b.len] = c8(v);
+    b.len = b.len + 1;
+};
+
+void cache_w_u32(libAether::v0::alloc::Arena& a, text::TextBuf& b, u32 v) {
+    cache_w_room(a, b, 4);
+    if b.data == null { return; };
+    b.data[b.len] = c8(v % 256u32);
+    b.data[b.len + 1] = c8((v / 256u32) % 256u32);
+    b.data[b.len + 2] = c8((v / 65536u32) % 256u32);
+    b.data[b.len + 3] = c8((v / 16777216u32) % 256u32);
+    b.len = b.len + 4;
+};
+
+void cache_w_u64(libAether::v0::alloc::Arena& a, text::TextBuf& b, u64 v) {
+    cache_w_room(a, b, 8);
+    if b.data == null { return; };
+    u64 lo = v % 4294967296u64;
+    u64 hi = v / 4294967296u64;
+    b.data[b.len] = c8(lo % 256u64);
+    b.data[b.len + 1] = c8((lo / 256u64) % 256u64);
+    b.data[b.len + 2] = c8((lo / 65536u64) % 256u64);
+    b.data[b.len + 3] = c8((lo / 16777216u64) % 256u64);
+    b.data[b.len + 4] = c8(hi % 256u64);
+    b.data[b.len + 5] = c8((hi / 256u64) % 256u64);
+    b.data[b.len + 6] = c8((hi / 65536u64) % 256u64);
+    b.data[b.len + 7] = c8((hi / 16777216u64) % 256u64);
+    b.len = b.len + 8;
+};
+
+void cache_w_flag(libAether::v0::alloc::Arena& a, text::TextBuf& b, bool v) {
+    if v { cache_w_u8(a, b, 1u8); } else { cache_w_u8(a, b, 0u8); };
+};
+
+void cache_w_str(libAether::v0::alloc::Arena& a, text::TextBuf& b, libAether::v0::str::StrView s) {
+    cache_w_u64(a, b, u64(s.length));
+    if s.length > 0 && s.data != null { text::tb_append(a, b, s.data, s.length); };
+    cache_w_u8(a, b, 0u8);
+};
+
+void cache_w_span(libAether::v0::alloc::Arena& a, text::TextBuf& b, source::Span sp) {
+    cache_w_u32(a, b, sp.file);
+    cache_w_u32(a, b, sp.start);
+    cache_w_u32(a, b, sp.end);
+};
+
+u8 cache_r_u8(CacheReader& r) {
+    if !r.ok || r.len - r.pos < 1 { r.ok = false; return 0u8; };
+    u8 v = r.data[r.pos];
+    r.pos = r.pos + 1;
+    return v;
+};
+
+u32 cache_r_u32(CacheReader& r) {
+    if !r.ok || r.len - r.pos < 4 { r.ok = false; return 0u32; };
+    u32 v = u32(r.data[r.pos]) + u32(r.data[r.pos + 1]) * 256u32 + u32(r.data[r.pos + 2]) * 65536u32 + u32(r.data[r.pos + 3]) * 16777216u32;
+    r.pos = r.pos + 4;
+    return v;
+};
+
+u64 cache_r_u64(CacheReader& r) {
+    u64 lo = u64(cache_r_u32(r));
+    u64 hi = u64(cache_r_u32(r));
+    return lo + hi * 4294967296u64;
+};
+
+bool cache_r_bool(CacheReader& r) {
+    return cache_r_u8(r) != 0u8;
+};
+
+libAether::v0::str::StrView cache_r_str(CacheReader& r) {
+    u64 l = cache_r_u64(r);
+    if !r.ok { return libAether::v0::str::StrView { .data = "", .length = 0 }; };
+    if l > u64(r.len - r.pos) { r.ok = false; return libAether::v0::str::StrView { .data = "", .length = 0 }; };
+    usize start = r.pos;
+    r.pos = r.pos + usize(l);
+    if r.pos >= r.len || r.data[r.pos] != 0u8 { r.ok = false; return libAether::v0::str::StrView { .data = "", .length = 0 }; };
+    r.pos = r.pos + 1;
+    return libAether::v0::str::StrView { .data = (c8*)(r.data + start), .length = usize(l) };
+};
+
+source::Span cache_r_span(CacheReader& r) {
+    u32 file = cache_r_u32(r);
+    u32 start = cache_r_u32(r);
+    u32 end = cache_r_u32(r);
+    return source::span_make(file, start, end);
+};
+
+bool cache_span_valid(source::Span sp, u32 old_fid, u32 nfid, usize source_len) {
+    if sp.file == old_fid { return u64(sp.end) <= u64(source_len); };
+    if sp.file == nfid { return u64(sp.end) <= u64(source_len); };
+    if sp.file == 0u32 && sp.start == 0u32 && sp.end == 0u32 { return true; };
+    return false;
+};
+
+source::Span cache_span_remap(source::Span sp, u32 old_fid, u32 nfid) {
+    if sp.file == old_fid { return source::span_make(nfid, sp.start, sp.end); };
+    return sp;
+};
+
+u64 cache_hash_step(u64 h, u8 c) {
+    h = h ^ u64(c);
+    h = h * 1099511628211u64;
+    return h;
+};
+
+// Cache file name key: path + SHA-256 content hash + format and compiler
+// versions. Size and mtime are metadata; the content hash decides validity.
+u64 cache_key_hash(c8* path, c8* hash) {
+    u64 h = 1469598103934665603u64;
+    usize i = 0;
+    while path[i] != 0 { h = cache_hash_step(h, u8(path[i])); i = i + 1; };
+    h = cache_hash_step(h, 0u8);
+    i = 0;
+    while hash[i] != 0 { h = cache_hash_step(h, u8(hash[i])); i = i + 1; };
+    h = cache_hash_step(h, 0u8);
+    i = 0;
+    u64 ver = u64(CACHE_FORMAT_VERSION);
+    while i < 4 { h = cache_hash_step(h, u8(ver % 256u64)); ver = ver / 256u64; i = i + 1; };
+    i = 0;
+    u64 cver = u64(CACHE_COMPILER_VERSION);
+    while i < 4 { h = cache_hash_step(h, u8(cver % 256u64)); cver = cver / 256u64; i = i + 1; };
+    return h;
+};
+
+c8 cache_hex_digit(u32 v) {
+    if v < 10u32 { return c8(48u32 + v); };
+    return c8(97u32 + v - 10u32);
+};
+
+c8* cache_entry_name(libAether::v0::alloc::Arena& a, c8* path, c8* hash) {
+    u64 h = cache_key_hash(path, hash);
+    u8* raw = libAether::v0::alloc::arena_alloc_bytes(a, 24, 1);
+    if raw == null { return null; };
+    usize i = 0;
+    u64 hv = h;
+    while i < 16 { u32 nib = u32(hv % 16u64); hv = hv / 16u64; raw[15 - i] = u8(cache_hex_digit(nib)); i = i + 1; };
+    raw[16] = u8('.');
+    raw[17] = u8('c');
+    raw[18] = u8('a');
+    raw[19] = u8('c');
+    raw[20] = u8('h');
+    raw[21] = u8('e');
+    raw[22] = 0u8;
+    raw[23] = 0u8;
+    return (c8*)raw;
+};
+
+// Marker name for the auto cache policy: one marker per output path. The
+// first build for a path skips cache stores; later builds store on miss.
+c8* cache_marker_name(libAether::v0::alloc::Arena& a, c8* key) {
+    libAether::v0::str::StrView kv = libAether::v0::str::from_cstr(key);
+    u64 h = catpp_fnv64((u8*)kv.data, u64(kv.length));
+    u8* raw = libAether::v0::alloc::arena_alloc_bytes(a, 24, 1);
+    if raw == null { return null; };
+    raw[0] = u8('.');
+    raw[1] = u8('s');
+    raw[2] = u8('e');
+    raw[3] = u8('e');
+    raw[4] = u8('n');
+    raw[5] = u8('-');
+    usize i = 0;
+    u64 hv = h;
+    while i < 16 { u32 nib = u32(hv % 16u64); hv = hv / 16u64; raw[6 + 15 - i] = u8(cache_hex_digit(nib)); i = i + 1; };
+    raw[22] = 0u8;
+    raw[23] = 0u8;
+    return (c8*)raw;
+};
+
+bool cache_span_zero(source::Span sp) {
+    return sp.file == 0u32 && sp.start == 0u32 && sp.end == 0u32;
+};
+
+bool cache_w_sv(libAether::v0::alloc::Arena& a, text::TextBuf& b, libAether::v0::str::StrView src, libAether::v0::str::StrView s) {
+    if s.length == 0 || s.data == null {
+        cache_w_u8(a, b, 0u8);
+        return true;
+    };
+    if s.length > 4294967295 {
+        return false;
+    };
+    u64 off = 0u64;
+    if catpp_view_offset(s.data, u64(s.length), src.data, u64(src.length), &off) != 0 {
+        u32 o = u32(off);
+        u32 l = u32(s.length);
+        cache_w_room(a, b, 9);
+        if b.data == null { return false; };
+        usize bp = b.len;
+        b.data[bp] = c8(1);
+        b.data[bp + 1] = c8(o % 256u32);
+        b.data[bp + 2] = c8((o / 256u32) % 256u32);
+        b.data[bp + 3] = c8((o / 65536u32) % 256u32);
+        b.data[bp + 4] = c8((o / 16777216u32) % 256u32);
+        b.data[bp + 5] = c8(l % 256u32);
+        b.data[bp + 6] = c8((l / 256u32) % 256u32);
+        b.data[bp + 7] = c8((l / 65536u32) % 256u32);
+        b.data[bp + 8] = c8((l / 16777216u32) % 256u32);
+        b.len = bp + 9;
+        return true;
+    };
+    u32 l = u32(s.length);
+    cache_w_room(a, b, 5);
+    if b.data == null { return false; };
+    usize bp = b.len;
+    b.data[bp] = c8(2);
+    b.data[bp + 1] = c8(l % 256u32);
+    b.data[bp + 2] = c8((l / 256u32) % 256u32);
+    b.data[bp + 3] = c8((l / 65536u32) % 256u32);
+    b.data[bp + 4] = c8((l / 16777216u32) % 256u32);
+    b.len = bp + 5;
+    text::tb_append(a, b, s.data, s.length);
+    cache_w_u8(a, b, 0u8);
+    return true;
+};
+
+libAether::v0::str::StrView cache_r_sv(CacheReader& r) {
+    u8 tag = cache_r_u8(r);
+    if !r.ok { return libAether::v0::str::StrView { .data = "", .length = 0 }; };
+    if tag == 0u8 { return libAether::v0::str::StrView { .data = "", .length = 0 }; };
+    if tag == 1u8 {
+        u32 off = cache_r_u32(r);
+        u32 l = cache_r_u32(r);
+        if !r.ok || u64(off) + u64(l) > u64(r.src_len) || r.src_data == null { r.ok = false; return libAether::v0::str::StrView { .data = "", .length = 0 }; };
+        return libAether::v0::str::StrView { .data = r.src_data + usize(off), .length = usize(l) };
+    };
+    if tag == 2u8 {
+        u32 l = cache_r_u32(r);
+        if !r.ok || u64(l) + 1u64 > u64(r.len - r.pos) { r.ok = false; return libAether::v0::str::StrView { .data = "", .length = 0 }; };
+        usize start = r.pos;
+        r.pos = r.pos + usize(l);
+        if r.data[r.pos] != 0u8 { r.ok = false; return libAether::v0::str::StrView { .data = "", .length = 0 }; };
+        r.pos = r.pos + 1;
+        return libAether::v0::str::StrView { .data = (c8*)(r.data + start), .length = usize(l) };
+    };
+    r.ok = false;
+    return libAether::v0::str::StrView { .data = "", .length = 0 };
+};
+
+bool cache_w_simple_span(libAether::v0::alloc::Arena& a, text::TextBuf& b, source::Span sp, u32 old_fid) {
+    if sp.file == old_fid {
+        cache_w_room(a, b, 9);
+        if b.data == null { return false; };
+        usize bp = b.len;
+        u32 st = sp.start;
+        u32 en = sp.end;
+        b.data[bp] = c8(1);
+        b.data[bp + 1] = c8(st % 256u32);
+        b.data[bp + 2] = c8((st / 256u32) % 256u32);
+        b.data[bp + 3] = c8((st / 65536u32) % 256u32);
+        b.data[bp + 4] = c8((st / 16777216u32) % 256u32);
+        b.data[bp + 5] = c8(en % 256u32);
+        b.data[bp + 6] = c8((en / 256u32) % 256u32);
+        b.data[bp + 7] = c8((en / 65536u32) % 256u32);
+        b.data[bp + 8] = c8((en / 16777216u32) % 256u32);
+        b.len = bp + 9;
+        return true;
+    };
+    if sp.file == 0u32 && sp.start == 0u32 && sp.end == 0u32 {
+        cache_w_u8(a, b, 0u8);
+        return true;
+    };
+    return false;
+};
+
+bool cache_r_simple_span(CacheReader& r, u32 nfid, source::Span& out) {
+    u8 tag = cache_r_u8(r);
+    if !r.ok { return false; };
+    if tag == 0u8 {
+        out = source::span_make(0u32, 0u32, 0u32);
+        return true;
+    };
+    if tag == 1u8 {
+        u32 st = cache_r_u32(r);
+        u32 en = cache_r_u32(r);
+        if !r.ok || u64(en) > u64(r.src_len) || st > en { return false; };
+        out = source::span_make(nfid, st, en);
+        return true;
+    };
+    return false;
+};
+
+u32 cache_flags_mask(ast::NodeFlags f) {
+    u32 m = 0u32;
+    u32 bit = 1u32;
+    if f.is_pub { m = m + bit; }; bit = bit * 2u32;
+    if f.is_comptime { m = m + bit; }; bit = bit * 2u32;
+    if f.folded_void { m = m + bit; }; bit = bit * 2u32;
+    if f.is_lax { m = m + bit; }; bit = bit * 2u32;
+    if f.is_safe { m = m + bit; }; bit = bit * 2u32;
+    if f.is_proof { m = m + bit; }; bit = bit * 2u32;
+    if f.is_generated { m = m + bit; }; bit = bit * 2u32;
+    if f.ct_checked { m = m + bit; }; bit = bit * 2u32;
+    if f.contract_proven { m = m + bit; }; bit = bit * 2u32;
+    if f.contract_checked { m = m + bit; }; bit = bit * 2u32;
+    if f.lax_warned { m = m + bit; }; bit = bit * 2u32;
+    if f.lax_demoted { m = m + bit; }; bit = bit * 2u32;
+    if f.lax_demote_no_reason { m = m + bit; }; bit = bit * 2u32;
+    if f.is_extern_c { m = m + bit; }; bit = bit * 2u32;
+    if f.is_expr_emit { m = m + bit; }; bit = bit * 2u32;
+    if f.is_trait { m = m + bit; }; bit = bit * 2u32;
+    if f.conv_marked { m = m + bit; }; bit = bit * 2u32;
+    if f.conv_explicit { m = m + bit; }; bit = bit * 2u32;
+    if f.is_tag { m = m + bit; }; bit = bit * 2u32;
+    if f.is_override { m = m + bit; }; bit = bit * 2u32;
+    if f.is_default_variant { m = m + bit; }; bit = bit * 2u32;
+    return m;
+};
+
+ast::NodeFlags cache_flags_from_mask(u32 m) {
+    ast::NodeFlags f = ast::node_flags_empty();
+    f.is_pub = m % 2u32 == 1u32; m = m / 2u32;
+    f.is_comptime = m % 2u32 == 1u32; m = m / 2u32;
+    f.folded_void = m % 2u32 == 1u32; m = m / 2u32;
+    f.is_lax = m % 2u32 == 1u32; m = m / 2u32;
+    f.is_safe = m % 2u32 == 1u32; m = m / 2u32;
+    f.is_proof = m % 2u32 == 1u32; m = m / 2u32;
+    f.is_generated = m % 2u32 == 1u32; m = m / 2u32;
+    f.ct_checked = m % 2u32 == 1u32; m = m / 2u32;
+    f.contract_proven = m % 2u32 == 1u32; m = m / 2u32;
+    f.contract_checked = m % 2u32 == 1u32; m = m / 2u32;
+    f.lax_warned = m % 2u32 == 1u32; m = m / 2u32;
+    f.lax_demoted = m % 2u32 == 1u32; m = m / 2u32;
+    f.lax_demote_no_reason = m % 2u32 == 1u32; m = m / 2u32;
+    f.is_extern_c = m % 2u32 == 1u32; m = m / 2u32;
+    f.is_expr_emit = m % 2u32 == 1u32; m = m / 2u32;
+    f.is_trait = m % 2u32 == 1u32; m = m / 2u32;
+    f.conv_marked = m % 2u32 == 1u32; m = m / 2u32;
+    f.conv_explicit = m % 2u32 == 1u32; m = m / 2u32;
+    f.is_tag = m % 2u32 == 1u32; m = m / 2u32;
+    f.is_override = m % 2u32 == 1u32; m = m / 2u32;
+    f.is_default_variant = m % 2u32 == 1u32;
+    return f;
+};
+
+// Stores one parsed source file (main or included), keyed by path and SHA-256
+// content hash. Stored fields: path, size, mtime, SHA-256, format/compiler
+// version, source bytes, tokens and AST.
+bool cache_store_unit(libAether::v0::alloc::Arena& a, c8* dir, c8* path, u64 size, u64 mtime, c8* hash, u32 old_fid, libAether::v0::str::StrView src, token::TokenList& tl, ast::AstUnit& au) {
+    if dir == null || dir[0] == 0 || hash == null { return false; };
+    c8* name = cache_entry_name(a, path, hash);
+    if name == null { return false; };
+    text::TextBuf b;
+    text::tb_init(b);
+    b.reserve(a, 256 + libAether::v0::str::cstr_len(path) + src.length + tl.len * 64 + au.len * 128);
+    cache_w_u8(a, b, u8('C'));
+    cache_w_u8(a, b, u8('P'));
+    cache_w_u8(a, b, u8('C'));
+    cache_w_u8(a, b, u8('5'));
+    cache_w_u32(a, b, CACHE_FORMAT_VERSION);
+    cache_w_u32(a, b, CACHE_COMPILER_VERSION);
+    cache_w_u32(a, b, old_fid);
+    cache_w_str(a, b, libAether::v0::str::from_cstr(path));
+    cache_w_u64(a, b, size);
+    cache_w_u64(a, b, mtime);
+    cache_w_str(a, b, libAether::v0::str::from_cstr(hash));
+    cache_w_str(a, b, src);
+    cache_w_u64(a, b, u64(tl.len));
+    cache_w_u64(a, b, u64(au.len));
+    usize ti = 0;
+    while ti < tl.len {
+        token::Token* t = &tl.items[ti];
+        if t->gen != 0u32 || !cache_span_zero(t->gen_macro) || !cache_span_zero(t->gen_emit) || !cache_span_zero(t->gen_call) { return false; };
+        if u32(t->kind) >= CACHE_TOKEN_KINDS { return false; };
+        cache_w_room(a, b, 10);
+        if b.data == null { return false; };
+        usize bp = b.len;
+        u32 kv = u32(t->kind);
+        b.data[bp] = c8(kv);
+        usize bp2 = bp + 1;
+        if t->span.file == old_fid {
+            u32 st = t->span.start;
+            u32 en = t->span.end;
+            b.data[bp2] = c8(1);
+            b.data[bp2 + 1] = c8(st % 256u32);
+            b.data[bp2 + 2] = c8((st / 256u32) % 256u32);
+            b.data[bp2 + 3] = c8((st / 65536u32) % 256u32);
+            b.data[bp2 + 4] = c8((st / 16777216u32) % 256u32);
+            b.data[bp2 + 5] = c8(en % 256u32);
+            b.data[bp2 + 6] = c8((en / 256u32) % 256u32);
+            b.data[bp2 + 7] = c8((en / 65536u32) % 256u32);
+            b.data[bp2 + 8] = c8((en / 16777216u32) % 256u32);
+            bp2 = bp2 + 9;
+        } else if t->span.file == 0u32 && t->span.start == 0u32 && t->span.end == 0u32 {
+            b.data[bp2] = c8(0);
+            bp2 = bp2 + 1;
+        } else { return false; };
+        b.len = bp2;
+        if !cache_w_sv(a, b, src, t->text) { return false; };
+        if !cache_w_sv(a, b, src, t->leading) { return false; };
+        if !cache_w_sv(a, b, src, t->decoded) { return false; };
+        ti = ti + 1;
+    };
+    usize ni = 0;
+    while ni < au.len {
+        ast::AstNode* n = &au.nodes[ni];
+        if n->gen != 0u32 || n->gen_frame != 0u32 || !cache_span_zero(n->gen_macro) || !cache_span_zero(n->gen_emit) || !cache_span_zero(n->gen_call) { return false; };
+        if u32(n->kind) >= CACHE_NODE_KINDS { return false; };
+        cache_w_room(a, b, 26);
+        if b.data == null { return false; };
+        usize bp = b.len;
+        u32 kv = u32(n->kind);
+        b.data[bp] = c8(kv);
+        usize bp2 = bp + 1;
+        if n->span.file == old_fid {
+            u32 st = n->span.start;
+            u32 en = n->span.end;
+            b.data[bp2] = c8(1);
+            b.data[bp2 + 1] = c8(st % 256u32);
+            b.data[bp2 + 2] = c8((st / 256u32) % 256u32);
+            b.data[bp2 + 3] = c8((st / 65536u32) % 256u32);
+            b.data[bp2 + 4] = c8((st / 16777216u32) % 256u32);
+            b.data[bp2 + 5] = c8(en % 256u32);
+            b.data[bp2 + 6] = c8((en / 256u32) % 256u32);
+            b.data[bp2 + 7] = c8((en / 65536u32) % 256u32);
+            b.data[bp2 + 8] = c8((en / 16777216u32) % 256u32);
+            bp2 = bp2 + 9;
+        } else if n->span.file == 0u32 && n->span.start == 0u32 && n->span.end == 0u32 {
+            b.data[bp2] = c8(0);
+            bp2 = bp2 + 1;
+        } else { return false; };
+        u32 p = n->parent;
+        u32 fc = n->first_child;
+        u32 lc = n->last_child;
+        u32 ns = n->next_sibling;
+        b.data[bp2] = c8(p % 256u32);
+        b.data[bp2 + 1] = c8((p / 256u32) % 256u32);
+        b.data[bp2 + 2] = c8((p / 65536u32) % 256u32);
+        b.data[bp2 + 3] = c8((p / 16777216u32) % 256u32);
+        b.data[bp2 + 4] = c8(fc % 256u32);
+        b.data[bp2 + 5] = c8((fc / 256u32) % 256u32);
+        b.data[bp2 + 6] = c8((fc / 65536u32) % 256u32);
+        b.data[bp2 + 7] = c8((fc / 16777216u32) % 256u32);
+        b.data[bp2 + 8] = c8(lc % 256u32);
+        b.data[bp2 + 9] = c8((lc / 256u32) % 256u32);
+        b.data[bp2 + 10] = c8((lc / 65536u32) % 256u32);
+        b.data[bp2 + 11] = c8((lc / 16777216u32) % 256u32);
+        b.data[bp2 + 12] = c8(ns % 256u32);
+        b.data[bp2 + 13] = c8((ns / 256u32) % 256u32);
+        b.data[bp2 + 14] = c8((ns / 65536u32) % 256u32);
+        b.data[bp2 + 15] = c8((ns / 16777216u32) % 256u32);
+        b.len = bp2 + 16;
+        if !cache_w_sv(a, b, src, n->text) { return false; };
+        if !cache_w_sv(a, b, src, n->text2) { return false; };
+        cache_w_room(a, b, 14);
+        if b.data == null { return false; };
+        usize p2 = b.len;
+        u64 pl = n->payload;
+        u64 plo = pl % 4294967296u64;
+        u64 phi = pl / 4294967296u64;
+        b.data[p2] = c8(plo % 256u64);
+        b.data[p2 + 1] = c8((plo / 256u64) % 256u64);
+        b.data[p2 + 2] = c8((plo / 65536u64) % 256u64);
+        b.data[p2 + 3] = c8((plo / 16777216u64) % 256u64);
+        b.data[p2 + 4] = c8(phi % 256u64);
+        b.data[p2 + 5] = c8((phi / 256u64) % 256u64);
+        b.data[p2 + 6] = c8((phi / 65536u64) % 256u64);
+        b.data[p2 + 7] = c8((phi / 16777216u64) % 256u64);
+        if ast::folded_is_int(n->folded) {
+            b.data[p2 + 8] = c8(1);
+            b.len = p2 + 9;
+            cache_w_u64(a, b, u64(ast::folded_get_int(n->folded)));
+        } else if ast::folded_is_float(n->folded) {
+            b.data[p2 + 8] = c8(2);
+            b.len = p2 + 9;
+            cache_w_u64(a, b, catpp_f64_bits(ast::folded_get_float(n->folded)));
+        } else if ast::folded_is_str(n->folded) {
+            b.data[p2 + 8] = c8(3);
+            b.len = p2 + 9;
+            if !cache_w_sv(a, b, src, ast::folded_get_str(n->folded)) { return false; };
+            cache_w_room(a, b, 5);
+            if b.data == null { return false; };
+            p2 = b.len;
+        } else {
+            b.data[p2 + 8] = c8(0);
+        };
+        u32 fm = cache_flags_mask(n->flags);
+        b.data[p2 + 9] = c8(fm % 256u32);
+        b.data[p2 + 10] = c8((fm / 256u32) % 256u32);
+        b.data[p2 + 11] = c8((fm / 65536u32) % 256u32);
+        b.data[p2 + 12] = c8((fm / 16777216u32) % 256u32);
+        b.data[p2 + 13] = c8(n->flags.layer);
+        b.len = p2 + 14;
+        ni = ni + 1;
+    };
+    if b.data == null { return false; };
+    u64 sum = catpp_fnv64((u8*)b.data, u64(b.len));
+    cache_w_u64(a, b, sum);
+    if b.data == null { return false; };
+    i32 rc = catpp_cache_write_file(dir, name, (u8*)b.data, u64(b.len));
+    return rc == 0;
+};
+
+// Loads one parsed source file if the path, content hash, format/compiler
+// version and trailing checksum all match. Any mismatch falls back to parsing.
+bool cache_load_unit(Program& p, libAether::v0::alloc::Arena& a, c8* dir, c8* path, u64 size, u64 mtime, c8* hash, u64 max_read, usize parent, Unit& out) {
+    if dir == null || dir[0] == 0 || hash == null { return false; };
+    c8* name = cache_entry_name(a, path, hash);
+    if name == null { return false; };
+    u64 flen = 0u64;
+    c8* rawbuf = catpp_cache_read_file(dir, name, &flen);
+    if rawbuf == null || flen < 16u64 { return false; };
+    u8* buf = (u8*)rawbuf;
+    usize total = usize(flen);
+    CacheReader chk;
+    chk.data = buf + (total - 8);
+    chk.len = 8;
+    chk.pos = 0;
+    chk.ok = true;
+    u64 stored_sum = cache_r_u64(chk);
+    if !chk.ok || stored_sum != catpp_fnv64(buf, u64(total - 8)) { return false; };
+    CacheReader r;
+    r.data = buf;
+    r.len = total - 8;
+    r.pos = 0;
+    r.ok = true;
+    r.src_data = null;
+    r.src_len = 0;
+    if cache_r_u8(r) != u8('C') || cache_r_u8(r) != u8('P') || cache_r_u8(r) != u8('C') || cache_r_u8(r) != u8('5') { return false; };
+    if cache_r_u32(r) != CACHE_FORMAT_VERSION { return false; };
+    if cache_r_u32(r) != CACHE_COMPILER_VERSION { return false; };
+    u32 old_fid = cache_r_u32(r);
+    libAether::v0::str::StrView cpath = cache_r_str(r);
+    if !r.ok || !text::sv_eq_cstr(cpath, path) { return false; };
+    if cache_r_u64(r) != size { return false; };
+    cache_r_u64(r); // stored mtime is metadata; a content-hash match wins over touch-only changes
+    libAether::v0::str::StrView chash = cache_r_str(r);
+    if !r.ok || !text::sv_eq_cstr(chash, hash) || chash.length != 64 { return false; };
+    libAether::v0::str::StrView src = cache_r_str(r);
+    if !r.ok { return false; };
+    if max_read > 0u64 && u64(src.length) > max_read { return false; };
+    u64 tcount = cache_r_u64(r);
+    u64 ncount = cache_r_u64(r);
+    if !r.ok || tcount == 0u64 || ncount == 0u64 { return false; };
+    if tcount > 10000000u64 || ncount > 10000000u64 { return false; };
+    if u64(src.length) > 4294967295u64 { return false; };
+    r.src_data = src.data;
+    r.src_len = src.length;
+    u32 nfid = u32(p.sm.len);
+    // Match the parser/lexer spare-capacity policy. Analysis and comptime can
+    // append nodes (for example conversion calls) and rely on the array not
+    // reallocating while they hold node pointers; an exact-size array would
+    // reallocate on the first append and leave stale pointers.
+    usize tcap = usize(src.length) / 2 + 64;
+    if tcap > 500000 { tcap = 500000; };
+    if tcap < usize(tcount) + 64 { tcap = usize(tcount) + 64; };
+    token::TokenList tl;
+    token::tl_init(tl);
+    tl.items = libAether::v0::alloc::arena_alloc_type<token::Token>(a, tcap);
+    if tl.items == null { return false; };
+    tl.len = usize(tcount);
+    tl.cap = tcap;
+    usize ti = 0;
+    while ti < tl.len {
+        if r.len - r.pos < 2 { return false; };
+        u8 k = r.data[r.pos];
+        u8 sf = r.data[r.pos + 1];
+        r.pos = r.pos + 2;
+        if u32(k) >= CACHE_TOKEN_KINDS || sf > 1u8 { return false; };
+        token::Token t;
+        t.kind = cache_token_kind_from_u32(u32(k));
+        if sf == 0u8 {
+            t.span = source::span_make(0u32, 0u32, 0u32);
+        } else {
+            if r.len - r.pos < 8 { return false; };
+            usize p0 = r.pos;
+            u32 st = u32(r.data[p0]) + u32(r.data[p0 + 1]) * 256u32 + u32(r.data[p0 + 2]) * 65536u32 + u32(r.data[p0 + 3]) * 16777216u32;
+            u32 en = u32(r.data[p0 + 4]) + u32(r.data[p0 + 5]) * 256u32 + u32(r.data[p0 + 6]) * 65536u32 + u32(r.data[p0 + 7]) * 16777216u32;
+            r.pos = p0 + 8;
+            if st > en || u64(en) > u64(r.src_len) { return false; };
+            t.span = source::span_make(nfid, st, en);
+        };
+        t.text = cache_r_sv(r);
+        t.leading = cache_r_sv(r);
+        t.decoded = cache_r_sv(r);
+        t.gen = 0u32;
+        t.gen_macro = source::span_make(0u32, 0u32, 0u32);
+        t.gen_emit = source::span_make(0u32, 0u32, 0u32);
+        t.gen_call = source::span_make(0u32, 0u32, 0u32);
+        if !r.ok { return false; };
+        tl.items[ti] = t;
+        ti = ti + 1;
+    };
+    ast::AstUnit au;
+    ast::au_init(au);
+    usize ncap = usize(tcount) / 2 + 64;
+    if ncap < usize(ncount) + 64 { ncap = usize(ncount) + 64; };
+    au.nodes = libAether::v0::alloc::arena_alloc_type<ast::AstNode>(a, ncap);
+    if au.nodes == null { return false; };
+    au.len = usize(ncount);
+    au.cap = ncap;
+    usize ni = 0;
+    while ni < au.len {
+        if r.len - r.pos < 2 { return false; };
+        u8 k = r.data[r.pos];
+        u8 sf = r.data[r.pos + 1];
+        r.pos = r.pos + 2;
+        if u32(k) >= CACHE_NODE_KINDS || sf > 1u8 { return false; };
+        ast::AstNode n;
+        n.kind = cache_node_kind_from_u32(u32(k));
+        if sf == 0u8 {
+            n.span = source::span_make(0u32, 0u32, 0u32);
+        } else {
+            if r.len - r.pos < 8 { return false; };
+            usize p0 = r.pos;
+            u32 st = u32(r.data[p0]) + u32(r.data[p0 + 1]) * 256u32 + u32(r.data[p0 + 2]) * 65536u32 + u32(r.data[p0 + 3]) * 16777216u32;
+            u32 en = u32(r.data[p0 + 4]) + u32(r.data[p0 + 5]) * 256u32 + u32(r.data[p0 + 6]) * 65536u32 + u32(r.data[p0 + 7]) * 16777216u32;
+            r.pos = p0 + 8;
+            if st > en || u64(en) > u64(r.src_len) { return false; };
+            n.span = source::span_make(nfid, st, en);
+        };
+        if r.len - r.pos < 16 { return false; };
+        usize p1 = r.pos;
+        n.parent = u32(r.data[p1]) + u32(r.data[p1 + 1]) * 256u32 + u32(r.data[p1 + 2]) * 65536u32 + u32(r.data[p1 + 3]) * 16777216u32;
+        n.first_child = u32(r.data[p1 + 4]) + u32(r.data[p1 + 5]) * 256u32 + u32(r.data[p1 + 6]) * 65536u32 + u32(r.data[p1 + 7]) * 16777216u32;
+        n.last_child = u32(r.data[p1 + 8]) + u32(r.data[p1 + 9]) * 256u32 + u32(r.data[p1 + 10]) * 65536u32 + u32(r.data[p1 + 11]) * 16777216u32;
+        n.next_sibling = u32(r.data[p1 + 12]) + u32(r.data[p1 + 13]) * 256u32 + u32(r.data[p1 + 14]) * 65536u32 + u32(r.data[p1 + 15]) * 16777216u32;
+        r.pos = p1 + 16;
+        n.text = cache_r_sv(r);
+        n.text2 = cache_r_sv(r);
+        if !r.ok { return false; };
+        if r.len - r.pos < 14 { return false; };
+        usize p2 = r.pos;
+        u64 plo = u64(u32(r.data[p2]) + u32(r.data[p2 + 1]) * 256u32 + u32(r.data[p2 + 2]) * 65536u32 + u32(r.data[p2 + 3]) * 16777216u32);
+        u64 phi = u64(u32(r.data[p2 + 4]) + u32(r.data[p2 + 5]) * 256u32 + u32(r.data[p2 + 6]) * 65536u32 + u32(r.data[p2 + 7]) * 16777216u32);
+        n.payload = plo + phi * 4294967296u64;
+        u8 ftag = r.data[p2 + 8];
+        u32 fm = u32(r.data[p2 + 9]) + u32(r.data[p2 + 10]) * 256u32 + u32(r.data[p2 + 11]) * 65536u32 + u32(r.data[p2 + 12]) * 16777216u32;
+        u8 layer = r.data[p2 + 13];
+        r.pos = p2 + 14;
+        if ftag > 3u8 || fm >= 2097152u32 { return false; };
+        if ftag == 0u8 { n.folded = ast::folded_none(); }
+        else if ftag == 1u8 { if r.len - r.pos < 8 { return false; }; n.folded = ast::FoldedValue::Int { .i = i64(cache_r_u64(r)) }; }
+        else if ftag == 2u8 { if r.len - r.pos < 8 { return false; }; n.folded = ast::FoldedValue::Float { .f = catpp_f64_from_bits(cache_r_u64(r)) }; }
+        else { n.folded = ast::FoldedValue::Str { .s = cache_r_sv(r) }; };
+        n.flags = cache_flags_from_mask(fm);
+        n.flags.layer = layer;
+        n.gen = 0u32;
+        n.gen_macro = source::span_make(0u32, 0u32, 0u32);
+        n.gen_emit = source::span_make(0u32, 0u32, 0u32);
+        n.gen_call = source::span_make(0u32, 0u32, 0u32);
+        n.gen_frame = 0u32;
+        if !r.ok { return false; };
+        if u64(n.parent) > ncount || u64(n.first_child) > ncount || u64(n.last_child) > ncount || u64(n.next_sibling) > ncount { return false; };
+        au.nodes[ni] = n;
+        ni = ni + 1;
+    };
+    if !r.ok || r.pos != r.len { return false; };
+    usize before = p.sm.len;
+    source::sm_add_file(p.sm, a, cstr_dup(libAether::v0::str::from_cstr(path), a), src);
+    if p.sm.len != before + 1 { return false; };
+    out = Unit { .unit = au, .tokens = tl, .fid = nfid, .path = cstr_dup(libAether::v0::str::from_cstr(path), a), .diags = p.diags, .parent_unit = parent,
+                 .cache_hit = true, .dirty = false, .dirty_reason = DIRTY_NONE,
+                 .cache_hash = cstr_dup(libAether::v0::str::from_cstr(hash), a), .cache_iface = null,
+                 .cache_size = size, .cache_mtime = mtime };
+    return true;
+};
+
+// ---------------------------------------------------------------- cache manifest and module dirty set
+
+bool cache_cstr_eq(c8* a, c8* b) {
+    if a == null || b == null { return a == b; };
+    return libAether::v0::str::eq(libAether::v0::str::from_cstr(a), libAether::v0::str::from_cstr(b));
+};
+
+c8* cache_hash_text(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView s) {
+    c8* out = (c8*)libAether::v0::alloc::arena_alloc_bytes(a, 65, 1);
+    if out == null { return null; };
+    cachehash::hash_sv(s, out);
+    out[64] = 0;
+    return out;
+};
+
+bool cache_hash_valid(c8* h) {
+    if h == null { return false; };
+    usize n = 0;
+    while h[n] != 0 { n = n + 1; };
+    return n == 64;
+};
+
+CacheRecord* cache_manifest_find(CacheManifest& m, c8* path) {
+    for (usize i = 0; i < m.len; i = i + 1) {
+        if cache_cstr_eq(m.items[i].path, path) { return &m.items[i]; };
+    };
+    return null;
+};
+
+bool cache_manifest_read(libAether::v0::alloc::Arena& a, c8* dir, CacheManifest& out) {
+    out.ok = false;
+    out.items = null;
+    out.len = 0;
+    out.cap = 0;
+    if dir == null || dir[0] == 0 { return false; };
+    u64 flen = 0u64;
+    c8* rawbuf = catpp_cache_read_file(dir, CACHE_MANIFEST_NAME, &flen);
+    if rawbuf == null || flen < 16u64 { return false; };
+    u8* buf = (u8*)rawbuf;
+    usize total = usize(flen);
+    CacheReader chk;
+    chk.data = buf + (total - 8);
+    chk.len = 8;
+    chk.pos = 0;
+    chk.ok = true;
+    u64 stored_sum = cache_r_u64(chk);
+    if !chk.ok || stored_sum != catpp_fnv64(buf, u64(total - 8)) { return false; };
+    CacheReader r;
+    r.data = buf;
+    r.len = total - 8;
+    r.pos = 0;
+    r.ok = true;
+    r.src_data = null;
+    r.src_len = 0;
+    if cache_r_u8(r) != u8('C') || cache_r_u8(r) != u8('P') || cache_r_u8(r) != u8('M') || cache_r_u8(r) != u8('1') { return false; };
+    if cache_r_u32(r) != CACHE_FORMAT_VERSION { return false; };
+    if cache_r_u32(r) != CACHE_COMPILER_VERSION { return false; };
+    u64 count = cache_r_u64(r);
+    if !r.ok || count > 100000u64 { return false; };
+    CacheRecord* items = null;
+    if count > 0u64 {
+        items = libAether::v0::alloc::arena_alloc_type<CacheRecord>(a, usize(count));
+        if items == null { return false; };
+    };
+    usize i = 0;
+    while i < usize(count) {
+        libAether::v0::str::StrView pv = cache_r_str(r);
+        if !r.ok || pv.length == 0 { return false; };
+        CacheRecord rec;
+        rec.path = cstr_dup(pv, a);
+        rec.size = cache_r_u64(r);
+        rec.mtime = cache_r_u64(r);
+        libAether::v0::str::StrView hv = cache_r_str(r);
+        libAether::v0::str::StrView iv = cache_r_str(r);
+        if !r.ok || hv.length != 64 || iv.length != 64 { return false; };
+        rec.hash = cstr_dup(hv, a);
+        rec.iface = cstr_dup(iv, a);
+        u64 dc = cache_r_u64(r);
+        if !r.ok || dc > 100000u64 { return false; };
+        rec.deps = null;
+        rec.dep_len = usize(dc);
+        if dc > 0u64 {
+            rec.deps = libAether::v0::alloc::arena_alloc_type<CacheDep>(a, usize(dc));
+            if rec.deps == null { return false; };
+            usize di = 0;
+            while di < usize(dc) {
+                libAether::v0::str::StrView dp = cache_r_str(r);
+                libAether::v0::str::StrView dh = cache_r_str(r);
+                if !r.ok || dp.length == 0 || dh.length != 64 { return false; };
+                rec.deps[di].path = cstr_dup(dp, a);
+                rec.deps[di].hash = cstr_dup(dh, a);
+                di = di + 1;
+            };
+        };
+        items[i] = rec;
+        i = i + 1;
+    };
+    if !r.ok || r.pos != r.len { return false; };
+    out.ok = true;
+    out.items = items;
+    out.len = usize(count);
+    out.cap = usize(count);
+    return true;
+};
+
+bool cache_manifest_write(libAether::v0::alloc::Arena& a, c8* dir, CacheManifest& m) {
+    if dir == null || dir[0] == 0 { return false; };
+    text::TextBuf b;
+    text::tb_init(b);
+    cache_w_u8(a, b, u8('C'));
+    cache_w_u8(a, b, u8('P'));
+    cache_w_u8(a, b, u8('M'));
+    cache_w_u8(a, b, u8('1'));
+    cache_w_u32(a, b, CACHE_FORMAT_VERSION);
+    cache_w_u32(a, b, CACHE_COMPILER_VERSION);
+    cache_w_u64(a, b, u64(m.len));
+    usize i = 0;
+    while i < m.len {
+        CacheRecord rec = m.items[i];
+        cache_w_str(a, b, libAether::v0::str::from_cstr(rec.path));
+        cache_w_u64(a, b, rec.size);
+        cache_w_u64(a, b, rec.mtime);
+        cache_w_str(a, b, libAether::v0::str::from_cstr(rec.hash));
+        cache_w_str(a, b, libAether::v0::str::from_cstr(rec.iface));
+        cache_w_u64(a, b, u64(rec.dep_len));
+        usize di = 0;
+        while di < rec.dep_len {
+            cache_w_str(a, b, libAether::v0::str::from_cstr(rec.deps[di].path));
+            cache_w_str(a, b, libAether::v0::str::from_cstr(rec.deps[di].hash));
+            di = di + 1;
+        };
+        i = i + 1;
+    };
+    if b.data == null { return false; };
+    u64 sum = catpp_fnv64((u8*)b.data, u64(b.len));
+    cache_w_u64(a, b, sum);
+    if b.data == null { return false; };
+    return catpp_cache_write_file(dir, CACHE_MANIFEST_NAME, (u8*)b.data, u64(b.len)) == 0;
+};
+
+struct CacheSkipRange {
+        public:
+    u32 start;
+    u32 end;
+};
+
+// Conservative interface hash for one module. It hashes every token except the
+// bodies of ordinary functions (comptime functions keep their bodies, and
+// extension/trait methods keep their bodies too). Constants, globals, types,
+// attributes, macro/trait declarations and all function signatures are
+// included. If this hash changes anywhere, every module is dirty.
+void cache_interface_hash(Unit& u, libAether::v0::alloc::Arena& a, c8* out65) {
+    usize range_count = 0;
+    usize ni = 0;
+    while ni < u.unit.len {
+        ast::AstNode* n = &u.unit.nodes[ni];
+        if n->kind == ast::NodeKind::Function && !n->flags.is_comptime {
+            let under_ext = false;
+            u32 par = n->parent;
+            usize guard = 0;
+            while par != 0 && guard < 64 {
+                ast::AstNode* pn = ast::ast_get(u.unit, par);
+                if pn == null { break; };
+                if pn->kind == ast::NodeKind::Extension { under_ext = true; break; };
+                par = pn->parent;
+                guard = guard + 1;
+            };
+            if !under_ext {
+                u32 bc = n->first_child;
+                while bc != 0 {
+                    ast::AstNode* bn = ast::ast_get(u.unit, bc);
+                    if bn == null { break; };
+                    if bn->kind == ast::NodeKind::Block { range_count = range_count + 1; break; };
+                    bc = bn->next_sibling;
+                };
+            };
+        };
+        ni = ni + 1;
+    };
+    CacheSkipRange* ranges = null;
+    if range_count > 0 {
+        ranges = libAether::v0::alloc::arena_alloc_type<CacheSkipRange>(a, range_count);
+    };
+    usize ri = 0;
+    if ranges != null {
+        ni = 0;
+        while ni < u.unit.len {
+            ast::AstNode* n = &u.unit.nodes[ni];
+            if n->kind == ast::NodeKind::Function && !n->flags.is_comptime {
+                let under_ext = false;
+                u32 par = n->parent;
+                usize guard = 0;
+                while par != 0 && guard < 64 {
+                    ast::AstNode* pn = ast::ast_get(u.unit, par);
+                    if pn == null { break; };
+                    if pn->kind == ast::NodeKind::Extension { under_ext = true; break; };
+                    par = pn->parent;
+                    guard = guard + 1;
+                };
+                if !under_ext {
+                    u32 bc = n->first_child;
+                    while bc != 0 {
+                        ast::AstNode* bn = ast::ast_get(u.unit, bc);
+                        if bn == null { break; };
+                        if bn->kind == ast::NodeKind::Block && ri < range_count {
+                            ranges[ri].start = bn->span.start;
+                            ranges[ri].end = bn->span.end;
+                            ri = ri + 1;
+                            break;
+                        };
+                        bc = bn->next_sibling;
+                    };
+                };
+            };
+            ni = ni + 1;
+        };
+    };
+    text::TextBuf ib;
+    text::tb_init(ib);
+    usize ti = 0;
+    while ti < u.tokens.len {
+        token::Token t = u.tokens.items[ti];
+        let skip = false;
+        usize r = 0;
+        while r < ri {
+            if t.span.file == u.fid && t.span.start >= ranges[r].start && t.span.end <= ranges[r].end { skip = true; break; };
+            r = r + 1;
+        };
+        if !skip {
+            cache_w_u32(a, ib, u32(t.kind));
+            cache_w_u32(a, ib, u32(t.text.length));
+            if t.text.length > 0 && t.text.data != null { text::tb_append(a, ib, t.text.data, t.text.length); };
+        };
+        ti = ti + 1;
+    };
+    cachehash::hash_sv(text::tb_view(ib), out65);
+    out65[64] = 0;
+};
+
+// Direct @static_include edges, resolved to normalised paths and tagged with
+// the included unit's current content hash.
+CacheDep* cache_collect_unit_deps(Program& p, Unit& u, libAether::v0::alloc::Arena& a, usize& out_len) {
+    out_len = 0;
+    ast::AstNode* root = ast::ast_get(u.unit, 1);
+    if root == null { return null; };
+    usize count = 0;
+    u32 ch = root->first_child;
+    while ch != 0 {
+        ast::AstNode* attr = ast::ast_get(u.unit, ch);
+        if attr == null { break; };
+        u32 next = attr->next_sibling;
+        if attr->kind == ast::NodeKind::Attribute && text::sv_eq_cstr(attr->text, "static_include") {
+            u32 sc = attr->first_child;
+            while sc != 0 {
+                ast::AstNode* s = ast::ast_get(u.unit, sc);
+                if s == null { break; };
+                if s->kind == ast::NodeKind::StringLit && s->text2.length > 0 { count = count + 1; };
+                sc = s->next_sibling;
+            };
+        };
+        ch = next;
+    };
+    if count == 0 { return null; };
+    CacheDep* deps = libAether::v0::alloc::arena_alloc_type<CacheDep>(a, count);
+    if deps == null { return null; };
+    libAether::v0::str::StrView dir = dir_of(u.path);
+    usize di = 0;
+    ch = root->first_child;
+    while ch != 0 {
+        ast::AstNode* attr = ast::ast_get(u.unit, ch);
+        if attr == null { break; };
+        u32 next = attr->next_sibling;
+        if attr->kind == ast::NodeKind::Attribute && text::sv_eq_cstr(attr->text, "static_include") {
+            u32 sc = attr->first_child;
+            while sc != 0 {
+                ast::AstNode* s = ast::ast_get(u.unit, sc);
+                if s == null { break; };
+                if s->kind == ast::NodeKind::StringLit && s->text2.length > 0 && di < count {
+                    c8* joined = join_normalise(dir, s->text2, a);
+                    c8* dh = "";
+                    for (usize k = 0; k < p.units.len; k = k + 1) {
+                        if cache_cstr_eq(p.units.data[k].path, joined) && p.units.data[k].cache_hash != null {
+                            dh = p.units.data[k].cache_hash;
+                            break;
+                        };
+                    };
+                    deps[di].path = joined;
+                    deps[di].hash = dh;
+                    di = di + 1;
+                };
+                sc = s->next_sibling;
+            };
+        };
+        ch = next;
+    };
+    out_len = di;
+    return deps;
+};
+
+bool cache_deps_equal(CacheRecord& old, CacheDep* deps, usize len) {
+    if old.dep_len != len { return false; };
+    usize i = 0;
+    while i < len {
+        if !cache_cstr_eq(old.deps[i].path, deps[i].path) || !cache_cstr_eq(old.deps[i].hash, deps[i].hash) { return false; };
+        i = i + 1;
+    };
+    return true;
+};
+
+
+};

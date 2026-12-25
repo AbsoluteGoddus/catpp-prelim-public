@@ -1,0 +1,716 @@
+// Catpp v0 processing pass (implicit module `process`).
+//
+// Runs after parsing, before any generator or the interpreter. It is the
+// shared home for:
+//   - symbol collection across all loaded files,
+//   - name resolution (scope candidates, module privacy),
+//   - extension validation (require/provide/define, extend targets),
+//   - monomorphization of generics (added in a later step).
+//
+// Codes: E3001 unknown name, E3002 private item access, E4002 bad extension.
+//
+// The result is a `Program` symbol table. AetherC, the interpreter and the
+// future AetherLLVM backend will consume it instead of re-collecting symbols.
+
+// Catpp v0 process split: program.
+pub module process {
+    @static_root: true;
+
+pub enum ProcKind {
+    PKModule,
+    PKStruct,
+    PKEnum,
+    PKEnumStruct,
+    PKFunction,
+    PKExternFn,
+    PKGlobal,
+    PKExtension,
+    PKExtend,
+    PKField,
+    PKVariant,
+    PKTypeAlias
+};
+
+pub enum ProcSection {
+    PSPlain,
+    PSRequire,
+    PSProvide,
+    PSDefine,
+    PSCtor,
+    PSDtor
+};
+
+pub struct ProcFlags {
+        public:
+    bool is_pub;
+    bool is_comptime;
+    bool is_namespace;
+    bool is_lax;
+    bool is_extern_c;
+};
+
+pub ProcFlags proc_flags_empty() {
+    return ProcFlags {
+        .is_pub = false,
+        .is_comptime = false,
+        .is_namespace = false,
+        .is_lax = false,
+        .is_extern_c = false
+    };
+};
+
+pub ProcFlags proc_flags_from_node(ast::NodeFlags nf) {
+    return ProcFlags {
+        .is_pub = nf.is_pub,
+        .is_comptime = nf.is_comptime,
+        .is_namespace = false,
+        .is_lax = nf.is_lax,
+        .is_extern_c = nf.is_extern_c
+    };
+};
+
+pub ProcSection proc_section_from_code(u32 code) {
+    if code == 1 { return ProcSection::PSRequire; };
+    if code == 2 { return ProcSection::PSProvide; };
+    if code == 3 { return ProcSection::PSDefine; };
+    if code == 4 { return ProcSection::PSCtor; };
+    if code == 5 { return ProcSection::PSDtor; };
+    return ProcSection::PSPlain;
+};
+
+pub struct ProcSym {
+        public:
+    ProcKind kind;
+    libAether::v0::str::StrView name;
+    libAether::v0::str::StrView qname;
+    // Return type (functions), field type (fields), target text (extend).
+    libAether::v0::str::StrView type_text;
+    u32 unit;     // unit index (0 = main file)
+    u32 node;     // AST node id in that unit
+    u32 owner;    // index+1 of the owning sym (struct / extension / module) or 0
+    u32 params;   // parameter count for functions and extension methods
+    ProcSection section;
+    ProcFlags flags;
+};
+
+// One `extend Target by Extension;` binding found by analyze (used by the
+// shared monomorphization to inject extension methods into generic instances).
+pub struct ExtBind {
+        public:
+    u32 target_sym;
+    u32 ext_sym;
+    libAether::v0::str::StrView target_qname;
+    libAether::v0::str::StrView ext_qname;
+};
+
+// One level of a macro origin chain: the macro definition, the emit scope (or
+// the emit call for old-style macros) inside it, the call-site span shown in
+// diagnostics (for a nested call: inside the parent macro's emit scope), the
+// real call-site span used for lookup (`site`), the macro name and the parent
+// frame (1-based in the table, 0 = user code).
+pub struct GenFrame {
+        public:
+    source::Span macro;
+    source::Span emit;
+    source::Span call;
+    source::Span site;
+    libAether::v0::str::StrView name;
+    u32 parent;
+};
+
+u64 proc_hash_q(libAether::v0::str::StrView s) {
+    u64 h = u64(1469598103934665603);
+    usize i = 0;
+    while i < s.length {
+        h = h ^ u64(u8(s.data[i]));
+        h = h * u64(1099511628211);
+        i = i + 1;
+    };
+    return h;
+};
+
+pub class Program {
+        public:
+    ProcSym* syms;
+    usize len;
+    usize cap;
+    u32* sym_buckets;
+    usize sym_buckets_cap;
+    ExtBind* ext_binds;
+    usize ext_len;
+    usize ext_cap;
+    // Set once the comptime pass has run (comptime globals folded in the AST).
+    bool ct_done;
+    // Set once `typeof(...)` type texts have been resolved.
+    bool typeof_done;
+    // Macro origin frames (1-based indices live in AstNode.gen_frame).
+    GenFrame* gen_frames;
+    usize gen_frames_len;
+    usize gen_frames_cap;
+    // Cached APEX type-text pattern for this compilation.
+    typetext::Pattern type_pattern;
+    // Cached symbols of comptime type functions (return type `type`), built
+    // once for tc_find_type_fn.
+    u32* type_fn_syms;
+    usize type_fn_len;
+    usize type_fn_cap;
+    bool type_fn_ready;
+    // Symbol index keyed by name or qname, in symbol order. Built once after
+    // collection; any later push_sym marks it stale and lookups fall back to a
+    // linear scan.
+    u32* sym_key_buckets;
+    u32* sym_key_tails;
+    u32* sym_key_next;
+    usize sym_key_cap;
+    usize sym_key_len;
+    bool sym_key_ready;
+    // Release builds loosen overflow checks outside explicit `safe` blocks.
+    bool release;
+
+        public:
+    void sym_bucket_rehash(libAether::v0::alloc::Arena& a, usize new_cap) {
+        using this;
+        u32* b = libAether::v0::alloc::arena_alloc_type<u32>(a, new_cap);
+        if b == null { sym_buckets = null; sym_buckets_cap = 0; return; };
+        sym_buckets = b;
+        sym_buckets_cap = new_cap;
+        usize i = 0;
+        while i < len {
+            u64 h = proc_hash_q(syms[i].qname);
+            usize bi = usize(h & u64(new_cap - 1));
+            while b[bi] != 0 { bi = (bi + 1) & (new_cap - 1); };
+            b[bi] = u32(i + 1);
+            i = i + 1;
+        };
+    };
+
+    void sym_bucket_add(libAether::v0::alloc::Arena& a, usize idx) {
+        using this;
+        if sym_buckets_cap == 0 || len * 2 >= sym_buckets_cap {
+            usize c = 64;
+            while c < len * 2 { c = c * 2; };
+            sym_bucket_rehash(a, c);
+            return;
+        };
+        u64 h = proc_hash_q(syms[idx - 1].qname);
+        usize bi = usize(h & u64(sym_buckets_cap - 1));
+        while sym_buckets[bi] != 0 { bi = (bi + 1) & (sym_buckets_cap - 1); };
+        sym_buckets[bi] = u32(idx);
+    };
+
+    bool push_sym(libAether::v0::alloc::Arena& a, ProcSym s) {
+        using this;
+        ProcSym* p = syms;
+        usize l = len;
+        usize c = cap;
+        if !libAether::v0::vec::append<ProcSym>(a, &p, l, c, s, 64) { return false; };
+        syms = p;
+        len = l;
+        cap = c;
+        type_fn_ready = false;
+        type_fn_len = 0;
+        sym_key_ready = false;
+        sym_key_len = 0;
+        sym_bucket_add(a, len);
+        return true;
+    };
+
+    bool push_ext_bind(libAether::v0::alloc::Arena& a, ExtBind b) {
+        using this;
+        ExtBind* p = ext_binds;
+        usize l = ext_len;
+        usize c = ext_cap;
+        if !libAether::v0::vec::append<ExtBind>(a, &p, l, c, b, 16) { return false; };
+        ext_binds = p;
+        ext_len = l;
+        ext_cap = c;
+        return true;
+    };
+
+    u32 push_gen_frame(libAether::v0::alloc::Arena& a, GenFrame g) {
+        using this;
+        GenFrame* p = gen_frames;
+        usize l = gen_frames_len;
+        usize c = gen_frames_cap;
+        if !libAether::v0::vec::append<GenFrame>(a, &p, l, c, g, 8) { return 0; };
+        gen_frames = p;
+        gen_frames_len = l;
+        gen_frames_cap = c;
+        return u32(gen_frames_len);
+    };
+};
+
+// ---------------------------------------------------------------- small string helpers
+
+libAether::v0::str::StrView sv_lit(c8* s) {
+    return libAether::v0::str::from_cstr(s);
+};
+
+libAether::v0::str::StrView sv_empty() {
+    return libAether::v0::str::StrView { .data = "", .length = 0 };
+};
+
+libAether::v0::str::StrView sv_cat(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView x, libAether::v0::str::StrView y) {
+    text::TextBuf b;
+    text::tb_init(b);
+    text::tb_view_add(a, b, x);
+    text::tb_view_add(a, b, y);
+    return text::tb_view(b);
+};
+
+libAether::v0::str::StrView sv_cat3(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView x, libAether::v0::str::StrView y, libAether::v0::str::StrView z) {
+    text::TextBuf b;
+    text::tb_init(b);
+    text::tb_view_add(a, b, x);
+    text::tb_view_add(a, b, y);
+    text::tb_view_add(a, b, z);
+    return text::tb_view(b);
+};
+
+// Qualified name of `name` inside `scope` (scope may be empty).
+libAether::v0::str::StrView qualify(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView scope, libAether::v0::str::StrView name) {
+    if scope.length == 0 { return name; };
+    return sv_cat3(a, scope, sv_lit("::"), name);
+};
+
+// Module part of a qualified name (`a::b::c` -> `a::b`; `c` -> empty).
+libAether::v0::str::StrView module_of(libAether::v0::str::StrView q) {
+    i32 last = -1;
+    for (usize i = 0; i < q.length; i = i + 1) {
+        if u8(q.data[i]) == 58 {
+            if i + 1 < q.length && u8(q.data[i + 1]) == 58 { last = i32(i); };
+        };
+    };
+    if last < 0 { return sv_empty(); };
+    return libAether::v0::str::slice(q, 0, usize(last));
+};
+
+// Last segment of a qualified name.
+libAether::v0::str::StrView last_segment(libAether::v0::str::StrView q) {
+    i32 last = -1;
+    for (usize i = 0; i < q.length; i = i + 1) {
+        if u8(q.data[i]) == 58 { last = i32(i); };
+    };
+    if last < 0 { return q; };
+    return libAether::v0::str::slice(q, usize(last) + 1, q.length);
+};
+
+// `a::b::c` -> `a::b` (outer scope of a qualified name).
+libAether::v0::str::StrView outer_scope(libAether::v0::str::StrView q) {
+    i32 last = -1;
+    for (usize i = 0; i < q.length; i = i + 1) {
+        if u8(q.data[i]) == 58 { last = i32(i); };
+    };
+    if last < 0 { return sv_empty(); };
+    return libAether::v0::str::slice(q, 0, usize(last));
+};
+
+libAether::v0::str::StrView trim_scope(libAether::v0::str::StrView scope) {
+    // Drop the last `::` segment.
+    i32 last = -1;
+    for (usize i = 0; i < scope.length; i = i + 1) {
+        if u8(scope.data[i]) == 58 {
+            if i + 1 < scope.length && u8(scope.data[i + 1]) == 58 { last = i32(i); };
+        };
+    };
+    if last < 0 { return sv_empty(); };
+    return libAether::v0::str::slice(scope, 0, usize(last));
+};
+
+bool is_ident_char(u8 c) {
+    if c >= 48 && c <= 57 { return true; };
+    if c >= 65 && c <= 90 { return true; };
+    if c >= 97 && c <= 122 { return true; };
+    if c == 95 { return true; };
+    return false;
+};
+
+bool tf_plain_name(libAether::v0::str::StrView t) {
+    if t.length == 0 { return false; };
+    for (usize i = 0; i < t.length; i = i + 1) {
+        u8 c = u8(t.data[i]);
+        if !(is_ident_char(c) || c == 58) { return false; };
+    };
+    return true;
+};
+
+// True when the last non-space byte of type text equals `want`.
+bool tf_last_char_is(libAether::v0::str::StrView t, u8 want) {
+    usize b = t.length;
+    while b > 0 {
+        u8 c = u8(t.data[b - 1]);
+        if c == 32 || c == 9 || c == 10 || c == 13 { b = b - 1; } else { break; };
+    };
+    if b == 0 { return false; };
+    return u8(t.data[b - 1]) == want;
+};
+
+// Base type name of a type text: `const Point*` -> `Point`, `Box<u32>` -> `Box`.
+pub libAether::v0::str::StrView type_base(Program& prog, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView t) {
+    t = typetext::tt_strip_safe(t);
+    if tf_plain_name(t) && !text::sv_eq_cstr(t, "method") && !text::sv_eq_cstr(t, "typeof") { return t; };
+    typetext::TypeText tt;
+    if !typetext::parse(prog.type_pattern, a, t, tt) { return sv_empty(); };
+    if tt.is_method { return sv_lit("method"); };
+    return tt.path;
+};
+
+// True when `name` is one of the `;`-separated type parameter names in `gen`.
+bool gen_has(libAether::v0::str::StrView gen, libAether::v0::str::StrView name) {
+    if gen.length == 0 || name.length == 0 { return false; };
+    usize start = 0;
+    for (usize i = 0; i <= gen.length; i = i + 1) {
+        if i == gen.length || u8(gen.data[i]) == 59 {
+            if libAether::v0::str::eq(libAether::v0::str::slice(gen, start, i), name) { return true; };
+            start = i + 1;
+        };
+    };
+    return false;
+};
+
+// Collects type parameter names from a generic text like `<T: type, A: type>`.
+libAether::v0::str::StrView add_gen_names(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView gen, libAether::v0::str::StrView generic_text) {
+    text::TextBuf b;
+    text::tb_init(b);
+    text::tb_view_add(a, b, gen);
+    // Scan identifier runs followed by `:` inside the angle text.
+    usize i = 0;
+    while i < generic_text.length {
+        u8 c = u8(generic_text.data[i]);
+        if c == 60 || c == 44 || c == 32 || c == 9 { i = i + 1; continue; };
+        if is_ident_char(c) {
+            usize s = i;
+            while i < generic_text.length && is_ident_char(u8(generic_text.data[i])) { i = i + 1; };
+            usize j = i;
+            while j < generic_text.length && (u8(generic_text.data[j]) == 32 || u8(generic_text.data[j]) == 9) { j = j + 1; };
+            if j < generic_text.length && u8(generic_text.data[j]) == 58 {
+                text::tb_view_add(a, b, libAether::v0::str::slice(generic_text, s, i));
+                text::tb_putc(a, b, ';');
+            };
+        } else {
+            i = i + 1;
+        };
+    };
+    return text::tb_view(b);
+};
+
+bool is_builtin_type(libAether::v0::str::StrView t) {
+    usize n = t.length;
+    if n == 0 { return false; };
+    u8 c = u8(t.data[0]);
+    if n == 2 {
+        if c == 117 || c == 105 || c == 99 { return u8(t.data[1]) == 56; };
+        return false;
+    };
+    if n == 3 {
+        if c == 117 { if text::sv_eq_cstr(t, "u16") || text::sv_eq_cstr(t, "u32") || text::sv_eq_cstr(t, "u64") { return true; } }
+        else if c == 105 { if text::sv_eq_cstr(t, "i16") || text::sv_eq_cstr(t, "i32") || text::sv_eq_cstr(t, "i64") { return true; } }
+        else if c == 102 { if text::sv_eq_cstr(t, "f32") || text::sv_eq_cstr(t, "f64") { return true; } }
+        else if c == 99 { if text::sv_eq_cstr(t, "c32") { return true; } }
+        else if c == 115 { if text::sv_eq_cstr(t, "str") { return true; } };
+        return false;
+    };
+    if n == 4 {
+        if c == 98 { return text::sv_eq_cstr(t, "bool"); };
+        if c == 118 { return text::sv_eq_cstr(t, "void"); };
+        if c == 99 { return text::sv_eq_cstr(t, "char"); };
+        if c == 116 { return text::sv_eq_cstr(t, "this"); };
+        return false;
+    };
+    if n == 5 {
+        if c == 117 { return text::sv_eq_cstr(t, "usize"); };
+        if c == 105 { return text::sv_eq_cstr(t, "isize"); };
+        return false;
+    };
+    if n == 7 { return c == 80 && text::sv_eq_cstr(t, "Pattern"); };
+    if n == 8 { return c == 65 && text::sv_eq_cstr(t, "ApexSlot"); };
+    if n == 9 {
+        if c == 84 { return text::sv_eq_cstr(t, "TokenList"); };
+        if c == 65 { return text::sv_eq_cstr(t, "ApexMatch"); };
+        return false;
+    };
+    if n == 10 {
+        if c == 69 { return text::sv_eq_cstr(t, "ExecResult"); };
+        if c == 65 { return text::sv_eq_cstr(t, "ApexResult"); };
+        return false;
+    };
+    if n == 14 { return c == 65 && text::sv_eq_cstr(t, "ApexCacheStats"); };
+    return false;
+};
+
+// ---------------------------------------------------------------- entry signature
+
+// True when a type text is exactly `i32`.
+pub bool main_type_is_i32(Program& prog, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView t) {
+    typetext::TypeText tt;
+    if !typetext::parse(prog.type_pattern, a, t, tt) { return false; };
+    if tt.is_method || tt.is_typeof || tt.is_tuple || tt.is_callable || tt.has_generic { return false; };
+    if tt.is_const || tt.is_ptr || tt.is_ref || tt.ptr_count != 0 || tt.ref_count != 0 { return false; };
+    if tt.array_suffix_count != 0 || tt.has_array_index || tt.has_pack { return false; };
+    return text::sv_eq_cstr(tt.path, "i32");
+};
+
+// True when a type text is `str[]` (equivalently `const c8[][]`).
+pub bool main_param_is_str_array(Program& prog, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView t) {
+    typetext::TypeText tt;
+    if !typetext::parse(prog.type_pattern, a, t, tt) { return false; };
+    if tt.is_method || tt.is_typeof || tt.is_tuple || tt.is_callable || tt.has_generic { return false; };
+    if tt.is_ptr || tt.is_ref || tt.ptr_count != 0 || tt.ref_count != 0 || tt.has_array_index || tt.has_pack { return false; };
+    if text::sv_eq_cstr(tt.path, "str") { return tt.array_suffix_count == 1; };
+    if text::sv_eq_cstr(tt.path, "c8") { return tt.is_const && tt.array_suffix_count == 2; };
+    return false;
+};
+
+// True when a type text is `i32`.
+pub bool main_param_is_i32(Program& prog, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView t) {
+    return main_type_is_i32(prog, a, t);
+};
+
+// True when a type text is `c8**` (the argv parameter).
+pub bool main_param_is_argv(Program& prog, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView t) {
+    typetext::TypeText tt;
+    if !typetext::parse(prog.type_pattern, a, t, tt) { return false; };
+    if tt.is_method || tt.is_typeof || tt.is_tuple || tt.is_callable || tt.has_generic { return false; };
+    if tt.is_const || tt.ref_count != 0 || tt.has_array_index || tt.has_pack { return false; };
+    if tt.array_suffix_count != 0 || tt.ptr_count != 2 { return false; };
+    return text::sv_eq_cstr(tt.path, "c8");
+};
+
+// ---------------------------------------------------------------- symbol table
+
+void prog_init(Program& p) {
+    p.syms = null;
+    p.len = 0;
+    p.cap = 0;
+    p.sym_buckets = null;
+    p.sym_buckets_cap = 0;
+    p.ext_binds = null;
+    p.ext_len = 0;
+    p.ext_cap = 0;
+    p.ct_done = false;
+    p.typeof_done = false;
+    p.gen_frames = null;
+    p.gen_frames_len = 0;
+    p.gen_frames_cap = 0;
+    p.type_fn_syms = null;
+    p.type_fn_len = 0;
+    p.type_fn_cap = 0;
+    p.type_fn_ready = false;
+    p.sym_key_buckets = null;
+    p.sym_key_tails = null;
+    p.sym_key_next = null;
+    p.sym_key_cap = 0;
+    p.sym_key_len = 0;
+    p.sym_key_ready = false;
+    p.release = false;
+    p.type_pattern.init();
+};
+
+// ---------------------------------------------------------------- macro origin frames
+
+bool gen_span_eq(source::Span x, source::Span y) {
+    return x.file == y.file && x.start == y.start && x.end == y.end;
+};
+
+// Adds one origin frame and returns its 1-based index (0 on failure).
+pub u32 gen_frame_add(Program& prog, libAether::v0::alloc::Arena& a, source::Span macro, source::Span emit_scope, source::Span call, source::Span site, libAether::v0::str::StrView name, u32 parent) {
+    GenFrame gf = GenFrame { .macro = macro, .emit = emit_scope, .call = call, .site = site, .name = name, .parent = parent };
+    return prog.push_gen_frame(a, gf);
+};
+
+pub GenFrame* gen_frame_at(Program& prog, u32 idx) {
+    if idx == 0 || usize(idx) > prog.gen_frames_len { return null; };
+    return &prog.gen_frames[usize(idx - 1)];
+};
+
+// True when the frame chain starting at `idx` contains a frame for `macro`.
+pub bool gen_frame_in_chain(Program& prog, u32 idx, source::Span macro) {
+    u32 cur = idx;
+    u32 guard = 0;
+    while cur != 0 && guard < 64 {
+        GenFrame* f = gen_frame_at(prog, cur);
+        if f == null { return false; };
+        if gen_span_eq(f->macro, macro) { return true; };
+        cur = f->parent;
+        guard = guard + 1;
+    };
+    return false;
+};
+
+// Innermost frame whose generated-node call site is `site`, or 0.
+pub u32 gen_frame_find_site(Program& prog, source::Span site) {
+    u32 hit = 0;
+    for (usize i = 0; i < prog.gen_frames_len; i = i + 1) {
+        if gen_span_eq(prog.gen_frames[i].site, site) { hit = u32(i + 1); };
+    };
+    return hit;
+};
+
+// Number of frames in the origin chain of `idx`.
+pub usize gen_frame_count(Program& prog, u32 idx) {
+    if idx == 0 || usize(idx) > prog.gen_frames_len { return 0; };
+    usize n = 0;
+    u32 cur = idx;
+    while cur != 0 && n < 64 {
+        GenFrame* f = gen_frame_at(prog, cur);
+        if f == null { break; };
+        n = n + 1;
+        cur = f->parent;
+    };
+    return n;
+};
+
+// Fills `out` with the origin chain of `idx` (innermost first).
+pub void gen_frame_fill(Program& prog, u32 idx, diag::OriginFrame* out) {
+    if out == null { return; };
+    u32 cur = idx;
+    usize i = 0;
+    while cur != 0 && i < 64 {
+        GenFrame* f = gen_frame_at(prog, cur);
+        if f == null { break; };
+        out[i] = diag::OriginFrame { .macro = f->macro, .emit = f->emit, .call = f->call, .name = f->name };
+        i = i + 1;
+        cur = f->parent;
+    };
+};
+
+// Attaches the frame chain of `idx` to diagnostic `diag_idx` (0-based).
+pub void gen_diag_attach(Program& prog, libAether::v0::alloc::Arena& a, diag::DiagList& diags, usize diag_idx, u32 idx) {
+    usize n = gen_frame_count(prog, idx);
+    if n == 0 { return; };
+    diag::OriginFrame* arr = libAether::v0::alloc::arena_alloc_type<diag::OriginFrame>(a, n);
+    if arr == null { return; };
+    gen_frame_fill(prog, idx, arr);
+    diag::diag_set_origin_list(diags, diag_idx, arr, n);
+};
+
+// Attaches a one-frame chain for an expansion attempt that failed before a
+// frame was recorded (parse error, recursion, misplaced call), followed by the
+// parent frames of `parent`.
+pub void gen_diag_synth(Program& prog, libAether::v0::alloc::Arena& a, diag::DiagList& diags, usize diag_idx, source::Span macro, source::Span emit_scope, source::Span call, libAether::v0::str::StrView name, u32 parent) {
+    usize pn = gen_frame_count(prog, parent);
+    if pn > 63 { pn = 63; };
+    usize total = pn + 1;
+    diag::OriginFrame* arr = libAether::v0::alloc::arena_alloc_type<diag::OriginFrame>(a, total);
+    if arr == null { return; };
+    arr[0] = diag::OriginFrame { .macro = macro, .emit = emit_scope, .call = call, .name = name };
+    u32 cur = parent;
+    usize i = 1;
+    while cur != 0 && i < total {
+        GenFrame* f = gen_frame_at(prog, cur);
+        if f == null { break; };
+        arr[i] = diag::OriginFrame { .macro = f->macro, .emit = f->emit, .call = f->call, .name = f->name };
+        i = i + 1;
+        cur = f->parent;
+    };
+    diag::diag_set_origin_list(diags, diag_idx, arr, total);
+};
+
+// Clears the symbol and extension tables of a Program (for callers that build
+// a Program value by hand, for example single-unit wrappers).
+pub void prog_reset(Program& p) {
+    prog_init(p);
+};
+
+pub void prog_bind_ext(Program& p, libAether::v0::alloc::Arena& a, u32 target_sym, u32 ext_sym, libAether::v0::str::StrView target_qname, libAether::v0::str::StrView ext_qname) {
+    for (usize i = 0; i < p.ext_len; i = i + 1) {
+        if p.ext_binds[i].target_sym == target_sym && p.ext_binds[i].ext_sym == ext_sym { return; };
+    };
+    ExtBind rec = ExtBind { .target_sym = target_sym, .ext_sym = ext_sym, .target_qname = target_qname, .ext_qname = ext_qname };
+    p.push_ext_bind(a, rec);
+};
+
+void prog_add(Program& p, libAether::v0::alloc::Arena& a, ProcSym s) {
+    p.push_sym(a, s);
+};
+
+void sym_index_add_node(u32* heads, u32* tails, u32* next, usize cap, libAether::v0::str::StrView key, u32 node) {
+    usize b = usize(proc_hash_q(key) & u64(cap - 1));
+    if heads[b] == 0 { heads[b] = node; }
+    else { next[usize(tails[b] - 1)] = node; };
+    tails[b] = node;
+};
+
+// Chain nodes: symbol i (1-based) has a name node `2*(i-1)+1` and an optional
+// qname node `2*(i-1)+2`. Separate nodes let a symbol sit in both indexes with
+// independent next links.
+u32 sym_node_idx(u32 node) {
+    if node == 0 { return 0; };
+    return u32((usize(node) - 1) / 2 + 1);
+};
+
+// Builds the name/qname lookup chains for the current symbol table. Each
+// symbol is added under its name and, when different, under its qname; chains
+// keep symbol order. Returns silently when allocation fails (callers fall back
+// to linear scans).
+void sym_index_build(Program& prog, libAether::v0::alloc::Arena& a) {
+    prog.sym_key_ready = false;
+    prog.sym_key_len = 0;
+    if prog.len == 0 { return; };
+    usize cap = 64;
+    while cap < prog.len * 4 { cap = cap * 2; };
+    u32* heads = libAether::v0::alloc::arena_alloc_type<u32>(a, cap);
+    u32* tails = libAether::v0::alloc::arena_alloc_type<u32>(a, cap);
+    u32* next = libAether::v0::alloc::arena_alloc_type<u32>(a, prog.len * 2);
+    if heads == null || tails == null || next == null { return; };
+    usize i = 0;
+    while i < cap {
+        heads[i] = 0;
+        tails[i] = 0;
+        i = i + 1;
+    };
+    i = 0;
+    while i < prog.len * 2 {
+        next[i] = 0;
+        i = i + 1;
+    };
+    i = 0;
+    while i < prog.len {
+        ProcSym s = prog.syms[i];
+        u32 name_node = u32(i * 2 + 1);
+        sym_index_add_node(heads, tails, next, cap, s.name, name_node);
+        if !libAether::v0::str::eq(s.qname, s.name) {
+            u32 qname_node = u32(i * 2 + 2);
+            sym_index_add_node(heads, tails, next, cap, s.qname, qname_node);
+        };
+        i = i + 1;
+    };
+    prog.sym_key_buckets = heads;
+    prog.sym_key_tails = tails;
+    prog.sym_key_next = next;
+    prog.sym_key_cap = cap;
+    prog.sym_key_len = prog.len;
+    prog.sym_key_ready = true;
+};
+
+u32 sym_bucket_head(Program& prog, libAether::v0::str::StrView key) {
+    if !prog.sym_key_ready { return 0; };
+    usize b = usize(proc_hash_q(key) & u64(prog.sym_key_cap - 1));
+    return prog.sym_key_buckets[b];
+};
+
+u32 sym_next_in_bucket(Program& prog, u32 node) {
+    if node == 0 || usize(node) > prog.sym_key_len * 2 { return 0; };
+    return prog.sym_key_next[usize(node - 1)];
+};
+
+u32 child_count_kind(ast::AstUnit& u, u32 node, ast::NodeKind want) {
+    u32 n = 0;
+    ast::AstNode* pn = ast::ast_get(u, node);
+    if pn == null { return 0; };
+    u32 c = pn->first_child;
+    while c != 0 {
+        ast::AstNode* cn = ast::ast_get(u, c);
+        if cn == null { break; };
+        if cn->kind == want { n = n + 1; };
+        c = cn->next_sibling;
+    };
+    return n;
+};
+
+u32 sym_index(Program& prog, usize zero_based) {
+    return u32(zero_based + 1);
+};
+
+
+};

@@ -1,0 +1,1275 @@
+// APEX matcher: bindings, continuations, memoization and axioms.
+pub module libAether {
+    @static_root: true;
+
+    pub module v0 {
+        pub module apex {
+            // ---------------------------------------------------------------- matcher
+            pub struct Binding {
+                public:
+                libAether::v0::str::StrView name;
+                ApexValue value;
+                libAether::v0::str::StrView raw;
+                usize ustart;
+                usize uend;
+                Binding* next;
+            };
+
+            pub Binding* env_find(Binding* b, libAether::v0::str::StrView name) {
+                Binding* cur = b;
+                while cur != null {
+                    if libAether::v0::str::eq(cur->name, name) { return cur; };
+                    cur = cur->next;
+                };
+                return null;
+            };
+
+            // One cached outcome of a memoized named definition at a fixed
+            // input position and slot environment.
+            pub struct MatchOutcome {
+                public:
+                usize end;
+                Binding* env;
+            };
+
+            pub struct MemoEntry {
+                public:
+                ApexNode* node;
+                usize pos;
+                Binding* env;
+                bool done;
+                bool active;
+                MatchOutcome* items;
+                usize len;
+                usize cap;
+                MemoEntry* next;
+            };
+
+            // One token or AST node for unit-domain matching. Positions in a
+            // unit-domain match are unit indices. `text`, `alt` and `detail` are
+            // compared by literals, `label` names the primitive (ident, int,
+            // binary, ...), and flags classify a unit: bit 1 token, bit 2 AST node,
+            // bit 4 punct. For declarations `detail` holds the type text
+            // (field/param type, function return type).
+            pub struct Unit {
+                public:
+                libAether::v0::str::StrView text;
+                libAether::v0::str::StrView alt;
+                libAether::v0::str::StrView label;
+                libAether::v0::str::StrView raw;
+                libAether::v0::str::StrView detail;
+                u32 flags;
+                u32 node_id;
+                u32 byte_start;
+                u32 byte_end;
+            };
+
+            pub struct MatchCtx {
+                public:
+                ApexContext ctx;
+                libAether::v0::str::StrView input;
+                Binding* env;
+                usize steps;
+                usize max_steps;
+                usize progress;
+                Binding* best_env;
+                bool units_mode;
+                Unit* units;
+                usize units_len;
+                MemoEntry* memo;
+                MemoEntry* collector;
+                usize memo_hits;
+                usize memo_misses;
+                usize memo_entries;
+                usize cycle_events;
+                u32 depth;
+                u32 max_depth;
+            };
+
+            pub void match_ctx_init(MatchCtx& m, ApexContext& ctx, libAether::v0::str::StrView input) {
+                m.ctx = ctx;
+                m.input = input;
+                m.env = null;
+                m.steps = 0;
+                m.max_steps = 2000000;
+                m.progress = 0;
+                m.best_env = null;
+                m.units_mode = false;
+                m.units = null;
+                m.units_len = 0;
+                m.memo = null;
+                m.collector = null;
+                m.memo_hits = 0;
+                m.memo_misses = 0;
+                m.memo_entries = 0;
+                m.cycle_events = 0;
+                m.depth = 0;
+                m.max_depth = 512;
+            };
+
+            pub void match_ctx_init_units(MatchCtx& m, ApexContext& ctx, Unit* units, usize unit_count) {
+                match_ctx_init(m, ctx, libAether::v0::str::StrView { .data = "", .length = 0 });
+                m.units_mode = true;
+                m.units = units;
+                m.units_len = unit_count;
+            };
+
+            pub usize in_len(MatchCtx& m) {
+                if m.units_mode { return m.units_len; };
+                return m.input.length;
+            };
+
+            // Matched text for a span: a byte slice for text input, or unit raw
+            // text joined by single spaces for token/AST input.
+            pub libAether::v0::str::StrView in_slice(libAether::v0::alloc::Arena& a, MatchCtx& m, usize start, usize end) {
+                if !m.units_mode { return libAether::v0::str::slice(m.input, start, end); };
+                if start >= end { return libAether::v0::str::StrView { .data = "", .length = 0 }; };
+                Buf b;
+                buf_init(b);
+                usize i = start;
+                while i < end && i < m.units_len {
+                    Unit u = m.units[i];
+                    if i > start { buf_putc(a, b, 32); };
+                    libAether::v0::str::StrView part = u.raw;
+                    if part.length == 0 { part = u.text; };
+                    if part.length == 0 { part = u.label; };
+                    buf_add(a, b, part);
+                    i = i + 1;
+                };
+                return buf_view(b);
+            };
+
+            pub bool match_unit_literal(MatchCtx& m, libAether::v0::str::StrView want, usize pos) {
+                if pos >= m.units_len { return false; };
+                Unit u = m.units[pos];
+                if libAether::v0::str::eq(u.text, want) { return true; };
+                if u.alt.length > 0 && libAether::v0::str::eq(u.alt, want) { return true; };
+                if u.detail.length > 0 && libAether::v0::str::eq(u.detail, want) { return true; };
+                return false;
+            };
+
+            pub bool units_same(Unit a, Unit b) {
+                if !libAether::v0::str::eq(a.label, b.label) { return false; };
+                if a.text.length > 0 || b.text.length > 0 { return libAether::v0::str::eq(a.text, b.text); };
+                return libAether::v0::str::eq(a.alt, b.alt);
+            };
+
+            pub bool match_unit_axiom(Unit u, u32 axiom, usize pos, ApexValue& out) {
+                libAether::v0::str::StrView raw = u.raw;
+                if raw.length == 0 { raw = u.text; };
+                if raw.length == 0 { raw = u.label; };
+                if axiom == Axiom::Char {
+                    bool okc = libAether::v0::str::eq(u.label, libAether::v0::str::from_cstr("char"));
+                    if libAether::v0::str::eq(u.label, libAether::v0::str::from_cstr("char_lit")) { okc = true; };
+                    if !okc { return false; };
+                    out = val_char(raw, pos, pos + 1);
+                    return true;
+                };
+                if axiom == Axiom::Bool {
+                    bool is_bool_label = libAether::v0::str::eq(u.label, libAether::v0::str::from_cstr("ident"));
+                    if libAether::v0::str::eq(u.label, libAether::v0::str::from_cstr("bool_lit")) { is_bool_label = true; };
+                    if !is_bool_label { return false; };
+                    if libAether::v0::str::eq(u.text, libAether::v0::str::from_cstr("true")) { out = val_bool(true, pos, pos + 1); return true; };
+                    if libAether::v0::str::eq(u.text, libAether::v0::str::from_cstr("false")) { out = val_bool(false, pos, pos + 1); return true; };
+                    return false;
+                };
+                if axiom == Axiom::String {
+                    bool oks = libAether::v0::str::eq(u.label, libAether::v0::str::from_cstr("string"));
+                    if libAether::v0::str::eq(u.label, libAether::v0::str::from_cstr("string_lit")) { oks = true; };
+                    if !oks { return false; };
+                    out = val_string(raw, pos, pos + 1);
+                    return true;
+                };
+                if axiom == Axiom::Float {
+                    bool okf = libAether::v0::str::eq(u.label, libAether::v0::str::from_cstr("float"));
+                    if libAether::v0::str::eq(u.label, libAether::v0::str::from_cstr("float_lit")) { okf = true; };
+                    if !okf { return false; };
+                    f64 fv = 0.0;
+                    usize e = 0;
+                    if !parse_float_prefix(raw, 0, fv, e) || e != raw.length { return false; };
+                    out = val_float(fv, pos, pos + 1);
+                    return true;
+                };
+                bool oki = libAether::v0::str::eq(u.label, libAether::v0::str::from_cstr("int"));
+                if libAether::v0::str::eq(u.label, libAether::v0::str::from_cstr("int_lit")) { oki = true; };
+                if !oki { return false; };
+                bool is_signed = axiom == Axiom::I8 || axiom == Axiom::I16 || axiom == Axiom::I32 || axiom == Axiom::I64 || axiom == Axiom::IMax;
+                bool is_unsigned = axiom == Axiom::U8 || axiom == Axiom::U16 || axiom == Axiom::U32 || axiom == Axiom::U64 || axiom == Axiom::UMax || axiom == Axiom::Int;
+                if !is_unsigned && !is_signed { return false; };
+                if axiom == Axiom::Int {
+                    bool neg = false;
+                    u64 mag = 0;
+                    usize e = 0;
+                    if !parse_s64_prefix(raw, 0, neg, mag, e) || e != raw.length { return false; };
+                    if mag > u64(9223372036854775807) { return false; };
+                    if neg { out = val_int(i64(0) - i64(mag), pos, pos + 1); } else { out = val_int(i64(mag), pos, pos + 1); };
+                    return true;
+                };
+                if is_unsigned {
+                    u64 val = 0;
+                    usize e = 0;
+                    if !parse_u64_prefix(raw, 0, val, e) || e != raw.length { return false; };
+                    if axiom == Axiom::U8 && val > u64(255) { return false; };
+                    if axiom == Axiom::U16 && val > u64(65535) { return false; };
+                    if axiom == Axiom::U32 && val > u64(4294967295) { return false; };
+                    out = val_int(i64(val), pos, pos + 1);
+                    return true;
+                };
+                bool neg = false;
+                u64 mag = 0;
+                usize e = 0;
+                if !parse_s64_prefix(raw, 0, neg, mag, e) || e != raw.length { return false; };
+                u64 lim = u64(9223372036854775807);
+                if axiom == Axiom::I8 { lim = u64(127); };
+                if axiom == Axiom::I16 { lim = u64(32767); };
+                if axiom == Axiom::I32 { lim = u64(2147483647); };
+                if mag > lim { return false; };
+                i64 sv = i64(mag);
+                if neg { sv = i64(0) - sv; };
+                out = val_int(sv, pos, pos + 1);
+                return true;
+            };
+
+            pub bool match_unit_prim(MatchCtx& m, libAether::v0::str::StrView name, usize pos, usize& end) {
+                if libAether::v0::str::eq(name, libAether::v0::str::from_cstr("eof")) {
+                    if pos == m.units_len { end = pos; return true; };
+                    return false;
+                };
+                if libAether::v0::str::eq(name, libAether::v0::str::from_cstr("bof")) {
+                    if pos == 0 { end = pos; return true; };
+                    return false;
+                };
+                if pos >= m.units_len { return false; };
+                Unit u = m.units[pos];
+                if libAether::v0::str::eq(name, libAether::v0::str::from_cstr("token")) {
+                    if (u.flags & 1) != 0 { end = pos + 1; return true; };
+                    return false;
+                };
+                if libAether::v0::str::eq(name, libAether::v0::str::from_cstr("node")) {
+                    if (u.flags & 2) != 0 { end = pos + 1; return true; };
+                    return false;
+                };
+                if libAether::v0::str::eq(name, libAether::v0::str::from_cstr("punct")) {
+                    if (u.flags & 4) != 0 { end = pos + 1; return true; };
+                    return false;
+                };
+                if libAether::v0::str::eq(name, libAether::v0::str::from_cstr("detail")) {
+                    if u.detail.length > 0 { end = pos + 1; return true; };
+                    return false;
+                };
+                if libAether::v0::str::eq(u.label, name) { end = pos + 1; return true; };
+                return false;
+            };
+
+            pub bool match_named_prim(libAether::v0::alloc::Arena& a, MatchCtx& m, libAether::v0::str::StrView name, usize pos, Span sp, usize& end) {
+                if m.units_mode { return match_unit_prim(m, name, pos, end); };
+                PrimBinding* pb = ctx_find_prim(m.ctx, name);
+                if pb == null { return false; };
+                PrimBinding b = *pb;
+                i64 got = b.fn(&a, m.input, pos, sp, b.user);
+                if got < 0 { return false; };
+                usize n = usize(got);
+                if pos + n > m.input.length { n = m.input.length - pos; };
+                end = pos + n;
+                return true;
+            };
+
+            pub void note_progress(MatchCtx& m, usize pos) {
+                if pos > m.progress {
+                    m.progress = pos;
+                    m.best_env = m.env;
+                };
+            };
+
+            pub void note_progress_equal(MatchCtx& m, usize pos) {
+                if pos > m.progress {
+                    m.progress = pos;
+                    m.best_env = m.env;
+                } else if pos == m.progress {
+                    m.best_env = m.env;
+                };
+            };
+
+            pub enum ContKind {
+                Seq,
+                Repeat,
+                Until,
+                ConjLeft,
+                ConjRight,
+                BindSlot,
+                WhereCheck,
+                Collect
+            };
+
+            pub struct Cont {
+                public:
+                ContKind kind;
+                ApexNode** kids;
+                usize i;
+                usize n;
+                Cont* next;
+                ApexNode* node;
+                usize count;
+                usize start;
+                usize expected;
+            };
+
+            pub Cont cont_new(ContKind kind) {
+                return Cont {
+                    .kind = kind,
+                    .kids = null,
+                    .i = 0,
+                    .n = 0,
+                    .next = null,
+                    .node = null,
+                    .count = 0,
+                    .start = 0,
+                    .expected = 0
+                };
+            };
+
+            pub Cont cont_seq(ApexNode** kids, usize i, usize n, Cont* next) {
+                Cont c = cont_new(ContKind::Seq);
+                c.kids = kids;
+                c.i = i;
+                c.n = n;
+                c.next = next;
+                return c;
+            };
+
+            pub Cont cont_repeat(ApexNode* node, usize count, usize start, Cont* next) {
+                Cont c = cont_new(ContKind::Repeat);
+                c.node = node;
+                c.count = count;
+                c.start = start;
+                c.next = next;
+                return c;
+            };
+
+            pub Cont cont_until(ApexNode* node, Cont* next) {
+                Cont c = cont_new(ContKind::Until);
+                c.node = node;
+                c.next = next;
+                return c;
+            };
+
+            pub Cont cont_conj_left(ApexNode* node, usize start, Cont* next) {
+                Cont c = cont_new(ContKind::ConjLeft);
+                c.node = node;
+                c.start = start;
+                c.next = next;
+                return c;
+            };
+
+            pub Cont cont_conj_right(usize expected, Cont* next) {
+                Cont c = cont_new(ContKind::ConjRight);
+                c.expected = expected;
+                c.next = next;
+                return c;
+            };
+
+            pub Cont cont_bind_slot(ApexNode* node, usize start, Cont* next) {
+                Cont c = cont_new(ContKind::BindSlot);
+                c.node = node;
+                c.start = start;
+                c.next = next;
+                return c;
+            };
+
+            pub Cont cont_where(ApexNode* node, usize start, Cont* next) {
+                Cont c = cont_new(ContKind::WhereCheck);
+                c.node = node;
+                c.start = start;
+                c.next = next;
+                return c;
+            };
+
+            pub libAether::v0::str::StrView axiom_name(u32 id) {
+                if id == Axiom::Char { return libAether::v0::str::from_cstr("char"); };
+                if id == Axiom::Bool { return libAether::v0::str::from_cstr("bool"); };
+                if id == Axiom::U8 { return libAether::v0::str::from_cstr("u8"); };
+                if id == Axiom::U16 { return libAether::v0::str::from_cstr("u16"); };
+                if id == Axiom::U32 { return libAether::v0::str::from_cstr("u32"); };
+                if id == Axiom::U64 { return libAether::v0::str::from_cstr("u64"); };
+                if id == Axiom::UMax { return libAether::v0::str::from_cstr("umax"); };
+                if id == Axiom::I8 { return libAether::v0::str::from_cstr("i8"); };
+                if id == Axiom::I16 { return libAether::v0::str::from_cstr("i16"); };
+                if id == Axiom::I32 { return libAether::v0::str::from_cstr("i32"); };
+                if id == Axiom::I64 { return libAether::v0::str::from_cstr("i64"); };
+                if id == Axiom::IMax { return libAether::v0::str::from_cstr("imax"); };
+                if id == Axiom::Float { return libAether::v0::str::from_cstr("float"); };
+                if id == Axiom::String { return libAether::v0::str::from_cstr("string"); };
+                if id == Axiom::Int { return libAether::v0::str::from_cstr("int"); };
+                return libAether::v0::str::from_cstr("");
+            };
+
+            pub usize cp_len_at(libAether::v0::str::StrView input, usize pos) {
+                if pos >= input.length { return 0; };
+                u8 c = u8(input.data[pos]);
+                if c < 128 { return 1; };
+                if (c & 224) == 192 && pos + 1 < input.length { return 2; };
+                if (c & 240) == 224 && pos + 2 < input.length { return 3; };
+                if (c & 248) == 240 && pos + 3 < input.length { return 4; };
+                return 1;
+            };
+
+            pub bool match_prefix(libAether::v0::str::StrView text, libAether::v0::str::StrView input, usize pos) {
+                if pos + text.length > input.length { return false; };
+                usize i = 0;
+                while i < text.length {
+                    if u8(input.data[pos + i]) != u8(text.data[i]) { return false; };
+                    i = i + 1;
+                };
+                return true;
+            };
+
+            pub bool parse_u64_prefix(libAether::v0::str::StrView input, usize pos, u64& val, usize& end) {
+                if pos >= input.length || !apex_digit(u8(input.data[pos])) { return false; };
+                u64 v = 0;
+                usize i = pos;
+                while i < input.length && apex_digit(u8(input.data[i])) {
+                    u64 d = u64(u8(input.data[i]) - 48);
+                    if v > u64(1844674407370955161) { return false; };
+                    if v == u64(1844674407370955161) && d > u64(5) { return false; };
+                    v = v * 10 + d;
+                    i = i + 1;
+                };
+                val = v;
+                end = i;
+                return true;
+            };
+
+            pub bool parse_s64_prefix(libAether::v0::str::StrView input, usize pos, bool& neg, u64& mag, usize& end) {
+                usize i = pos;
+                neg = false;
+                if i < input.length && u8(input.data[i]) == 45 {
+                    neg = true;
+                    i = i + 1;
+                };
+                if i >= input.length || !apex_digit(u8(input.data[i])) { return false; };
+                u64 v = 0;
+                while i < input.length && apex_digit(u8(input.data[i])) {
+                    u64 d = u64(u8(input.data[i]) - 48);
+                    if v > u64(922337203685477580) { return false; };
+                    if v == u64(922337203685477580) && d > u64(7) { return false; };
+                    v = v * 10 + d;
+                    i = i + 1;
+                };
+                mag = v;
+                end = i;
+                return true;
+            };
+
+            pub bool parse_float_prefix(libAether::v0::str::StrView input, usize pos, f64& fv, usize& end) {
+                usize i = pos;
+                let neg = false;
+                if i < input.length && u8(input.data[i]) == 45 { neg = true; i = i + 1; };
+                if i >= input.length || !apex_digit(u8(input.data[i])) { return false; };
+                f64 ip = 0.0;
+                while i < input.length && apex_digit(u8(input.data[i])) {
+                    ip = ip * 10.0 + f64(u8(input.data[i]) - 48);
+                    i = i + 1;
+                };
+                f64 frac = 0.0;
+                f64 scale = 1.0;
+                if i < input.length && u8(input.data[i]) == 46 && i + 1 < input.length && apex_digit(u8(input.data[i + 1])) {
+                    i = i + 1;
+                    while i < input.length && apex_digit(u8(input.data[i])) {
+                        frac = frac * 10.0 + f64(u8(input.data[i]) - 48);
+                        scale = scale * 10.0;
+                        i = i + 1;
+                    };
+                };
+                fv = ip + frac / scale;
+                if neg { fv = 0.0 - fv; };
+                end = i;
+                return true;
+            };
+
+            pub bool axiom_value_slice(u32 axiom, libAether::v0::str::StrView raw, usize start, usize end, ApexValue& out) {
+                if axiom == Axiom::Char {
+                    if raw.length == 0 { return false; };
+                    out = val_char(raw, start, end);
+                    return true;
+                };
+                if axiom == Axiom::Bool {
+                    if libAether::v0::str::eq(raw, libAether::v0::str::from_cstr("true")) { out = val_bool(true, start, end); return true; };
+                    if libAether::v0::str::eq(raw, libAether::v0::str::from_cstr("false")) { out = val_bool(false, start, end); return true; };
+                    return false;
+                };
+                if axiom == Axiom::String {
+                    out = val_string(raw, start, end);
+                    return true;
+                };
+                if axiom == Axiom::Float {
+                    f64 fv = 0.0;
+                    usize e = 0;
+                    if !parse_float_prefix(raw, 0, fv, e) { return false; };
+                    if e != raw.length { return false; };
+                    out = val_float(fv, start, end);
+                    return true;
+                };
+                bool is_signed = axiom == Axiom::I8 || axiom == Axiom::I16 || axiom == Axiom::I32 || axiom == Axiom::I64 || axiom == Axiom::IMax;
+                bool is_unsigned = axiom == Axiom::U8 || axiom == Axiom::U16 || axiom == Axiom::U32 || axiom == Axiom::U64 || axiom == Axiom::UMax || axiom == Axiom::Int;
+                if !is_signed && !is_unsigned { return false; };
+                if axiom == Axiom::Int {
+                    bool neg = false;
+                    u64 mag = 0;
+                    usize e = 0;
+                    if !parse_s64_prefix(raw, 0, neg, mag, e) || e != raw.length { return false; };
+                    if neg {
+                        if mag > u64(9223372036854775807) { return false; };
+                        out = val_int(i64(0) - i64(mag), start, end);
+                        return true;
+                    };
+                    if mag > u64(9223372036854775807) { return false; };
+                    out = val_int(i64(mag), start, end);
+                    return true;
+                };
+                if is_unsigned {
+                    u64 val = 0;
+                    usize e = 0;
+                    if !parse_u64_prefix(raw, 0, val, e) || e != raw.length { return false; };
+                    if axiom == Axiom::U8 && val > u64(255) { return false; };
+                    if axiom == Axiom::U16 && val > u64(65535) { return false; };
+                    if axiom == Axiom::U32 && val > u64(4294967295) { return false; };
+                    out = val_int(i64(val), start, end);
+                    return true;
+                };
+                bool neg = false;
+                u64 mag = 0;
+                usize e = 0;
+                if !parse_s64_prefix(raw, 0, neg, mag, e) || e != raw.length { return false; };
+                u64 lim = u64(9223372036854775807);
+                if axiom == Axiom::I8 { lim = u64(127); };
+                if axiom == Axiom::I16 { lim = u64(32767); };
+                if axiom == Axiom::I32 { lim = u64(2147483647); };
+                if mag > lim { return false; };
+                i64 sv = i64(mag);
+                if neg { sv = i64(0) - sv; };
+                out = val_int(sv, start, end);
+                return true;
+            };
+
+            pub bool match_axiom_default(u32 axiom, libAether::v0::str::StrView input, usize pos, usize& end, ApexValue& out) {
+                if pos > input.length { return false; };
+                usize s = pos;
+                if axiom == Axiom::Char {
+                    usize n = cp_len_at(input, s);
+                    if n == 0 { return false; };
+                    end = s + n;
+                    out = val_char(libAether::v0::str::slice(input, s, end), s, end);
+                    return true;
+                };
+                if axiom == Axiom::Bool {
+                    if match_prefix(libAether::v0::str::from_cstr("true"), input, s) { end = s + 4; out = val_bool(true, s, end); return true; };
+                    if match_prefix(libAether::v0::str::from_cstr("false"), input, s) { end = s + 5; out = val_bool(false, s, end); return true; };
+                    return false;
+                };
+                if axiom == Axiom::String {
+                    end = input.length;
+                    out = val_string(libAether::v0::str::slice(input, s, end), s, end);
+                    return true;
+                };
+                if axiom == Axiom::Float {
+                    f64 fv = 0.0;
+                    usize e = 0;
+                    if !parse_float_prefix(input, s, fv, e) { return false; };
+                    end = e;
+                    out = val_float(fv, s, end);
+                    return true;
+                };
+                bool is_signed = axiom == Axiom::I8 || axiom == Axiom::I16 || axiom == Axiom::I32 || axiom == Axiom::I64 || axiom == Axiom::IMax;
+                if axiom == Axiom::Int {
+                    bool neg = false;
+                    u64 mag = 0;
+                    usize e = 0;
+                    if !parse_s64_prefix(input, s, neg, mag, e) { return false; };
+                    if neg {
+                        if mag > u64(9223372036854775807) { return false; };
+                        end = e;
+                        out = val_int(i64(0) - i64(mag), s, end);
+                        return true;
+                    };
+                    if mag > u64(9223372036854775807) { return false; };
+                    end = e;
+                    out = val_int(i64(mag), s, end);
+                    return true;
+                };
+                if is_signed {
+                    bool neg = false;
+                    u64 mag = 0;
+                    usize e = 0;
+                    if !parse_s64_prefix(input, s, neg, mag, e) { return false; };
+                    u64 lim = u64(9223372036854775807);
+                    if axiom == Axiom::I8 { lim = u64(127); };
+                    if axiom == Axiom::I16 { lim = u64(32767); };
+                    if axiom == Axiom::I32 { lim = u64(2147483647); };
+                    if mag > lim { return false; };
+                    i64 sv = i64(mag);
+                    if neg { sv = i64(0) - sv; };
+                    end = e;
+                    out = val_int(sv, s, end);
+                    return true;
+                };
+                u64 val = 0;
+                usize e = 0;
+                if !parse_u64_prefix(input, s, val, e) { return false; };
+                if axiom == Axiom::U8 && val > u64(255) { return false; };
+                if axiom == Axiom::U16 && val > u64(65535) { return false; };
+                if axiom == Axiom::U32 && val > u64(4294967295) { return false; };
+                end = e;
+                out = val_int(i64(val), s, end);
+                return true;
+            };
+
+            pub bool match_custom_axiom(libAether::v0::alloc::Arena& a, ApexContext& ctx, libAether::v0::str::StrView name, libAether::v0::str::StrView input, usize pos, usize& end, ApexValue& out) {
+                CustomAxiom* cp = ctx_find_axiom(ctx, name);
+                if cp == null { return false; };
+                CustomAxiom ca = *cp;
+                u64 members = 0;
+                usize next = pos;
+                if !ca.read(&a, input, pos, ca.user, &members, &next) { return false; };
+                if next < pos || next > input.length { return false; };
+                end = next;
+                out = val_var(members, pos, end);
+                return true;
+            };
+
+            pub bool match_axiom(libAether::v0::alloc::Arena& a, ApexContext& ctx, u32 axiom, libAether::v0::str::StrView input, usize pos, Span sp, usize& end, ApexValue& out) {
+                if pos > input.length { return false; };
+                libAether::v0::str::StrView name = axiom_name(axiom);
+                PrimBinding* pb = ctx_find_prim(ctx, name);
+                if pb != null {
+                    PrimBinding b = *pb;
+                    i64 got = b.fn(&a, input, pos, sp, b.user);
+                    if got < 0 { return false; };
+                    usize n = usize(got);
+                    if pos + n > input.length { n = input.length - pos; };
+                    end = pos + n;
+                    libAether::v0::str::StrView raw = libAether::v0::str::slice(input, pos, end);
+                    ApexValue v;
+                    if axiom_value_slice(axiom, raw, pos, end, v) {
+                        out = v;
+                        return true;
+                    };
+                    out = val_string(raw, pos, end);
+                    return true;
+                };
+                return match_axiom_default(axiom, input, pos, end, out);
+            };
+
+            pub bool bind_value(libAether::v0::alloc::Arena& a, MatchCtx& m, libAether::v0::str::StrView name, ApexValue value, libAether::v0::str::StrView raw, usize ustart, usize uend) {
+                Binding* b = libAether::v0::alloc::arena_alloc_type<Binding>(a, 1);
+                if b == null { return false; };
+                b->name = name;
+                b->value = value;
+                b->raw = raw;
+                b->ustart = ustart;
+                b->uend = uend;
+                b->next = m.env;
+                m.env = b;
+                return true;
+            };
+
+            pub libAether::v0::str::StrView join_list_raw(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView prev, libAether::v0::str::StrView add) {
+                Buf b;
+                buf_init(b);
+                buf_add(a, b, prev);
+                if prev.length > 0 && add.length > 0 { buf_putc(a, b, ','); };
+                buf_add(a, b, add);
+                return buf_view(b);
+            };
+
+            pub bool bind_slot_node(libAether::v0::alloc::Arena& a, MatchCtx& m, ApexNode* n, ApexValue value, libAether::v0::str::StrView raw, usize ustart, usize uend) {
+                if n == null || !n->is_list {
+                    return bind_value(a, m, n->text, value, raw, ustart, uend);
+                };
+                Binding* prev = env_find(m.env, n->text);
+                if prev == null {
+                    return bind_value(a, m, n->text, val_string(raw, ustart, uend), raw, ustart, uend);
+                };
+                libAether::v0::str::StrView joined = join_list_raw(a, prev->raw, raw);
+                return bind_value(a, m, n->text, val_string(joined, prev->ustart, uend), joined, prev->ustart, uend);
+            };
+
+            pub bool eval_cond(libAether::v0::alloc::Arena& a, ApexContext& ctx, ApexNode* c, libAether::v0::str::StrView value, Span sp) {
+                if c == null { return false; };
+                if c->kind == ApexNodeKind::Pred {
+                    PredBinding* pb = ctx_find_pred(ctx, c->text);
+                    if pb == null { return false; };
+                    PredBinding b = *pb;
+                    bool ok = b.fn(&a, value, sp, b.user);
+                    return ok;
+                };
+                if c->kind == ApexNodeKind::CondAnd {
+                    if !eval_cond(a, ctx, c->kids[0], value, sp) { return false; };
+                    return eval_cond(a, ctx, c->kids[1], value, sp);
+                };
+                if c->kind == ApexNodeKind::CondOr {
+                    if eval_cond(a, ctx, c->kids[0], value, sp) { return true; };
+                    return eval_cond(a, ctx, c->kids[1], value, sp);
+                };
+                return false;
+            };
+
+            pub MemoEntry* memo_find(MatchCtx& m, ApexNode* node, usize pos, Binding* env) {
+                MemoEntry* e = m.memo;
+                while e != null {
+                    if e->node == node && e->pos == pos && e->env == env { return e; };
+                    e = e->next;
+                };
+                return null;
+            };
+
+            pub MemoEntry* memo_new(libAether::v0::alloc::Arena& a, MatchCtx& m, ApexNode* node, usize pos, Binding* env) {
+                MemoEntry* e = libAether::v0::alloc::arena_alloc_type<MemoEntry>(a, 1);
+                if e == null { return null; };
+                e->node = node;
+                e->pos = pos;
+                e->env = env;
+                e->done = false;
+                e->active = false;
+                e->items = null;
+                e->len = 0;
+                e->cap = 0;
+                e->next = m.memo;
+                m.memo = e;
+                m.memo_entries = m.memo_entries + 1;
+                return e;
+            };
+
+            pub bool memo_append(libAether::v0::alloc::Arena& a, MemoEntry* e, usize end, Binding* env) {
+                if e->len == e->cap {
+                    usize next = e->cap;
+                    if next == 0 { next = 4; };
+                    while next <= e->len { next = next * 2; };
+                    MatchOutcome* fresh = libAether::v0::alloc::arena_alloc_type<MatchOutcome>(a, next);
+                    if fresh == null { return false; };
+                    usize i = 0;
+                    while i < e->len {
+                        fresh[i] = e->items[i];
+                        i = i + 1;
+                    };
+                    e->items = fresh;
+                    e->cap = next;
+                };
+                e->items[e->len] = MatchOutcome { .end = end, .env = env };
+                e->len = e->len + 1;
+                return true;
+            };
+
+            pub bool collect_add(libAether::v0::alloc::Arena& a, MatchCtx& m, usize end, Binding* env) {
+                if m.collector == null { return false; };
+                return memo_append(a, m.collector, end, env);
+            };
+
+            pub bool value_same(ApexValue a, ApexValue b) {
+                if a.tag != b.tag || a.i != b.i || a.f != b.f || a.b != b.b || a.start != b.start || a.end != b.end { return false; };
+                if a.tag == ValueTag::Str || a.tag == ValueTag::Char { return libAether::v0::str::eq(a.s, b.s); };
+                return true;
+            };
+
+            pub bool binding_same(Binding* a, Binding* b) {
+                while a != null && b != null {
+                    if !libAether::v0::str::eq(a->name, b->name) || !value_same(a->value, b->value) { return false; };
+                    if !libAether::v0::str::eq(a->raw, b->raw) { return false; };
+                    if a->ustart != b->ustart || a->uend != b->uend { return false; };
+                    a = a->next;
+                    b = b->next;
+                };
+                return a == null && b == null;
+            };
+
+            pub bool memo_has(MemoEntry* e, usize end, Binding* env) {
+                usize i = 0;
+                while i < e->len {
+                    if e->items[i].end == end && binding_same(e->items[i].env, env) { return true; };
+                    i = i + 1;
+                };
+                return false;
+            };
+
+            pub void memo_clear_peers(MatchCtx& m, MemoEntry* keep) {
+                MemoEntry* p = m.memo;
+                while p != null {
+                    if p != keep && p->pos == keep->pos && p->env == keep->env && p->done {
+                        p->done = false;
+                        p->active = false;
+                        p->items = null;
+                        p->len = 0;
+                        p->cap = 0;
+                    };
+                    p = p->next;
+                };
+            };
+
+            pub bool memo_replay(libAether::v0::alloc::Arena& a, MatchCtx& m, MemoEntry* e, Cont* k, usize& out) {
+                Binding* saved = m.env;
+                usize i = 0;
+                while i < e->len {
+                    m.env = e->items[i].env;
+                    if match_cont(a, m, k, e->items[i].end, out) { return true; };
+                    m.env = saved;
+                    i = i + 1;
+                };
+                m.env = saved;
+                return false;
+            };
+
+            // Evaluates a memo entry. If a recursive lookup reaches an active
+            // entry, seed-growing repeats the body with the current outcomes as
+            // the seed until no new outcome appears (left recursion).
+            pub bool memo_compute(libAether::v0::alloc::Arena& a, MatchCtx& m, MemoEntry* e, ApexNode* target, usize pos, Cont* k, usize& out) {
+                Binding* saved = m.env;
+                e->active = true;
+                e->done = false;
+                e->items = null;
+                e->len = 0;
+                e->cap = 0;
+                usize before_cycles = m.cycle_events;
+                MemoEntry* old_col = m.collector;
+                m.collector = e;
+                Cont col = cont_new(ContKind::Collect);
+                usize dummy = 0;
+                match_node(a, m, target, pos, &col, dummy);
+                m.env = saved;
+                m.collector = old_col;
+                if m.cycle_events > before_cycles {
+                    usize rounds = 0;
+                    while rounds < 100000 && m.steps <= m.max_steps {
+                        memo_clear_peers(m, e);
+                        MemoEntry tmp;
+                        tmp.node = target;
+                        tmp.pos = pos;
+                        tmp.env = e->env;
+                        tmp.done = false;
+                        tmp.active = false;
+                        tmp.items = null;
+                        tmp.len = 0;
+                        tmp.cap = 0;
+                        tmp.next = null;
+                        MemoEntry* old_col2 = m.collector;
+                        m.collector = &tmp;
+                        Cont col2 = cont_new(ContKind::Collect);
+                        usize dummy2 = 0;
+                        match_node(a, m, target, pos, &col2, dummy2);
+                        m.env = saved;
+                        m.collector = old_col2;
+                        bool added = false;
+                        usize i = 0;
+                        while i < tmp.len {
+                            if !memo_has(e, tmp.items[i].end, tmp.items[i].env) {
+                                memo_append(a, e, tmp.items[i].end, tmp.items[i].env);
+                                added = true;
+                            };
+                            i = i + 1;
+                        };
+                        rounds = rounds + 1;
+                        if !added { break; };
+                    };
+                };
+                e->active = false;
+                e->done = true;
+                m.env = saved;
+                return memo_replay(a, m, e, k, out);
+            };
+
+            // Packrat entry for a named definition at (node, pos, env). Computes
+            // all outcomes once with a Collect continuation, then feeds them to the
+            // caller's continuation in priority order. Bindings live in the arena
+            // and are immutable, so outcome env pointers stay valid.
+            pub bool match_memo_node(libAether::v0::alloc::Arena& a, MatchCtx& m, ApexNode* target, usize pos, Cont* k, usize& out) {
+                if target == null { return false; };
+                Binding* saved = m.env;
+                MemoEntry* e = memo_find(m, target, pos, saved);
+                if e != null {
+                    if e->done {
+                        m.memo_hits = m.memo_hits + 1;
+                        return memo_replay(a, m, e, k, out);
+                    };
+                    if e->active {
+                        m.memo_hits = m.memo_hits + 1;
+                        m.cycle_events = m.cycle_events + 1;
+                        return memo_replay(a, m, e, k, out);
+                    };
+                    return memo_compute(a, m, e, target, pos, k, out);
+                };
+                m.memo_misses = m.memo_misses + 1;
+                e = memo_new(a, m, target, pos, saved);
+                if e == null {
+                    if match_node(a, m, target, pos, k, out) { return true; };
+                    m.env = saved;
+                    return false;
+                };
+                return memo_compute(a, m, e, target, pos, k, out);
+            };
+
+            pub bool match_repeat_step(libAether::v0::alloc::Arena& a, MatchCtx& m, ApexNode* n, usize count, usize pos, Cont* k, usize& out) {
+                Binding* saved = m.env;
+                if count >= n->min {
+                    if match_cont(a, m, k, pos, out) { return true; };
+                    m.env = saved;
+                };
+                if n->kind == ApexNodeKind::Bounded && n->has_max && count >= n->max {
+                    m.env = saved;
+                    return false;
+                };
+                if count >= 1000000 {
+                    m.env = saved;
+                    return false;
+                };
+                Cont tail = cont_repeat(n, count + 1, pos, k);
+                if match_node(a, m, n->kids[0], pos, &tail, out) { return true; };
+                m.env = saved;
+                return false;
+            };
+
+            pub bool match_cont(libAether::v0::alloc::Arena& a, MatchCtx& m, Cont* k, usize pos, usize& out) {
+                if k == null {
+                    out = pos;
+                    return true;
+                };
+                Binding* saved = m.env;
+                if k->kind == ContKind::Collect {
+                    if m.collector != null { collect_add(a, m, pos, m.env); };
+                    return false;
+                };
+                if k->kind == ContKind::Seq {
+                    if k->i >= k->n {
+                        if match_cont(a, m, k->next, pos, out) { return true; };
+                        m.env = saved;
+                        return false;
+                    };
+                    Cont tail = cont_seq(k->kids, k->i + 1, k->n, k->next);
+                    if match_node(a, m, k->kids[k->i], pos, &tail, out) { return true; };
+                    m.env = saved;
+                    return false;
+                };
+                if k->kind == ContKind::Repeat {
+                    if pos == k->start {
+                        if k->count >= k->node->min {
+                            if match_cont(a, m, k->next, pos, out) { return true; };
+                        };
+                        m.env = saved;
+                        return false;
+                    };
+                    if match_repeat_step(a, m, k->node, k->count, pos, k->next, out) { return true; };
+                    m.env = saved;
+                    return false;
+                };
+                if k->kind == ContKind::Until {
+                    ApexNode* n = k->node;
+                    if n->nkids < 2 {
+                        if match_cont(a, m, k->next, in_len(m), out) { return true; };
+                        m.env = saved;
+                        return false;
+                    };
+                    usize i = pos;
+                    while i <= in_len(m) {
+                        note_progress(m, i);
+                        Binding* s2 = m.env;
+                        if match_node(a, m, n->kids[1], i, k->next, out) { return true; };
+                        m.env = s2;
+                        i = i + 1;
+                    };
+                    m.env = saved;
+                    return false;
+                };
+                if k->kind == ContKind::ConjLeft {
+                    Cont r = cont_conj_right(pos, k->next);
+                    if match_node(a, m, k->node->kids[1], k->start, &r, out) { return true; };
+                    m.env = saved;
+                    return false;
+                };
+                if k->kind == ContKind::ConjRight {
+                    if pos != k->expected {
+                        m.env = saved;
+                        return false;
+                    };
+                    if match_cont(a, m, k->next, pos, out) { return true; };
+                    m.env = saved;
+                    return false;
+                };
+                if k->kind == ContKind::BindSlot {
+                    libAether::v0::str::StrView raw = in_slice(a, m, k->start, pos);
+                    if !bind_slot_node(a, m, k->node, val_string(raw, k->start, pos), raw, k->start, pos) {
+                        m.env = saved;
+                        return false;
+                    };
+                    note_progress_equal(m, pos);
+                    if match_cont(a, m, k->next, pos, out) { return true; };
+                    m.env = saved;
+                    return false;
+                };
+                if k->kind == ContKind::WhereCheck {
+                    libAether::v0::str::StrView val = in_slice(a, m, k->start, pos);
+                    if !eval_cond(a, m.ctx, k->node->kids[1], val, span_make(k->start, pos)) {
+                        m.env = saved;
+                        return false;
+                    };
+                    if match_cont(a, m, k->next, pos, out) { return true; };
+                    m.env = saved;
+                    return false;
+                };
+                m.env = saved;
+                return false;
+            };
+
+            pub bool match_node(libAether::v0::alloc::Arena& a, MatchCtx& m, ApexNode* n, usize pos, Cont* k, usize& out) {
+                if m.depth >= m.max_depth { return false; };
+                m.depth = m.depth + 1;
+                bool r = match_node_rec(a, m, n, pos, k, out);
+                m.depth = m.depth - 1;
+                return r;
+            };
+
+            pub bool match_node_rec(libAether::v0::alloc::Arena& a, MatchCtx& m, ApexNode* n, usize pos, Cont* k, usize& out) {
+                if n == null { return false; };
+                if pos > in_len(m) { return false; };
+                m.steps = m.steps + 1;
+                if m.steps > m.max_steps { return false; };
+                Binding* saved = m.env;
+                if n->kind == ApexNodeKind::Literal {
+                    if m.units_mode {
+                        if !match_unit_literal(m, n->text, pos) { m.env = saved; return false; };
+                        note_progress(m, pos + 1);
+                        if match_cont(a, m, k, pos + 1, out) { return true; };
+                        m.env = saved;
+                        return false;
+                    };
+                    if !match_prefix(n->text, m.input, pos) { m.env = saved; return false; };
+                    note_progress(m, pos + n->text.length);
+                    if match_cont(a, m, k, pos + n->text.length, out) { return true; };
+                    m.env = saved;
+                    return false;
+                };
+                if n->kind == ApexNodeKind::Sequence || n->kind == ApexNodeKind::Raw {
+                    if n->nkids == 0 {
+                        if match_cont(a, m, k, pos, out) { return true; };
+                        m.env = saved;
+                        return false;
+                    };
+                    Cont seq = cont_seq(n->kids, 1, n->nkids, k);
+                    if match_node(a, m, n->kids[0], pos, &seq, out) { return true; };
+                    m.env = saved;
+                    return false;
+                };
+                if n->kind == ApexNodeKind::Alt {
+                    if match_node(a, m, n->kids[0], pos, k, out) { return true; };
+                    m.env = saved;
+                    if match_node(a, m, n->kids[1], pos, k, out) { return true; };
+                    m.env = saved;
+                    return false;
+                };
+                if n->kind == ApexNodeKind::Optional {
+                    if match_node(a, m, n->kids[0], pos, k, out) { return true; };
+                    m.env = saved;
+                    if match_cont(a, m, k, pos, out) { return true; };
+                    m.env = saved;
+                    return false;
+                };
+                if n->kind == ApexNodeKind::Repeat || n->kind == ApexNodeKind::Bounded {
+                    if match_repeat_step(a, m, n, 0, pos, k, out) { return true; };
+                    m.env = saved;
+                    return false;
+                };
+                if n->kind == ApexNodeKind::Neg {
+                    Binding* e0 = m.env;
+                    usize dummy = 0;
+                    bool opok = match_node(a, m, n->kids[0], pos, null, dummy);
+                    m.env = e0;
+                    if opok { m.env = saved; return false; };
+                    usize cp = 0;
+                    if m.units_mode { if pos < m.units_len { cp = 1; }; }
+                    else { cp = cp_len_at(m.input, pos); };
+                    if cp == 0 { m.env = saved; return false; };
+                    note_progress(m, pos + cp);
+                    if match_cont(a, m, k, pos + cp, out) { return true; };
+                    m.env = saved;
+                    return false;
+                };
+                if n->kind == ApexNodeKind::Until {
+                    if n->nkids == 0 { m.env = saved; return false; };
+                    Cont u = cont_until(n, k);
+                    if match_node(a, m, n->kids[0], pos, &u, out) { return true; };
+                    m.env = saved;
+                    return false;
+                };
+                if n->kind == ApexNodeKind::Conj {
+                    Cont c = cont_conj_left(n, pos, k);
+                    if match_node(a, m, n->kids[0], pos, &c, out) { return true; };
+                    m.env = saved;
+                    return false;
+                };
+                if n->kind == ApexNodeKind::Slot {
+                    if n->is_backref {
+                        Binding* b = env_find(m.env, n->text);
+                        if b == null { m.env = saved; return false; };
+                        if m.units_mode {
+                            usize count = 0;
+                            if b->uend >= b->ustart { count = b->uend - b->ustart; };
+                            bool okb = pos + count <= m.units_len;
+                            if okb {
+                                usize ui = 0;
+                                while ui < count {
+                                    if ui + b->ustart >= m.units_len || pos + ui >= m.units_len { okb = false; break; };
+                                    if !units_same(m.units[b->ustart + ui], m.units[pos + ui]) { okb = false; break; };
+                                    ui = ui + 1;
+                                };
+                            };
+                            if !okb { m.env = saved; return false; };
+                            note_progress(m, pos + count);
+                            if match_cont(a, m, k, pos + count, out) { return true; };
+                            m.env = saved;
+                            return false;
+                        };
+                        if !match_prefix(b->raw, m.input, pos) { m.env = saved; return false; };
+                        note_progress(m, pos + b->raw.length);
+                        if match_cont(a, m, k, pos + b->raw.length, out) { return true; };
+                        m.env = saved;
+                        return false;
+                    };
+                    if n->is_axiom {
+                        usize end = 0;
+                        ApexValue v;
+                        if m.units_mode {
+                            if pos >= m.units_len { m.env = saved; return false; };
+                            if !match_unit_axiom(m.units[pos], n->axiom, pos, v) { m.env = saved; return false; };
+                            end = pos + 1;
+                        } else {
+                            if !match_axiom(a, m.ctx, n->axiom, m.input, pos, n->span, end, v) { m.env = saved; return false; };
+                        };
+                        libAether::v0::str::StrView raw = in_slice(a, m, pos, end);
+                        if !bind_slot_node(a, m, n, v, raw, pos, end) { m.env = saved; return false; };
+                        note_progress(m, end);
+                        if match_cont(a, m, k, end, out) { return true; };
+                        m.env = saved;
+                        return false;
+                    };
+                    if n->is_custom {
+                        if m.units_mode { m.env = saved; return false; };
+                        usize end = 0;
+                        ApexValue v;
+                        if !match_custom_axiom(a, m.ctx, n->text2, m.input, pos, end, v) { m.env = saved; return false; };
+                        libAether::v0::str::StrView raw = in_slice(a, m, pos, end);
+                        if !bind_slot_node(a, m, n, v, raw, pos, end) { m.env = saved; return false; };
+                        note_progress(m, end);
+                        if match_cont(a, m, k, end, out) { return true; };
+                        m.env = saved;
+                        return false;
+                    };
+                    if n->is_prim {
+                        usize end = 0;
+                        if !match_named_prim(a, m, n->text2, pos, n->span, end) { m.env = saved; return false; };
+                        libAether::v0::str::StrView raw = in_slice(a, m, pos, end);
+                        if !bind_slot_node(a, m, n, val_string(raw, pos, end), raw, pos, end) { m.env = saved; return false; };
+                        note_progress(m, end);
+                        if match_cont(a, m, k, end, out) { return true; };
+                        m.env = saved;
+                        return false;
+                    };
+                    if n->target != null {
+                        Cont bs = cont_bind_slot(n, pos, k);
+                        if match_memo_node(a, m, n->target, pos, &bs, out) { return true; };
+                        m.env = saved;
+                        return false;
+                    };
+                    m.env = saved;
+                    return false;
+                };
+                bool is_ref_node = false;
+                if n->kind == ApexNodeKind::TypeRef { is_ref_node = true; };
+                if n->kind == ApexNodeKind::Forward { is_ref_node = true; };
+                if is_ref_node {
+                    if n->kind == ApexNodeKind::TypeRef && n->is_prim {
+                        usize end = 0;
+                        if !match_named_prim(a, m, n->text, pos, n->span, end) { m.env = saved; return false; };
+                        note_progress(m, end);
+                        if match_cont(a, m, k, end, out) { return true; };
+                        m.env = saved;
+                        return false;
+                    };
+                    if n->kind == ApexNodeKind::TypeRef && n->is_axiom {
+                        usize end = 0;
+                        ApexValue v;
+                        if m.units_mode {
+                            if pos >= m.units_len { m.env = saved; return false; };
+                            if !match_unit_axiom(m.units[pos], n->axiom, pos, v) { m.env = saved; return false; };
+                            end = pos + 1;
+                        } else {
+                            if !match_axiom(a, m.ctx, n->axiom, m.input, pos, n->span, end, v) { m.env = saved; return false; };
+                        };
+                        note_progress(m, end);
+                        if match_cont(a, m, k, end, out) { return true; };
+                        m.env = saved;
+                        return false;
+                    };
+                    if n->kind == ApexNodeKind::TypeRef && n->is_custom {
+                        if m.units_mode { m.env = saved; return false; };
+                        usize end = 0;
+                        ApexValue v;
+                        if !match_custom_axiom(a, m.ctx, n->text, m.input, pos, end, v) { m.env = saved; return false; };
+                        note_progress(m, end);
+                        if match_cont(a, m, k, end, out) { return true; };
+                        m.env = saved;
+                        return false;
+                    };
+                    if n->target != null {
+                        if match_memo_node(a, m, n->target, pos, k, out) { return true; };
+                        m.env = saved;
+                        return false;
+                    };
+                    m.env = saved;
+                    return false;
+                };
+                if n->kind == ApexNodeKind::Pred {
+                    usize cp = 0;
+                    if m.units_mode { if pos < m.units_len { cp = 1; }; }
+                    else { cp = cp_len_at(m.input, pos); };
+                    if cp == 0 { m.env = saved; return false; };
+                    libAether::v0::str::StrView cand = in_slice(a, m, pos, pos + cp);
+                    PredBinding* pb = ctx_find_pred(m.ctx, n->text);
+                    if pb == null { m.env = saved; return false; };
+                    PredBinding b = *pb;
+                    bool ok = b.fn(&a, cand, span_make(pos, pos + cp), b.user);
+                    if !ok { m.env = saved; return false; };
+                    note_progress(m, pos + cp);
+                    if match_cont(a, m, k, pos + cp, out) { return true; };
+                    m.env = saved;
+                    return false;
+                };
+                if n->kind == ApexNodeKind::Where {
+                    if n->nkids < 2 { m.env = saved; return false; };
+                    Cont wc = cont_where(n, pos, k);
+                    if match_node(a, m, n->kids[0], pos, &wc, out) { return true; };
+                    m.env = saved;
+                    return false;
+                };
+                m.env = saved;
+                return false;
+            };
+
+            pub struct CoreMatch {
+                public:
+                bool ok;
+                usize start;
+                usize end;
+                Binding* env;
+                usize memo_hits;
+                usize memo_misses;
+                usize memo_entries;
+            };
+
+            pub CoreMatch match_root(libAether::v0::alloc::Arena& a, ApexContext& ctx, ApexNode* root, libAether::v0::str::StrView input, usize start) {
+                MatchCtx m;
+                match_ctx_init(m, ctx, input);
+                m.progress = start;
+                m.best_env = m.env;
+                usize out = 0;
+                bool ok = match_node(a, m, root, start, null, out);
+                return CoreMatch { .ok = ok, .start = start, .end = out, .env = m.env, .memo_hits = m.memo_hits, .memo_misses = m.memo_misses, .memo_entries = m.memo_entries };
+            };
+        };
+    };
+};

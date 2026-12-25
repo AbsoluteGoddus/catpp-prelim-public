@@ -1,0 +1,168 @@
+// Catpp v0 aetherc split: apex_bridge.
+pub module aetherc {
+    @static_root: true;
+
+u32 get_method_param(Generator* g, ast::AstNode* fn, u32 want) {
+    if fn == null { return 0; };
+    u32 found = 0;
+    u32 ch = fn->first_child;
+    while ch != 0 {
+        ast::AstNode* c = ast::ast_get(*g->unit, ch);
+        if c == null { break; };
+        if c->kind == ast::NodeKind::Param {
+            if found == want { return ch; };
+            found = found + 1;
+        };
+        ch = c->next_sibling;
+    };
+    return 0;
+};
+
+void emit_axiom_registration(Generator* g) {
+    usize n = g->axiom_len;
+    if n == 0 {
+        if find_qualified(g, sv("libAether::APEX::build_context"), emptyv(), mask_fn()) == 0 { return; };
+    };
+    u32 arena_t = find_qualified(g, sv("libAether::v0::alloc::Arena"), emptyv(), mask_type());
+    u32 ctx_t = find_qualified(g, sv("libAether::v0::apex::ApexContext"), emptyv(), mask_type());
+    if n > 0 {
+        u32 from_i = find_qualified(g, sv("libAether::v0::str::from_cstr"), emptyv(), mask_fn());
+        u32 add_i = find_qualified(g, sv("libAether::v0::apex::ctx_add_axiom"), emptyv(), mask_fn());
+        if from_i == 0 || add_i == 0 || arena_t == 0 || ctx_t == 0 {
+            aerr(g, 0, "apex::Axiom support requires the APEX API library");
+            n = 0;
+        };
+        usize i = 0;
+        while i < n {
+            u32 tidx = g->axiom_targets[i];
+            Sym ts = *sym_at(g, tidx);
+            u32 ri = find_method(g, tidx, sv("axiom_read"));
+            u32 wi = find_method(g, tidx, sv("axiom_write"));
+            if ri != 0 && wi != 0 {
+                Sym rs = *sym_at(g, ri);
+                Sym ws = *sym_at(g, wi);
+                ast::AstNode* rfn = ast::ast_get(*g->unit, rs.node);
+                ast::AstNode* wfn = ast::ast_get(*g->unit, ws.node);
+                u32 rp0 = get_method_param(g, rfn, 0);
+                u32 rp1 = get_method_param(g, rfn, 1);
+                u32 wp0 = get_method_param(g, wfn, 0);
+                if rp0 != 0 && rp1 != 0 && wp0 != 0 {
+                    ast::AstNode* rp0n = ast::ast_get(*g->unit, rp0);
+                    ast::AstNode* rp1n = ast::ast_get(*g->unit, rp1);
+                    ast::AstNode* wp0n = ast::ast_get(*g->unit, wp0);
+                    if rp0n != null && rp1n != null && wp0n != null {
+                        oc(g, "static bool catpp_apex_read_");
+                        ou(g, u64(i));
+                        oc(g, "(");
+                        ov(g, sym_at(g, arena_t)->cname);
+                        oc(g, "* arena_ptr, ");
+                        ov(g, ctype_of(g, rp0n->text2, rs.scope, rp0));
+                        oc(g, " arg0, ");
+                        ov(g, ctype_of(g, rp1n->text2, rs.scope, rp1));
+                        oc(g, " arg1, void* user, uint64_t* members_out, size_t* end_out) {\n");
+                        oc(g, "  (void)arena_ptr; (void)user;\n  ");
+                        ov(g, ts.cname);
+                        oc(g, " self; memset(&self, 0, sizeof(self));\n  ");
+                        ov(g, ctype_of(g, rs.ty, rs.scope, rs.node));
+                        oc(g, " r = ");
+                        ov(g, rs.cname);
+                        oc(g, "(&self, arg0, arg1);\n");
+                        oc(g, "  if (!r.finished) { return false; }\n");
+                        oc(g, "  *members_out = (uint64_t)r.slots.id;\n");
+                        oc(g, "  *end_out = (size_t)r.end;\n");
+                        oc(g, "  return true;\n}\n");
+                        oc(g, "static bool catpp_apex_write_");
+                        ou(g, u64(i));
+                        oc(g, "(");
+                        ov(g, sym_at(g, arena_t)->cname);
+                        oc(g, "* arena_ptr, void* user, uint64_t members, ");
+                        ov(g, ctype_of(g, ws.ty, ws.scope, ws.node));
+                        oc(g, "* out) {\n");
+                        oc(g, "  (void)arena_ptr; (void)user;\n  ");
+                        ov(g, ts.cname);
+                        oc(g, " self; memset(&self, 0, sizeof(self));\n  ");
+                        ov(g, ctype_of(g, wp0n->text2, ws.scope, wp0));
+                        oc(g, " slots = { .id = members };\n  ");
+                        ov(g, ctype_of(g, ws.ty, ws.scope, ws.node));
+                        oc(g, " r = ");
+                        ov(g, ws.cname);
+                        oc(g, "(&self, slots);\n");
+                        oc(g, "  *out = r;\n");
+                        oc(g, "  return r.data != NULL;\n}\n");
+                    };
+                };
+            };
+            i = i + 1;
+        };
+    };
+    oc(g, "\nvoid catpp_apex_register_user_axioms(void* arena, void* ctx) {\n");
+    oc(g, "  (void)arena; (void)ctx;\n");
+    if n > 0 {
+        u32 from_i = find_qualified(g, sv("libAether::v0::str::from_cstr"), emptyv(), mask_fn());
+        u32 add_i = find_qualified(g, sv("libAether::v0::apex::ctx_add_axiom"), emptyv(), mask_fn());
+        usize i = 0;
+        while i < n {
+            u32 tidx = g->axiom_targets[i];
+            Sym ts = *sym_at(g, tidx);
+            u32 ri = find_method(g, tidx, sv("axiom_read"));
+            u32 wi = find_method(g, tidx, sv("axiom_write"));
+            if ri != 0 && wi != 0 {
+                oc(g, "  ");
+                ov(g, sym_at(g, add_i)->cname);
+                oc(g, "((");
+                ov(g, sym_at(g, arena_t)->cname);
+                oc(g, "*)arena, (");
+                ov(g, sym_at(g, ctx_t)->cname);
+                oc(g, "*)ctx, ");
+                ov(g, sym_at(g, from_i)->cname);
+                oc(g, "(");
+                emit_c_string(g, ts.name);
+                oc(g, "), catpp_apex_read_");
+                ou(g, u64(i));
+                oc(g, ", catpp_apex_write_");
+                ou(g, u64(i));
+                oc(g, ", NULL);\n");
+                if !libAether::v0::str::eq(ts.name, ts.qual) && ts.qual.length > 0 {
+                    oc(g, "  ");
+                    ov(g, sym_at(g, add_i)->cname);
+                    oc(g, "((");
+                    ov(g, sym_at(g, arena_t)->cname);
+                    oc(g, "*)arena, (");
+                    ov(g, sym_at(g, ctx_t)->cname);
+                    oc(g, "*)ctx, ");
+                    ov(g, sym_at(g, from_i)->cname);
+                    oc(g, "(");
+                    emit_c_string(g, ts.qual);
+                    oc(g, "), catpp_apex_read_");
+                    ou(g, u64(i));
+                    oc(g, ", catpp_apex_write_");
+                    ou(g, u64(i));
+                    oc(g, ", NULL);\n");
+                    libAether::v0::str::StrView uq = libAether::v0::apex::ctx_user_qname(ts.qual);
+                    if uq.length > 0 && !libAether::v0::str::eq(uq, ts.name) && !libAether::v0::str::eq(uq, ts.qual) {
+                        oc(g, "  ");
+                        ov(g, sym_at(g, add_i)->cname);
+                        oc(g, "((");
+                        ov(g, sym_at(g, arena_t)->cname);
+                        oc(g, "*)arena, (");
+                        ov(g, sym_at(g, ctx_t)->cname);
+                        oc(g, "*)ctx, ");
+                        ov(g, sym_at(g, from_i)->cname);
+                        oc(g, "(");
+                        emit_c_string(g, uq);
+                        oc(g, "), catpp_apex_read_");
+                        ou(g, u64(i));
+                        oc(g, ", catpp_apex_write_");
+                        ou(g, u64(i));
+                        oc(g, ", NULL);\n");
+                    };
+                };
+            };
+            i = i + 1;
+        };
+    };
+    oc(g, "}\n");
+};
+
+
+};

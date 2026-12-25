@@ -1,0 +1,548 @@
+// Catpp v0 aetherc split: driver.
+pub module aetherc {
+    @static_root: true;
+
+// ---------------------------------------------------------------- entry point
+
+// Reports top-level Extension / Extend items in the root module and in nested
+// modules (including root modules of included files).
+void report_unsupported_top(Generator* g, u32 id) {
+    ast::AstNode* n = ast::ast_get(*g->unit, id);
+    if n == null { return; };
+    u32 ch = n->first_child;
+    while ch != 0 {
+        ast::AstNode* c = ast::ast_get(*g->unit, ch);
+        if c == null { break; };
+        u32 next = c->next_sibling;
+        if c->kind == ast::NodeKind::Extension || c->kind == ast::NodeKind::Extend {
+            aerr(g, ch, "extensions are not supported by AetherC yet");
+        } else if c->kind == ast::NodeKind::Module || c->kind == ast::NodeKind::Namespace {
+            report_unsupported_top(g, ch);
+        };
+        ch = next;
+    };
+};
+
+// Merges the units of all loaded files into one node table. `units[0]` is the
+// main file and keeps its node ids (root module = node 1). Each other unit's
+// root module is attached as the last child of node 1 and marked value 9001
+// (a top-level file module, not a submodule of the main file).
+ast::AstUnit combine_units(ast::AstUnit* units, usize count, libAether::v0::alloc::Arena& a) {
+    ast::AstUnit cu;
+    ast::au_init(cu);
+    if count > 0 {
+        ast::AstUnit* u0 = &units[0];
+        for (usize i = 1; i <= u0->len; i = i + 1) {
+            ast::AstNode* n = null;
+            if (u32(i) != 0 && usize(u32(i)) <= u0->len) { n = &u0->nodes[usize(u32(i) - 1)]; };
+            if n == null { continue; };
+            ast::ast_new(cu, a, n->kind, n->span, n->text, n->text2);
+        };
+        for (usize i = 1; i <= u0->len; i = i + 1) {
+            ast::AstNode* src = null;
+            if (u32(i) != 0 && usize(u32(i)) <= u0->len) { src = &u0->nodes[usize(u32(i) - 1)]; };
+            ast::AstNode* dst = null;
+            if (u32(i) != 0 && usize(u32(i)) <= cu.len) { dst = &cu.nodes[usize(u32(i) - 1)]; };
+            if src == null || dst == null { continue; };
+            dst->parent = src->parent;
+            dst->first_child = src->first_child;
+            dst->next_sibling = src->next_sibling;
+            dst->payload = src->payload;
+            dst->folded = src->folded;
+            dst->flags = src->flags;
+            dst->gen = src->gen;
+            dst->gen_macro = src->gen_macro;
+            dst->gen_emit = src->gen_emit;
+            dst->gen_call = src->gen_call;
+            dst->gen_frame = src->gen_frame;
+        };
+    };
+    for (usize k = 1; k < count; k = k + 1) {
+        ast::AstUnit* uk = &units[k];
+        if uk->len == 0 { continue; };
+        ast::AstNode* kroot = null;
+        if (1 != 0 && usize(1) <= uk->len) { kroot = &uk->nodes[usize(1 - 1)]; };
+        if kroot == null || kroot->kind != ast::NodeKind::Module { continue; };
+        usize base = cu.len;
+        for (usize i = 1; i <= uk->len; i = i + 1) {
+            ast::AstNode* n = null;
+            if (u32(i) != 0 && usize(u32(i)) <= uk->len) { n = &uk->nodes[usize(u32(i) - 1)]; };
+            if n == null { continue; };
+            ast::ast_new(cu, a, n->kind, n->span, n->text, n->text2);
+        };
+        for (usize i = 1; i <= uk->len; i = i + 1) {
+            ast::AstNode* src = null;
+            if (u32(i) != 0 && usize(u32(i)) <= uk->len) { src = &uk->nodes[usize(u32(i) - 1)]; };
+            ast::AstNode* dst = null;
+            if (u32(base + i) != 0 && usize(u32(base + i)) <= cu.len) { dst = &cu.nodes[usize(u32(base + i) - 1)]; };
+            if src == null || dst == null { continue; };
+            if src->parent == 0 { dst->parent = 0; } else { dst->parent = src->parent + u32(base); };
+            if src->first_child == 0 { dst->first_child = 0; } else { dst->first_child = src->first_child + u32(base); };
+            if src->next_sibling == 0 { dst->next_sibling = 0; } else { dst->next_sibling = src->next_sibling + u32(base); };
+            dst->payload = src->payload;
+            dst->folded = src->folded;
+            dst->flags = src->flags;
+            dst->gen = src->gen;
+            dst->gen_macro = src->gen_macro;
+            dst->gen_emit = src->gen_emit;
+            dst->gen_call = src->gen_call;
+            dst->gen_frame = src->gen_frame;
+        };
+        u32 new_root = u32(base) + 1;
+        ast::AstNode* attached = null;
+        if (new_root != 0 && usize(new_root) <= cu.len) { attached = &cu.nodes[usize(new_root - 1)]; };
+        if attached != null {
+            attached->payload = 9001;
+            ast::ast_append(cu, 1, new_root);
+        };
+    };
+    return cu;
+};
+
+// Emits type definitions, globals, prototypes, function definitions and the C
+// main wrapper into g->out (typedef lines go to g->head).
+// Destructor dispatchers for enum classes: `Q__dtor` switches on the tag.
+void emit_enum_dtors(Generator* g) {
+    for (usize i = 0; i < g->sym_len; i = i + 1) {
+        Sym* es = &g->syms[i];
+        if es->kind != SymKind::EnumStructT { continue; };
+        u32 eidx = u32(i + 1);
+        libAether::v0::str::StrView dn = type_dtor_cname(g, eidx);
+        if dn.length == 0 { continue; };
+        oc(g, "void ");
+        ov(g, dn);
+        oc(g, "(");
+        ov(g, es->cname);
+        oc(g, "* self) {\n  switch (self->tag) {\n");
+        for (usize k = 0; k < g->sym_len; k = k + 1) {
+            Sym* v = &g->syms[k];
+            if v->kind != SymKind::Variant || v->owner != eidx { continue; };
+            u32 vid = u32(k + 1);
+            libAether::v0::str::StrView vdn = emptyv();
+            for (usize m = 0; m < g->sym_len; m = m + 1) {
+                Sym* mm = &g->syms[m];
+                if mm->kind == SymKind::Method && mm->flags.is_dtor && mm->owner == vid { vdn = mm->cname; };
+            };
+            if vdn.length == 0 { continue; };
+            oc(g, "    case ");
+            ov(g, ink_enum_tag_value_cname(g, es, v->name));
+            oc(g, ": ");
+            ov(g, vdn);
+            oc(g, "(self); break;\n");
+        };
+        oc(g, "    default: break;\n  }\n}\n\n");
+    };
+};
+
+void emit_core(Generator* g) {
+    oc(g, "\n");
+    emit_type_defs(g);
+    oc(g, "\n");
+    if g->thread_real && g->thread_sig_len > 0 { emit_thread_defs(g); oc(g, "\n"); };
+    emit_globals(g);
+    oc(g, "\n");
+    emit_fn_protos(g);
+    emit_extern_protos(g);
+    emit_lambda_protos(g);
+    oc(g, "\n");
+    emit_global_init_fn(g);
+    oc(g, "\n");
+    for (usize i = 0; i < g->sym_len; i = i + 1) {
+        Sym scopy = g->syms[i];
+        if skip_template_member(g, &scopy) { continue; };
+        if scopy.kind == SymKind::Fn {
+            emit_fn_def(g, &scopy, scopy.cname, false);
+            oc(g, "\n");
+        } else if scopy.kind == SymKind::Method {
+            emit_fn_def(g, &scopy, scopy.cname, true);
+            oc(g, "\n");
+        };
+    };
+    emit_lambda_defs(g);
+    emit_enum_dtors(g);
+    emit_main_wrapper(g);
+    emit_axiom_registration(g);
+};
+
+// True when generated C code (outside string literals and comments) calls a
+// csupport Var helper. Those helpers keep one static box table in csupport.h;
+// splitting would give each translation unit its own copy, so such programs
+// stay in one combined translation unit.
+bool c_uses_var_helpers(libAether::v0::str::StrView s) {
+    usize i = 0;
+    i32 mode = 0;
+    while i < s.length {
+        c8 ch = s.data[i];
+        if mode == 0 {
+            if ch == 34 { mode = 1; i = i + 1; }
+            else if ch == 39 { mode = 2; i = i + 1; }
+            else if ch == '/' && i + 1 < s.length && s.data[i + 1] == '/' { mode = 3; i = i + 2; }
+            else if ch == '/' && i + 1 < s.length && s.data[i + 1] == '*' { mode = 4; i = i + 2; }
+            else if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_' {
+                usize j = i;
+                while j < s.length {
+                    c8 c = s.data[j];
+                    if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' { j = j + 1; }
+                    else { break; };
+                };
+                if j - i >= 10 {
+                    if s.data[i] == 'c' && s.data[i + 1] == 'a' && s.data[i + 2] == 't' && s.data[i + 3] == 'p' && s.data[i + 4] == 'p' && s.data[i + 5] == '_' && s.data[i + 6] == 'v' && s.data[i + 7] == 'a' && s.data[i + 8] == 'r' && s.data[i + 9] == '_' {
+                        return true;
+                    };
+                };
+                i = j;
+            } else { i = i + 1; };
+        } else if mode == 1 {
+            if ch == 92 { i = i + 2; }
+            else if ch == 34 { mode = 0; i = i + 1; }
+            else { i = i + 1; };
+        } else if mode == 2 {
+            if ch == 92 { i = i + 2; }
+            else if ch == 39 { mode = 0; i = i + 1; }
+            else { i = i + 1; };
+        } else if mode == 3 {
+            if ch == 10 { mode = 0; };
+            i = i + 1;
+        } else {
+            if ch == '*' && i + 1 < s.length && s.data[i + 1] == '/' { mode = 0; i = i + 2; }
+            else { i = i + 1; };
+        };
+    };
+    return false;
+};
+
+libAether::v0::str::StrView generate_impl(ast::AstUnit& unit, process::Program* prog, u32* bases, usize count, usize unit_total, source::SourceManager& sm, libAether::v0::alloc::Arena& arena, diag::DiagList& diags, bool split, SplitResult* srout) {
+    Generator g;
+    g.unit = &unit;
+    g.prog = prog;
+    g.unit_base = bases;
+    g.unit_count = count;
+    g.unit_total = unit_total;
+    g.split = false;
+    g.module_out = null;
+    g.module_count = 0;
+    g.prog_to_sym = null;
+    g.sm = &sm;
+    g.arena = &arena;
+    g.diags = &diags;
+    text::tb_init(g.out);
+    text::tb_init(g.head);
+    g.fnptrs = null;
+    g.fnptr_len = 0;
+    g.fnptr_cap = 0;
+    g.lambdas = null;
+    g.lambda_len = 0;
+    g.lambda_cap = 0;
+    g.lcaps = null;
+    g.lcap_len = 0;
+    g.lcap_cap = 0;
+    g.mptrs = null;
+    g.mptr_len = 0;
+    g.mptr_cap = 0;
+    g.expected_mptr = emptyv();
+    g.arrts = null;
+    g.arrt_len = 0;
+    g.arrt_cap = 0;
+    g.tupts = null;
+    g.tupt_len = 0;
+    g.tupt_cap = 0;
+    g.thread_sigs = null;
+    g.thread_sig_len = 0;
+    g.thread_sig_cap = 0;
+    g.uses_threads = false;
+    g.thread_real = false;
+    process::mono_init(g.mono);
+    g.inst_templ = null;
+    g.inst_owner = null;
+    g.inst_args = null;
+    g.inst_sym = null;
+    g.inst_len = 0;
+    g.inst_cap = 0;
+    g.syms = null;
+    g.sym_len = 0;
+    g.sym_cap = 0;
+    g.errors = 0;
+    g.root_name = emptyv();
+    g.cur_fn_name = emptyv();
+    g.contract_fn_node = 0;
+    g.contract_res_active = false;
+    g.safe_used = false;
+    g.safe_real = false;
+    g.has_hard_ctx = false;
+    for (usize hi = 0; hi < unit.len; hi = hi + 1) {
+        ast::AstNode* hn = &unit.nodes[hi];
+        if hn->kind == ast::NodeKind::Contract || (hn->kind == ast::NodeKind::Block && hn->flags.is_safe) { g.has_hard_ctx = true; break; };
+    };
+    g.release = prog != null && prog->release;
+    g.prim_checked = false;
+    g.dtor_cache = null;
+    g.dtor_cache_len = 0;
+    g.dtor_cache_cap = 0;
+    g.join_cache = null;
+    g.join_cache_cap = 0;
+    g.join_epoch = 0;
+    g.fold_returned = false;
+    g.addr_names = null;
+    g.addr_len = 0;
+    g.addr_cap = 0;
+    g.addr_scanned = 0;
+    g.addr_failed = false;
+    g.axiom_targets = null;
+    g.axiom_len = 0;
+    g.axiom_cap = 0;
+    idx_init(&g);
+
+    ast::AstNode* root = ast::ast_get(unit, 1);
+    if root != null && root->kind == ast::NodeKind::Module {
+        g.root_name = root->text;
+    };
+    if root != null {
+        collect_from_program(&g);
+    };
+
+    // Inject extension methods (provide/define) into their target types.
+    process_extensions(&g);
+
+    // Reserve the emitter's big output buffers up front from the input size,
+    // so body, scratch and final composition do not grow and copy repeatedly.
+    usize src_bytes = 0;
+    for (usize sfi = 0; sfi < sm.len; sfi = sfi + 1) {
+        src_bytes = src_bytes + sm.files[sfi].text.length;
+    };
+    usize out_reserve = src_bytes * 2 + 65536;
+    // Discovery pass: generates once into a scratch buffer so every generic
+    // instance and typedef (fn pointers, arrays, tuples) is registered before
+    // the real typedefs/prototypes are emitted.
+    text::TextBuf scratch = new_tb();
+    scratch.reserve(arena, out_reserve);
+    g.out = scratch;
+    usize dl_before = g.diags->len;
+    u32 err_before = g.errors;
+    emit_core(&g);
+    bool uses_var_helpers = c_uses_var_helpers(text::tb_view(g.out));
+    g.diags->len = dl_before;
+    g.errors = err_before;
+    // Instantiate nested generic field types found during the discovery pass,
+    // so their C typedefs are emitted before the real body.
+    usize ndi = 0;
+    while ndi < g.sym_len {
+        Sym nsc = g.syms[ndi];
+        if !has_template_flag(nsc.flags) && nsc.kind == SymKind::StructT {
+            usize nfi = 0;
+            while nfi < g.sym_len {
+                Sym nf = g.syms[nfi];
+                if nf.kind == SymKind::Field && nf.owner == u32(ndi + 1) {
+                    usize dsave = g.diags->len;
+                    u32 esave = g.errors;
+                    resolve_type_text(&g, nf.ty, nf.scope, nf.node);
+                    if g.errors > esave {
+                        g.diags->len = dsave;
+                        g.errors = esave;
+                    };
+                };
+                nfi = nfi + 1;
+            };
+        };
+        ndi = ndi + 1;
+    };
+    // Reset the prelude typedefs so the real pass emits them in order.
+    bool safe_need = g.safe_used;
+    bool prim_need = g.prim_checked;
+    g.safe_used = false;
+    g.safe_real = safe_need;
+    text::tb_init(g.head);
+    if safe_need || prim_need { emit_safe_helpers(&g); };
+    g.fnptr_len = 0;
+    g.mptr_len = 0;
+    g.arrt_len = 0;
+    g.tupt_len = 0;
+    // The output has three parts: includes first, then the typedef lines
+    // discovered during generation (fn pointers, array/tuple structs), then
+    // the body (type defs, globals, functions).
+    text::TextBuf inc = new_tb();
+    g.out = inc;
+    oc(&g, "/* Generated by Catpp AetherC v0. Do not edit. */\n");
+    oc(&g, "#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n");
+    emit_includes(&g, 1);
+    inc = g.out;
+    g.out = g.head;
+    emit_type_typedefs(&g);
+    emit_lambda_structs(&g);
+    g.head = g.out;
+    bool can_split = split && srout != null && !safe_need && !prim_need && g.lambda_len == 0 && g.axiom_len == 0 && !g.uses_threads && !uses_var_helpers;
+    if can_split {
+        usize mc = g.unit_count;
+        if mc == 0 { mc = 1; };
+        // Header tail: type definitions, extern globals, function and extern
+        // prototypes. The discovered typedef prelude (g.head) is prepended
+        // after the body pass so late typedefs are included too.
+        text::TextBuf header_tail = new_tb();
+        header_tail.reserve(arena, out_reserve / 4 + 4096);
+        g.out = header_tail;
+        oc(&g, "
+");
+        emit_type_defs(&g);
+        oc(&g, "
+");
+        g.split = true;
+        emit_globals(&g);
+        oc(&g, "
+");
+        emit_fn_protos(&g);
+        emit_extern_protos(&g);
+        emit_lambda_protos(&g);
+        oc(&g, "
+");
+        header_tail = g.out;
+        g.split = false;
+        text::TextBuf* mods = libAether::v0::alloc::arena_alloc_type<text::TextBuf>(arena, mc);
+        if mods != null {
+            usize mi = 0;
+            while mi < mc {
+                text::TextBuf tmpb;
+                text::tb_init(tmpb);
+                tmpb.reserve(arena, out_reserve / 8 + 4096);
+                mods[mi] = tmpb;
+                mi = mi + 1;
+            };
+            g.module_out = mods;
+            g.module_count = mc;
+            // Module 0 owns global definitions, global initialisation, enum
+            // destructors and the main wrapper, so those whole-program pieces
+            // keep their original order in one translation unit.
+            g.out = mods[0];
+            emit_globals(&g);
+            oc(&g, "
+");
+            emit_global_init_fn(&g);
+            oc(&g, "
+");
+            mods[0] = g.out;
+            usize si = 0;
+            while si < g.sym_len {
+                Sym scopy = g.syms[si];
+                if skip_template_member(&g, &scopy) { si = si + 1; continue; };
+                if scopy.kind == SymKind::Fn || scopy.kind == SymKind::Method {
+                    u32 mu = scopy.unit;
+                    if usize(mu) >= mc { mu = 0; };
+                    g.out = mods[usize(mu)];
+                    if scopy.kind == SymKind::Fn {
+                        emit_fn_def(&g, &scopy, scopy.cname, false);
+                    } else {
+                        emit_fn_def(&g, &scopy, scopy.cname, true);
+                    };
+                    oc(&g, "
+");
+                    mods[usize(mu)] = g.out;
+                };
+                si = si + 1;
+            };
+            g.out = mods[0];
+            emit_enum_dtors(&g);
+            emit_main_wrapper(&g);
+            emit_axiom_registration(&g);
+            mods[0] = g.out;
+            // Compose the final header with the final typedef prelude.
+            text::TextBuf header = new_tb();
+            header.reserve(arena, usize(inc.len) + usize(g.head.len) + usize(header_tail.len) + 16);
+            text::tb_view_add(arena, header, text::tb_view(inc));
+            text::tb_view_add(arena, header, text::tb_view(g.head));
+            text::tb_view_add(arena, header, text::tb_view(header_tail));
+            srout->header = text::tb_view(header);
+            SplitUnit* arr = libAether::v0::alloc::arena_alloc_type<SplitUnit>(arena, mc);
+            if arr != null {
+                usize vi = 0;
+                while vi < mc {
+                    arr[vi].name = emptyv();
+                    arr[vi].c = text::tb_view(mods[vi]);
+                    arr[vi].index = u32(vi);
+                    vi = vi + 1;
+                };
+                srout->units = arr;
+                srout->count = mc;
+                srout->combined = false;
+                return emptyv();
+            };
+        };
+    };
+    text::TextBuf body = new_tb();
+    body.reserve(arena, out_reserve);
+    g.out = body;
+    g.thread_real = true;
+    emit_core(&g);
+    // Compose: includes, prelude typedefs, body.
+    text::TextBuf fin = new_tb();
+    fin.reserve(arena, usize(inc.len) + usize(g.head.len) + usize(g.out.len) + 16);
+    text::tb_view_add(arena, fin, text::tb_view(inc));
+    text::tb_view_add(arena, fin, text::tb_view(g.head));
+    text::tb_view_add(arena, fin, text::tb_view(g.out));
+    libAether::v0::str::StrView full = text::tb_view(fin);
+    if split && srout != null {
+        SplitUnit* arr = libAether::v0::alloc::arena_alloc_type<SplitUnit>(arena, 1);
+        if arr != null {
+            arr[0].name = sv("combined");
+            arr[0].c = full;
+            arr[0].index = 0;
+            srout->header = emptyv();
+            srout->units = arr;
+            srout->count = 1;
+            srout->combined = true;
+        };
+    };
+    return full;
+};
+
+// Generates one C file for several loaded files. `units[0]` is the main file.
+// `prog` is the shared processing result for these units; the generator's
+// symbol table is built from it (collect_from_program).
+pub libAether::v0::str::StrView generate_units(process::Program& prog, ast::AstUnit* units, usize count, source::SourceManager& sm, libAether::v0::alloc::Arena& arena, diag::DiagList& diags) {
+    process::resolve_typeof(prog, units, count, sm, arena, diags);
+    // Node ids of unit k in the combined AST start at the total length of all
+    // earlier units (combine_units appends them in order).
+    u32* bases = libAether::v0::alloc::arena_alloc_type<u32>(arena, count);
+    if bases != null {
+        bases[0] = 0;
+        for (usize k = 1; k < count; k = k + 1) { bases[k] = bases[k - 1] + u32(units[k - 1].len); };
+    };
+    usize total = 0;
+    for (usize k = 0; k < count; k = k + 1) { total = total + units[k].len; };
+    ast::AstUnit cu = combine_units(units, count, arena);
+    return generate_impl(cu, &prog, bases, count, total, sm, arena, diags, false, null);
+};
+
+// Split generation entry: same pipeline as generate_units, but returns a
+// shared header plus one C body per loaded source unit. Programs that use
+// constructs which need one translation unit (lambdas, safe helpers, threads
+// or Apex axiom bridges) fall back to one combined unit with the full C.
+pub SplitResult generate_split_units(process::Program& prog, ast::AstUnit* units, usize count, source::SourceManager& sm, libAether::v0::alloc::Arena& arena, diag::DiagList& diags) {
+    SplitResult sr;
+    sr.header = emptyv();
+    sr.units = null;
+    sr.count = 0;
+    sr.combined = false;
+    process::resolve_typeof(prog, units, count, sm, arena, diags);
+    u32* bases = libAether::v0::alloc::arena_alloc_type<u32>(arena, count);
+    if bases != null {
+        bases[0] = 0;
+        for (usize k = 1; k < count; k = k + 1) { bases[k] = bases[k - 1] + u32(units[k - 1].len); };
+    };
+    usize total = 0;
+    for (usize k = 0; k < count; k = k + 1) { total = total + units[k].len; };
+    ast::AstUnit cu = combine_units(units, count, arena);
+    generate_impl(cu, &prog, bases, count, total, sm, arena, diags, true, &sr);
+    return sr;
+};
+
+// Single-unit entry (kept for selftests and one-file programs): runs the
+// shared processing pass first, then generates from its Program.
+pub libAether::v0::str::StrView generate(ast::AstUnit& unit, source::SourceManager& sm, libAether::v0::alloc::Arena& arena, diag::DiagList& diags) {
+    ast::AstUnit* arr = libAether::v0::alloc::arena_alloc_type<ast::AstUnit>(arena, 1);
+    process::Program prog;
+    process::prog_reset(prog);
+    if arr != null {
+        arr[0] = unit;
+        prog = process::analyze(arr, 1, sm, arena, diags, false);
+    };
+    return generate_units(prog, &unit, 1, sm, arena, diags);
+};
+};

@@ -1,0 +1,229 @@
+// Catpp v0 shared frontend: growable byte buffer for dumps and messages.
+// Implicit module of this file: `text`.
+//
+// A TextBuf always keeps a NUL byte after the last written byte (when data is
+// not null), so data can be read as a C string too.
+
+pub module text {
+    @static_root: true;
+
+pub extern("C") {
+    void* memcpy(void* dst, void* src, usize n);
+};
+
+pub struct TextBuf {
+        public:
+    c8* data;
+    usize len;
+    usize cap;
+
+        public:
+    void reserve(libAether::v0::alloc::Arena& a, usize need) {
+        using this;
+        if cap >= need && data != null { return; };
+        usize want = need;
+        if want <= cap { want = cap + 1; };
+        c8* d = data;
+        usize l = len;
+        usize c = cap;
+        c8* grown = libAether::v0::vec::grow<c8>(a, d, l, c, want, 64);
+        if grown != null {
+            data = grown;
+            cap = c;
+        };
+    };
+};
+
+pub void tb_init(TextBuf& b) {
+    b.data = null;
+    b.len = 0;
+    b.cap = 0;
+};
+
+pub void tb_clear(TextBuf& b) {
+    b.len = 0;
+    if b.data != null { b.data[0] = 0; };
+};
+
+pub void tb_putc(libAether::v0::alloc::Arena& a, TextBuf& b, c8 ch) {
+    if b.data != null && b.len + 2 <= b.cap {
+        b.data[b.len] = ch;
+        b.len = b.len + 1;
+        b.data[b.len] = 0;
+        return;
+    };
+    b.reserve(a, b.len + 2);
+    if b.data == null { return; };
+    b.data[b.len] = ch;
+    b.len = b.len + 1;
+    b.data[b.len] = 0;
+};
+
+pub void tb_append(libAether::v0::alloc::Arena& a, TextBuf& b, c8* s, usize n) {
+    if n == 0 || s == null { return; };
+    if b.data != null && b.len + n + 2 <= b.cap {
+        if n <= 16 {
+            usize i = 0;
+            while i < n { b.data[b.len + i] = s[i]; i = i + 1; };
+        } else {
+            memcpy((void*)(b.data + b.len), (void*)s, n);
+        };
+        b.len = b.len + n;
+        b.data[b.len] = 0;
+        return;
+    };
+    b.reserve(a, b.len + n + 2);
+    if b.data == null { return; };
+    memcpy((void*)(b.data + b.len), (void*)s, n);
+    b.len = b.len + n;
+    b.data[b.len] = 0;
+};
+
+// True when `v` equals the C string `s`. Reads at most `v.length` bytes of `s`.
+pub bool sv_eq_cstr(libAether::v0::str::StrView v, c8* s) {
+    for (usize i = 0; i < v.length; i = i + 1) {
+        if s[i] == 0 || v.data[i] != s[i] { return false; };
+    };
+    return s[v.length] == 0;
+};
+
+// True when `v` starts with the C string `s`.
+pub bool sv_starts_with_cstr(libAether::v0::str::StrView v, c8* s) {
+    for (usize i = 0; i < v.length; i = i + 1) {
+        if s[i] == 0 { return true; };
+        if v.data[i] != s[i] { return false; };
+    };
+    return s[v.length] == 0;
+};
+
+pub void tb_str(libAether::v0::alloc::Arena& a, TextBuf& b, c8* s) {
+    if s == null { return; };
+    tb_append(a, b, s, libAether::v0::str::cstr_len(s));
+};
+
+pub void tb_view_add(libAether::v0::alloc::Arena& a, TextBuf& b, libAether::v0::str::StrView v) {
+    tb_append(a, b, v.data, v.length);
+};
+
+pub libAether::v0::str::StrView tb_view(TextBuf& b) {
+    return libAether::v0::str::StrView { .data = b.data, .length = b.len };
+};
+
+pub u8 tb_digit(u64 v) {
+    if v < 10 { return u8(48 + v); };
+    return u8(97 + (v - 10));
+};
+
+// Appends `v` in decimal.
+pub void tb_u64(libAether::v0::alloc::Arena& a, TextBuf& b, u64 v) {
+    if v == 0 {
+        tb_putc(a, b, '0');
+        return;
+    };
+    u64 div = 1;
+    while div <= v / 10 {
+        div = div * 10;
+    };
+    while div > 0 {
+        u64 d = v / div;
+        tb_putc(a, b, c8(48 + d));
+        v = v % div;
+        div = div / 10;
+    };
+};
+
+pub void tb_u32(libAether::v0::alloc::Arena& a, TextBuf& b, u32 v) {
+    tb_u64(a, b, u64(v));
+};
+
+pub void tb_i64(libAether::v0::alloc::Arena& a, TextBuf& b, i64 v) {
+    if v < 0 {
+        tb_putc(a, b, '-');
+        u64 mag = u64(0) - u64(v);
+        tb_u64(a, b, mag);
+        return;
+    };
+    tb_u64(a, b, u64(v));
+};
+
+pub void tb_bool(libAether::v0::alloc::Arena& a, TextBuf& b, bool v) {
+    if v { tb_str(a, b, "true"); return; };
+    tb_str(a, b, "false");
+};
+
+// Appends raw text with control characters escaped for the human token dump:
+// backslash, tab, CR, LF. Other bytes pass through.
+pub void tb_escape_human(libAether::v0::alloc::Arena& a, TextBuf& b, c8* s, usize n) {
+    for (usize i = 0; i < n; i = i + 1) {
+        u8 c = u8(s[i]);
+        if c == 92 { tb_str(a, b, "\\\\"); }
+        else if c == 9 { tb_str(a, b, "\\t"); }
+        else if c == 13 { tb_str(a, b, "\\r"); }
+        else if c == 10 { tb_str(a, b, "\\n"); }
+        else { tb_putc(a, b, c8(c)); };
+    };
+};
+
+// Appends a JSON string literal (with the surrounding quotes) for `s`.
+// UTF-8 bytes above 0x1F pass through unchanged.
+pub void tb_json_string(libAether::v0::alloc::Arena& a, TextBuf& b, c8* s, usize n) {
+    tb_putc(a, b, '"');
+    for (usize i = 0; i < n; i = i + 1) {
+        u8 c = u8(s[i]);
+        if c == 34 { tb_str(a, b, "\\\""); }
+        else if c == 92 { tb_str(a, b, "\\\\"); }
+        else if c == 10 { tb_str(a, b, "\\n"); }
+        else if c == 13 { tb_str(a, b, "\\r"); }
+        else if c == 9 { tb_str(a, b, "\\t"); }
+        else if c == 8 { tb_str(a, b, "\\b"); }
+        else if c == 12 { tb_str(a, b, "\\f"); }
+        else if c < 32 {
+            tb_str(a, b, "\\u00");
+            tb_putc(a, b, c8(tb_digit(u64(c / 16))));
+            tb_putc(a, b, c8(tb_digit(u64(c % 16))));
+        }
+        else { tb_putc(a, b, c8(c)); };
+    };
+    tb_putc(a, b, '"');
+};
+
+// Appends `s` with JSON escaping, without the surrounding quotes.
+pub void tb_json_escape(libAether::v0::alloc::Arena& a, TextBuf& b, c8* s, usize n) {
+    for (usize i = 0; i < n; i = i + 1) {
+        u8 c = u8(s[i]);
+        if c == 34 { tb_str(a, b, "\\\""); }
+        else if c == 92 { tb_str(a, b, "\\\\"); }
+        else if c == 10 { tb_str(a, b, "\\n"); }
+        else if c == 13 { tb_str(a, b, "\\r"); }
+        else if c == 9 { tb_str(a, b, "\\t"); }
+        else if c == 8 { tb_str(a, b, "\\b"); }
+        else if c == 12 { tb_str(a, b, "\\f"); }
+        else if c < 32 {
+            tb_str(a, b, "\\u00");
+            tb_putc(a, b, c8(tb_digit(u64(c / 16))));
+            tb_putc(a, b, c8(tb_digit(u64(c % 16))));
+        }
+        else { tb_putc(a, b, c8(c)); };
+    };
+};
+
+// Appends a float as a C double literal text. Uses 9 fraction digits so the
+// output is stable and valid in C (for example `3.500000000`).
+pub void tb_f64(libAether::v0::alloc::Arena& a, TextBuf& b, f64 v) {
+    let neg = false;
+    if v < 0.0 { neg = true; v = 0.0 - v; };
+    if neg { tb_putc(a, b, '-'); };
+    u64 ip = u64(v);
+    tb_u64(a, b, ip);
+    tb_putc(a, b, '.');
+    f64 frac = v - f64(ip);
+    for (i32 k = 0; k < 9; k = k + 1) {
+        frac = frac * 10.0;
+        i32 d = i32(frac);
+        if d < 0 { d = 0; };
+        if d > 9 { d = 9; };
+        tb_putc(a, b, c8(48 + d));
+        frac = frac - f64(d);
+    };
+};
+};

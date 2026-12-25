@@ -1,0 +1,807 @@
+// Catpp v0 aetherc split: symbols.
+pub module aetherc {
+    @static_root: true;
+
+// ---------------------------------------------------------------- output helpers
+
+void oi(Generator* g, usize ind) {
+    for (usize i = 0; i < ind; i = i + 1) {
+        text::tb_putc(*g->arena, g->out, ' ');
+        text::tb_putc(*g->arena, g->out, ' ');
+    };
+};
+
+void oc(Generator* g, c8* s) {
+    text::tb_str(*g->arena, g->out, s);
+};
+
+void ov(Generator* g, libAether::v0::str::StrView v) {
+    text::tb_view_add(*g->arena, g->out, v);
+};
+
+void ou(Generator* g, u64 v) {
+    text::tb_u64(*g->arena, g->out, v);
+};
+
+void emit_int_lit(Generator* g, i64 v) {
+    if v < 0 {
+        oc(g, "(-");
+        ou(g, u64(0 - v));
+        oc(g, "LL)");
+    } else {
+        ou(g, u64(v));
+        oc(g, "LL");
+    };
+};
+
+void emit_float_lit(Generator* g, f64 v) {
+    text::TextBuf b = new_tb();
+    text::tb_f64(*g->arena, b, v);
+    ov(g, text::tb_view(b));
+};
+
+void emit_c_string(Generator* g, libAether::v0::str::StrView s) {
+    text::TextBuf b = new_tb();
+    text::tb_putc(*g->arena, b, '"');
+    for (usize i = 0; i < s.length; i = i + 1) {
+        u8 c = u8(s.data[i]);
+        if c == 34 { text::tb_str(*g->arena, b, "\\\""); }
+        else if c == 92 { text::tb_str(*g->arena, b, "\\\\"); }
+        else if c == 10 { text::tb_str(*g->arena, b, "\n"); }
+        else if c == 13 { text::tb_str(*g->arena, b, "\r"); }
+        else if c == 9 { text::tb_str(*g->arena, b, "\t"); }
+        else { text::tb_putc(*g->arena, b, c8(c)); };
+    };
+    text::tb_putc(*g->arena, b, '"');
+    ov(g, text::tb_view(b));
+};
+
+source::Span ae_span(Generator* g, u32 id) {
+    ast::AstNode* n = ast::ast_get(*g->unit, id);
+    if n == null { return source::span_make(0, 0, 0); };
+    return n->span;
+};
+
+void aerr(Generator* g, u32 node, c8* msg) {
+    diag::diag_error(*g->diags, *g->arena, 2006, ae_span(g, node), sv(msg), emptyv());
+    g->errors = g->errors + 1;
+    // Generated macro code carries the origin chain (macro definition, emit
+    // scope, call site) so both error views can show it.
+    if node != 0 {
+        ast::AstNode* an = ast::ast_get(*g->unit, node);
+        if an != null && an->gen_frame != 0 && g->prog != null {
+            process::gen_diag_attach(*g->prog, *g->arena, *g->diags, g->diags->len - 1, an->gen_frame);
+        } else if an != null && an->gen != 0 {
+            diag::OriginFrame* arr = libAether::v0::alloc::arena_alloc_type<diag::OriginFrame>(*g->arena, 1);
+            if arr != null {
+                arr[0] = diag::OriginFrame { .macro = an->gen_macro, .emit = an->gen_emit, .call = an->gen_call, .name = emptyv() };
+                diag::diag_set_origin_list(*g->diags, g->diags->len - 1, arr, 1);
+            };
+        };
+    };
+};
+
+// ---------------------------------------------------------------- symbol helpers
+
+Sym* sym_at(Generator* g, u32 idx) {
+    if idx == 0 || usize(idx) > g->sym_len { return null; };
+    return &g->syms[usize(idx - 1)];
+};
+
+u32 node_unit(Generator* g, u32 node) {
+    if g->unit_count > 1 {
+        if g->unit_total > 0 && usize(node) <= g->unit_total && g->unit_base != null {
+            usize k = g->unit_count;
+            while k > 0 {
+                k = k - 1;
+                if usize(node) > usize(g->unit_base[k]) { return u32(k); };
+            };
+            return 0;
+        };
+        ast::AstNode* n = ast::ast_get(*g->unit, node);
+        if n != null && usize(n->span.file) < g->unit_count { return n->span.file; };
+    };
+    return 0;
+};
+
+u32 sym_add(Generator* g, SymKind k, libAether::v0::str::StrView name, libAether::v0::str::StrView qual, libAether::v0::str::StrView cname, libAether::v0::str::StrView ty, libAether::v0::str::StrView scope, u32 owner, u32 node) {
+    Sym rec = Sym {
+        .kind = k,
+        .name = name,
+        .qual = qual,
+        .cname = cname,
+        .ty = ty,
+        .scope = scope,
+        .owner = owner,
+        .node = node,
+        .unit = node_unit(g, node),
+        .flags = sym_flags_empty(),
+        .val = 0
+    };
+    if !g->push_sym(*g->arena, rec) { return 0; };
+    return u32(g->sym_len);
+};
+
+// ---------------------------------------------------------------- symbol index
+
+u64 idx_hash(u32 owner, libAether::v0::str::StrView key) {
+    u64 h = u64(1469598103934665603);
+    h = h ^ u64(owner);
+    h = h * u64(1099511628211);
+    usize i = 0;
+    while i < key.length {
+        h = h ^ u64(u8(key.data[i]));
+        h = h * u64(1099511628211);
+        i = i + 1;
+    };
+    return h;
+};
+
+u32 idx_bucket_head(Generator* g, u8 table, u32 owner, libAether::v0::str::StrView key) {
+    if g->idx_tables == null || g->idx_disabled { return 0; };
+    SymBucketTable* t = &g->idx_tables[usize(table)];
+    if t->cap == 0 { return 0; };
+    u64 h = idx_hash(owner, key);
+    return t->buckets[usize(h & u64(t->cap - 1))];
+};
+
+void idx_init(Generator* g) {
+    g->idx_tables = libAether::v0::alloc::arena_alloc_type<SymBucketTable>(*g->arena, 4);
+    g->idx_entries = null;
+    g->idx_len = 0;
+    g->idx_cap = 0;
+    g->idx_synced = 0;
+    g->idx_disabled = false;
+    if g->idx_tables == null { g->idx_disabled = true; return; };
+    i32 k = 0;
+    while k < 4 {
+        g->idx_tables[usize(k)].buckets = null;
+        g->idx_tables[usize(k)].cap = 0;
+        g->idx_tables[usize(k)].len = 0;
+        k = k + 1;
+    };
+};
+
+void idx_rehash(Generator* g, u8 table, usize new_cap) {
+    SymBucketTable* t = &g->idx_tables[usize(table)];
+    u32* b = libAether::v0::alloc::arena_alloc_type<u32>(*g->arena, new_cap);
+    if b == null { g->idx_disabled = true; t->buckets = null; t->cap = 0; return; };
+    t->buckets = b;
+    t->cap = new_cap;
+    usize i = 0;
+    while i < g->idx_len {
+        if g->idx_entries[i].table == table {
+            usize bi = usize(g->idx_entries[i].hash & u64(new_cap - 1));
+            g->idx_entries[i].next = b[bi];
+            b[bi] = u32(i + 1);
+        };
+        i = i + 1;
+    };
+};
+
+void idx_add(Generator* g, u8 table, u32 owner, libAether::v0::str::StrView key, u32 sym) {
+    if g->idx_tables == null || g->idx_disabled { return; };
+    SymBucketTable* t = &g->idx_tables[usize(table)];
+    if t->cap == 0 || t->len * 2 >= t->cap {
+        usize c = 64;
+        while c < (t->len + 1) * 2 { c = c * 2; };
+        idx_rehash(g, table, c);
+        if g->idx_disabled { return; };
+    };
+    u64 h = idx_hash(owner, key);
+    SymIndexEntry ne = SymIndexEntry { .sym = sym, .key_owner = owner, .key = key, .hash = h, .next = 0, .table = table };
+    SymIndexEntry* ep = g->idx_entries;
+    usize l = g->idx_len;
+    usize c = g->idx_cap;
+    if !libAether::v0::vec::append<SymIndexEntry>(*g->arena, &ep, l, c, ne, 256) { g->idx_disabled = true; return; };
+    g->idx_entries = ep;
+    g->idx_len = l;
+    g->idx_cap = c;
+    t = &g->idx_tables[usize(table)];
+    usize bi = usize(h & u64(t->cap - 1));
+    g->idx_entries[l - 1].next = t->buckets[bi];
+    t->buckets[bi] = u32(l);
+    t->len = t->len + 1;
+};
+
+// Adds symbols to the index up to the current table length. Members with a
+// variant owner are also keyed under the enum struct so enum field and method
+// lookups stay short. Methods are also keyed by owner alone for constructors.
+void idx_sync(Generator* g) {
+    if g->idx_tables == null || g->idx_disabled { return; };
+    while g->idx_synced < g->sym_len {
+        u32 sid = u32(g->idx_synced + 1);
+        Sym* s = &g->syms[usize(sid - 1)];
+        if s->kind == SymKind::Method || s->kind == SymKind::Field || s->kind == SymKind::Variant {
+            if s->owner != 0 {
+                idx_add(g, u8(SymIndexKind::OwnedIdx), s->owner, s->name, sid);
+                Sym* os = sym_at(g, s->owner);
+                if os != null && os->kind == SymKind::Variant {
+                    idx_add(g, u8(SymIndexKind::OwnedIdx), os->owner, s->name, sid);
+                };
+                if s->kind == SymKind::Method {
+                    idx_add(g, u8(SymIndexKind::OwnedIdx), s->owner, emptyv(), sid);
+                };
+            };
+        };
+        if s->qual.length > 0 {
+            idx_add(g, u8(SymIndexKind::QualIdx), 0, s->qual, sid);
+        };
+        if s->kind == SymKind::StructT || s->kind == SymKind::EnumT || s->kind == SymKind::EnumStructT || s->kind == SymKind::AliasT {
+            idx_add(g, u8(SymIndexKind::NameIdx), 0, s->name, sid);
+        };
+        if s->cname.length > 0 {
+            idx_add(g, u8(SymIndexKind::CnameIdx), 0, s->cname, sid);
+        };
+        g->idx_synced = g->idx_synced + 1;
+        if g->idx_disabled { return; };
+    };
+};
+
+libAether::v0::str::StrView qual_join(Generator* g, libAether::v0::str::StrView scope, libAether::v0::str::StrView name) {
+    if scope.length == 0 { return name; };
+    text::TextBuf b = new_tb();
+    text::tb_view_add(*g->arena, b, scope);
+    text::tb_str(*g->arena, b, "::");
+    text::tb_view_add(*g->arena, b, name);
+    return text::tb_view(b);
+};
+
+// ---------------------------------------------------------------- Itanium mangling
+//
+// C names for functions, methods, globals and types use `_Z` plus Itanium
+// style nested names with length-prefixed source names and parameter type
+// encodings. Template instantiations use `I...E` template-argument lists.
+
+void ink_add_len_name(Generator* g, text::TextBuf& b, libAether::v0::str::StrView name) {
+    text::tb_u64(*g->arena, b, u64(name.length));
+    text::tb_view_add(*g->arena, b, name);
+};
+
+u32 ink_component_count(libAether::v0::str::StrView qual) {
+    if qual.length == 0 { return 0; };
+    u32 n = 1;
+    u32 depth = 0;
+    for (usize i = 0; i < qual.length; i = i + 1) {
+        u8 c = u8(qual.data[i]);
+        if c == 60 || c == 40 { depth = depth + 1; }
+        else if c == 62 || c == 41 { if depth > 0 { depth = depth - 1; }; }
+        else if c == 58 && depth == 0 && i + 1 < qual.length && u8(qual.data[i + 1]) == 58 {
+            n = n + 1;
+            i = i + 1;
+        };
+    };
+    return n;
+};
+
+libAether::v0::str::StrView ink_primitive_type(libAether::v0::str::StrView b) {
+    return sv(token::ink_primitive_cstr(b));
+};
+
+void ink_add_sanitized_name(Generator* g, text::TextBuf& b, libAether::v0::str::StrView raw) {
+    text::TextBuf sb = new_tb();
+    c8* hex = "0123456789abcdef";
+    for (usize i = 0; i < raw.length; i = i + 1) {
+        u8 c = u8(raw.data[i]);
+        if (c >= 48 && c <= 57) { text::tb_putc(*g->arena, sb, c8(c)); }
+        else if (c >= 65 && c <= 90) { text::tb_putc(*g->arena, sb, c8(c)); }
+        else if (c >= 97 && c <= 122) { text::tb_putc(*g->arena, sb, c8(c)); }
+        else if c == 95 { text::tb_putc(*g->arena, sb, '_'); }
+        else {
+            text::tb_putc(*g->arena, sb, '_');
+            u32 hi = u32(c) / 16;
+            u32 lo = u32(c) % 16;
+            text::tb_putc(*g->arena, sb, hex[usize(hi)]);
+            text::tb_putc(*g->arena, sb, hex[usize(lo)]);
+        };
+    };
+    ink_add_len_name(g, b, text::tb_view(sb));
+};
+
+bool ink_arg_needs_sanitize(libAether::v0::str::StrView p) {
+    for (usize i = 0; i < p.length; i = i + 1) {
+        u8 c = u8(p.data[i]);
+        if c == 32 || c == 9 || c == 123 || c == 125 || c == 34 || c == 39 || c == 61 || c == 45 || c == 43 || c == 46 || c == 47 || c == 33 || c == 91 || c == 93 || c == 59 || c == 44 {
+            return true;
+        };
+    };
+    return false;
+};
+
+bool ink_is_int_literal(libAether::v0::str::StrView p) {
+    if p.length == 0 { return false; };
+    usize i = 0;
+    if u8(p.data[0]) == 45 { i = 1; };
+    if i >= p.length { return false; };
+    while i < p.length {
+        u8 c = u8(p.data[i]);
+        if c < 48 || c > 57 { return false; };
+        i = i + 1;
+    };
+    return true;
+};
+
+libAether::v0::str::StrView ink_type(Generator* g, libAether::v0::str::StrView ttext, libAether::v0::str::StrView scope) {
+    libAether::v0::str::StrView t = trimv(ttext);
+    if t.length >= 6 && u8(t.data[0]) == 99 && u8(t.data[1]) == 111 && u8(t.data[2]) == 110 && u8(t.data[3]) == 115 && u8(t.data[4]) == 116 && is_space_byte(u8(t.data[5])) {
+        t = trimv(libAether::v0::str::slice(t, 6, t.length));
+    };
+    if t.length == 0 { return sv("v"); };
+    u8 lastc = u8(t.data[t.length - 1]);
+    if lastc == 38 {
+        libAether::v0::str::StrView inner = trimv(libAether::v0::str::slice(t, 0, t.length - 1));
+        text::TextBuf rb = new_tb();
+        text::tb_putc(*g->arena, rb, 'R');
+        text::tb_view_add(*g->arena, rb, ink_type(g, inner, scope));
+        return text::tb_view(rb);
+    };
+    if lastc == 42 {
+        libAether::v0::str::StrView inner = trimv(libAether::v0::str::slice(t, 0, t.length - 1));
+        text::TextBuf pb = new_tb();
+        text::tb_putc(*g->arena, pb, 'P');
+        text::tb_view_add(*g->arena, pb, ink_type(g, inner, scope));
+        return text::tb_view(pb);
+    };
+    typetext::TypeText tt;
+    if !typetext::parse(g->prog->type_pattern, *g->arena, t, tt) || tt.path.length == 0 || tt.is_method {
+        text::TextBuf ub = new_tb();
+        ink_add_sanitized_name(g, ub, t);
+        return text::tb_view(ub);
+    };
+    libAether::v0::str::StrView base = tt.path;
+    let has_generic = tt.has_generic;
+    libAether::v0::str::StrView gen_args = tt.generic_text;
+    if tt.is_callable {
+        text::TextBuf fb = new_tb();
+        text::tb_str(*g->arena, fb, "PF");
+        text::tb_view_add(*g->arena, fb, ink_type(g, tt.call_head, scope));
+        u32 nargs = 0;
+        usize pi = 0;
+        while pi < tt.call_params.len {
+            libAether::v0::str::StrView part = tt.call_params.items[pi];
+            if part.length > 0 && !eqc(part, "void") {
+                if eqc(part, "...") { text::tb_putc(*g->arena, fb, 'z'); }
+                else { text::tb_view_add(*g->arena, fb, ink_type(g, part, scope)); };
+                nargs = nargs + 1;
+            };
+            pi = pi + 1;
+        };
+        if nargs == 0 { text::tb_putc(*g->arena, fb, 'v'); };
+        text::tb_putc(*g->arena, fb, 'E');
+        return text::tb_view(fb);
+    };
+    if has_generic {
+        u32 ts = find_type(g, base, scope);
+        libAether::v0::str::StrView qual = base;
+        if ts != 0 { qual = sym_at(g, ts)->qual; };
+        text::TextBuf qb = new_tb();
+        text::tb_view_add(*g->arena, qb, qual);
+        text::tb_putc(*g->arena, qb, '<');
+        text::tb_view_add(*g->arena, qb, gen_args);
+        text::tb_putc(*g->arena, qb, '>');
+        text::TextBuf nb = new_tb();
+        u32 nc = ink_component_count(text::tb_view(qb));
+        let nested = nc > 1;
+        if nested { text::tb_putc(*g->arena, nb, 'N'); };
+        libAether::v0::str::StrView q = text::tb_view(qb);
+        usize seg = 0;
+        u32 depth = 0;
+        for (usize k = 0; k <= q.length; k = k + 1) {
+            let sep = false;
+            if k == q.length { sep = true; }
+            else {
+                u8 c = u8(q.data[k]);
+                if c == 60 || c == 40 { depth = depth + 1; }
+                else if c == 62 || c == 41 { if depth > 0 { depth = depth - 1; }; }
+                else if c == 58 && depth == 0 && k + 1 < q.length && u8(q.data[k + 1]) == 58 { sep = true; };
+            };
+            if sep {
+                libAether::v0::str::StrView comp = libAether::v0::str::slice(q, seg, k);
+                ink_add_component(g, nb, comp, emptyv(), scope);
+                if k < q.length { k = k + 1; };
+                seg = k + 1;
+            };
+        };
+        if nested { text::tb_putc(*g->arena, nb, 'E'); };
+        return text::tb_view(nb);
+    };
+    libAether::v0::str::StrView prim = ink_primitive_type(base);
+    if prim.length > 0 { return prim; };
+    u32 ts = find_type(g, base, scope);
+    if ts != 0 {
+        return ink_named_type(g, sym_at(g, ts)->qual, scope);
+    };
+    u32 ai = find_qualified(g, base, scope, kind_mask(SymKind::AliasT));
+    if ai != 0 {
+        return ink_type(g, sym_at(g, ai)->ty, scope);
+    };
+    text::TextBuf ub = new_tb();
+    ink_add_sanitized_name(g, ub, t);
+    return text::tb_view(ub);
+};
+
+void ink_add_template_arg(Generator* g, text::TextBuf& b, libAether::v0::str::StrView part, libAether::v0::str::StrView scope) {
+    libAether::v0::str::StrView p = trimv(part);
+    if p.length == 0 { return; };
+    if ink_is_int_literal(p) {
+        text::tb_str(*g->arena, b, "Li");
+        if u8(p.data[0]) == 45 {
+            text::tb_putc(*g->arena, b, 'n');
+            text::tb_view_add(*g->arena, b, libAether::v0::str::slice(p, 1, p.length));
+        } else {
+            text::tb_view_add(*g->arena, b, p);
+        };
+        text::tb_putc(*g->arena, b, 'E');
+        return;
+    };
+    if ink_arg_needs_sanitize(p) {
+        ink_add_sanitized_name(g, b, p);
+        return;
+    };
+    text::tb_view_add(*g->arena, b, ink_type(g, p, scope));
+};
+
+void ink_add_template_args(Generator* g, text::TextBuf& b, libAether::v0::str::StrView args, libAether::v0::str::StrView scope) {
+    usize seg = 0;
+    u32 depth = 0;
+    for (usize i = 0; i <= args.length; i = i + 1) {
+        let sep = false;
+        if i == args.length { sep = true; }
+        else {
+            u8 c = u8(args.data[i]);
+            if c == 60 || c == 40 { depth = depth + 1; }
+            else if c == 62 || c == 41 { if depth > 0 { depth = depth - 1; }; }
+            else if c == 44 && depth == 0 { sep = true; };
+        };
+        if sep {
+            libAether::v0::str::StrView part = libAether::v0::str::slice(args, seg, i);
+            ink_add_template_arg(g, b, part, scope);
+            seg = i + 1;
+        };
+    };
+};
+
+// C-safe component name for an operator function/method name (`operator+`
+// becomes `operator_plus`, `operator"ms"` becomes `operator_sfx_ms`).
+libAether::v0::str::StrView ink_op_component(Generator* g, libAether::v0::str::StrView nm) {
+    if !text::sv_starts_with_cstr(nm, "operator") { return nm; };
+    libAether::v0::str::StrView rest = libAether::v0::str::slice(nm, 8, nm.length);
+    if rest.length == 0 { return nm; };
+    if u8(rest.data[0]) == 64 {
+        // Conversion operator target: sanitize to a C identifier component.
+        text::TextBuf tb;
+        text::tb_init(tb);
+        text::tb_str(*g->arena, tb, "operator_conv_");
+        usize ci = 1;
+        while ci < rest.length {
+            u8 ch = u8(rest.data[ci]);
+            if (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95 {
+                text::tb_putc(*g->arena, tb, c8(ch));
+            } else {
+                text::tb_putc(*g->arena, tb, '_');
+            };
+            ci = ci + 1;
+        };
+        return text::tb_view(tb);
+    };
+    if u8(rest.data[0]) == 34 {
+        if rest.length < 2 || u8(rest.data[rest.length - 1]) != 34 { return nm; };
+        // Suffix text is validated identifier characters, so this is C-safe.
+        text::TextBuf sb;
+        text::tb_init(sb);
+        text::tb_str(*g->arena, sb, "operator_sfx_");
+        text::tb_view_add(*g->arena, sb, libAether::v0::str::slice(rest, 1, rest.length - 1));
+        return text::tb_view(sb);
+    };
+    c8* m = "";
+    if text::sv_eq_cstr(rest, ".") { m = "operator_dot"; }
+    else if text::sv_eq_cstr(rest, "->") { m = "operator_arrow"; }
+    else if text::sv_eq_cstr(rest, "=") { m = "operator_assign"; }
+    else if text::sv_eq_cstr(rest, "+=") { m = "operator_add_assign"; }
+    else if text::sv_eq_cstr(rest, "-=") { m = "operator_sub_assign"; }
+    else if text::sv_eq_cstr(rest, "*=") { m = "operator_mul_assign"; }
+    else if text::sv_eq_cstr(rest, "/=") { m = "operator_div_assign"; }
+    else if text::sv_eq_cstr(rest, "%=") { m = "operator_mod_assign"; }
+    else if text::sv_eq_cstr(rest, "&=") { m = "operator_and_assign"; }
+    else if text::sv_eq_cstr(rest, "|=") { m = "operator_or_assign"; }
+    else if text::sv_eq_cstr(rest, "^=") { m = "operator_xor_assign"; }
+    else if text::sv_eq_cstr(rest, "==") { m = "operator_eq"; }
+    else if text::sv_eq_cstr(rest, "!=") { m = "operator_ne"; }
+    else if text::sv_eq_cstr(rest, "<") { m = "operator_lt"; }
+    else if text::sv_eq_cstr(rest, "<=") { m = "operator_le"; }
+    else if text::sv_eq_cstr(rest, ">") { m = "operator_gt"; }
+    else if text::sv_eq_cstr(rest, ">=") { m = "operator_ge"; }
+    else if text::sv_eq_cstr(rest, "&&") { m = "operator_andand"; }
+    else if text::sv_eq_cstr(rest, "||") { m = "operator_oror"; }
+    else if text::sv_eq_cstr(rest, "&") { m = "operator_bitand"; }
+    else if text::sv_eq_cstr(rest, "|") { m = "operator_bitor"; }
+    else if text::sv_eq_cstr(rest, "^") { m = "operator_bitxor"; }
+    else if text::sv_eq_cstr(rest, "~") { m = "operator_bitnot"; }
+    else if text::sv_eq_cstr(rest, "!") { m = "operator_not"; }
+    else if text::sv_eq_cstr(rest, "+") { m = "operator_plus"; }
+    else if text::sv_eq_cstr(rest, "-") { m = "operator_minus"; }
+    else if text::sv_eq_cstr(rest, "*") { m = "operator_star"; }
+    else if text::sv_eq_cstr(rest, "/") { m = "operator_slash"; }
+    else if text::sv_eq_cstr(rest, "%") { m = "operator_percent"; }
+    else if text::sv_eq_cstr(rest, "++") { m = "operator_inc"; }
+    else if text::sv_eq_cstr(rest, "--") { m = "operator_dec"; }
+    else if text::sv_eq_cstr(rest, "[]") { m = "operator_index"; }
+    else if libAether::v0::str::eq(rest, libAether::v0::str::from_cstr("()")) { m = "operator_call"; }
+    else if text::sv_eq_cstr(rest, "=>") { m = "operator_fatarrow"; };
+    if m[0] == 0 { return nm; };
+    return libAether::v0::str::StrView { .data = m, .length = libAether::v0::str::cstr_len(m) };
+};
+
+void ink_add_component(Generator* g, text::TextBuf& b, libAether::v0::str::StrView comp, libAether::v0::str::StrView override_args, libAether::v0::str::StrView scope) {
+    libAether::v0::str::StrView c = trim_if_space(comp);
+    usize angle = c.length;
+    usize endg = c.length;
+    for (usize i = 0; i < c.length; i = i + 1) {
+        if u8(c.data[i]) == 60 {
+            angle = i;
+            u32 depth = 0;
+            for (usize j = i; j < c.length; j = j + 1) {
+                u8 ch = u8(c.data[j]);
+                if ch == 60 { depth = depth + 1; };
+                if ch == 62 {
+                    depth = depth - 1;
+                    if depth == 0 { endg = j; break; };
+                };
+            };
+            break;
+        };
+    };
+    libAether::v0::str::StrView nm = c;
+    libAether::v0::str::StrView inline_args = emptyv();
+    if angle < c.length && endg < c.length && endg > angle {
+        nm = trimv(libAether::v0::str::slice(c, 0, angle));
+        inline_args = libAether::v0::str::slice(c, angle + 1, endg);
+    };
+    nm = ink_op_component(g, nm);
+    ink_add_len_name(g, b, nm);
+    libAether::v0::str::StrView ta = override_args;
+    if ta.length == 0 { ta = inline_args; };
+    if ta.length > 0 {
+        text::tb_putc(*g->arena, b, 'I');
+        ink_add_template_args(g, b, ta, scope);
+        text::tb_putc(*g->arena, b, 'E');
+    };
+};
+
+void ink_add_nested(Generator* g, text::TextBuf& b, libAether::v0::str::StrView qual, libAether::v0::str::StrView last_tmpl_args, libAether::v0::str::StrView scope) {
+    u32 nc = ink_component_count(qual);
+    let nested = nc > 1;
+    if nested { text::tb_putc(*g->arena, b, 'N'); };
+    if qual.length > 0 {
+        usize seg = 0;
+        u32 depth = 0;
+        for (usize i = 0; i <= qual.length; i = i + 1) {
+            let sep = false;
+            if i == qual.length { sep = true; }
+            else {
+                u8 c = u8(qual.data[i]);
+                if c == 60 || c == 40 { depth = depth + 1; }
+                else if c == 62 || c == 41 { if depth > 0 { depth = depth - 1; }; }
+                else if c == 58 && depth == 0 && i + 1 < qual.length && u8(qual.data[i + 1]) == 58 { sep = true; };
+            };
+            if sep {
+                libAether::v0::str::StrView comp = libAether::v0::str::slice(qual, seg, i);
+                libAether::v0::str::StrView ta = emptyv();
+                if i == qual.length { ta = last_tmpl_args; };
+                ink_add_component(g, b, comp, ta, scope);
+                if i < qual.length { i = i + 1; };
+                seg = i + 1;
+            };
+        };
+    };
+    if nested { text::tb_putc(*g->arena, b, 'E'); };
+};
+
+libAether::v0::str::StrView ink_named_type(Generator* g, libAether::v0::str::StrView qual, libAether::v0::str::StrView scope) {
+    text::TextBuf b = new_tb();
+    ink_add_nested(g, b, qual, emptyv(), scope);
+    return text::tb_view(b);
+};
+
+libAether::v0::str::StrView mangle_scoped(Generator* g, libAether::v0::str::StrView qual, libAether::v0::str::StrView scope) {
+    text::TextBuf b = new_tb();
+    text::tb_str(*g->arena, b, "_Z");
+    text::tb_view_add(*g->arena, b, ink_named_type(g, qual, scope));
+    return text::tb_view(b);
+};
+
+libAether::v0::str::StrView mangle(Generator* g, libAether::v0::str::StrView qual) {
+    return mangle_scoped(g, qual, emptyv());
+};
+
+libAether::v0::str::StrView ink_params(Generator* g, u32 node, libAether::v0::str::StrView scope, bool add_void_if_empty) {
+    text::TextBuf b = new_tb();
+    u32 n = 0;
+    ast::AstNode* fn = ast::ast_get(*g->unit, node);
+    if fn != null {
+        u32 ch = fn->first_child;
+        while ch != 0 {
+            ast::AstNode* c = ast::ast_get(*g->unit, ch);
+            if c == null { break; };
+            if c->kind == ast::NodeKind::Param {
+                libAether::v0::str::StrView pt = trimv(c->text2);
+                if eqc(pt, "...") {
+                    text::tb_putc(*g->arena, b, 'z');
+                    n = n + 1;
+                } else if pt.length > 0 {
+                    text::tb_view_add(*g->arena, b, ink_type(g, pt, scope));
+                    n = n + 1;
+                };
+            };
+            ch = c->next_sibling;
+        };
+    };
+    if n == 0 && add_void_if_empty { text::tb_putc(*g->arena, b, 'v'); };
+    return text::tb_view(b);
+};
+
+libAether::v0::str::StrView ink_fn_cname(Generator* g, libAether::v0::str::StrView qual_path, libAether::v0::str::StrView tmpl_args, libAether::v0::str::StrView ret_text, bool include_ret, u32 node, libAether::v0::str::StrView scope) {
+    text::TextBuf b = new_tb();
+    text::tb_str(*g->arena, b, "_Z");
+    ink_add_nested(g, b, qual_path, tmpl_args, scope);
+    if include_ret {
+        libAether::v0::str::StrView rt = trimv(ret_text);
+        if rt.length == 0 { rt = sv("void"); };
+        text::tb_view_add(*g->arena, b, ink_type(g, rt, scope));
+    };
+    text::tb_view_add(*g->arena, b, ink_params(g, node, scope, true));
+    return text::tb_view(b);
+};
+
+bool ink_cname_used(Generator* g, SymKind kind, libAether::v0::str::StrView cn) {
+    if cn.length > 0 && g->idx_tables != null && !g->idx_disabled {
+        idx_sync(g);
+        if !g->idx_disabled {
+            u32 e = idx_bucket_head(g, u8(SymIndexKind::CnameIdx), 0, cn);
+            while e != 0 {
+                SymIndexEntry en = g->idx_entries[usize(e - 1)];
+                if en.key_owner == 0 && libAether::v0::str::eq(en.key, cn) {
+                    if g->syms[usize(en.sym - 1)].kind == kind { return true; };
+                };
+                e = en.next;
+            };
+            return false;
+        };
+    };
+    for (usize i = 0; i < g->sym_len; i = i + 1) {
+        if g->syms[i].kind == kind && libAether::v0::str::eq(g->syms[i].cname, cn) { return true; };
+    };
+    return false;
+};
+
+libAether::v0::str::StrView ink_unique_cname(Generator* g, SymKind kind, libAether::v0::str::StrView base) {
+    if !ink_cname_used(g, kind, base) { return base; };
+    u32 n = 1;
+    while true {
+        text::TextBuf b = new_tb();
+        text::tb_view_add(*g->arena, b, base);
+        text::tb_putc(*g->arena, b, '_');
+        text::tb_u32(*g->arena, b, n);
+        libAether::v0::str::StrView c = text::tb_view(b);
+        if !ink_cname_used(g, kind, c) { return c; };
+        n = n + 1;
+    };
+    return base;
+};
+
+libAether::v0::str::StrView ink_owner_qual(Generator* g, Sym* os) {
+    if os->kind == SymKind::Variant {
+        Sym* es = sym_at(g, os->owner);
+        if es != null { return qual_join(g, es->qual, os->name); };
+    };
+    return os->qual;
+};
+
+libAether::v0::str::StrView ink_enum_value_cname(Generator* g, Sym* enum_sym, libAether::v0::str::StrView vname) {
+    return mangle_scoped(g, qual_join(g, enum_sym->qual, vname), enum_sym->scope);
+};
+
+libAether::v0::str::StrView ink_enum_tag_type_cname(Generator* g, Sym* enum_sym) {
+    return mangle_scoped(g, qual_join(g, enum_sym->qual, sv("Tag")), enum_sym->scope);
+};
+
+libAether::v0::str::StrView ink_enum_tag_value_cname(Generator* g, Sym* enum_sym, libAether::v0::str::StrView vname) {
+    text::TextBuf tb = new_tb();
+    text::tb_str(*g->arena, tb, "Tag_");
+    text::tb_view_add(*g->arena, tb, vname);
+    return mangle_scoped(g, qual_join(g, enum_sym->qual, text::tb_view(tb)), enum_sym->scope);
+};
+
+libAether::v0::str::StrView cat_c(Generator* g, libAether::v0::str::StrView a, c8* mid, libAether::v0::str::StrView b) {
+    text::TextBuf buf = new_tb();
+    text::tb_view_add(*g->arena, buf, a);
+    text::tb_str(*g->arena, buf, mid);
+    text::tb_view_add(*g->arena, buf, b);
+    return text::tb_view(buf);
+};
+
+// Receiver owner of a method: the variant's outer enum for variant
+// constructors, destructors and methods; otherwise the owning type.
+u32 recv_of(Generator* g, Sym* s) {
+    if s->kind == SymKind::Method {
+        Sym* vs = sym_at(g, s->owner);
+        if vs != null && vs->kind == SymKind::Variant { return vs->owner; };
+    };
+    return s->owner;
+};
+
+bool is_special_method(SymFlags flags) {
+    return flags.is_ctor || flags.is_dtor;
+};
+
+u32 kind_mask(SymKind k) {
+    // rXPP has no shift operator, so the bit for each kind is written out.
+    if k == SymKind::Fn { return 1; };
+    if k == SymKind::StructT { return 2; };
+    if k == SymKind::EnumT { return 4; };
+    if k == SymKind::EnumStructT { return 8; };
+    if k == SymKind::GlobalV { return 16; };
+    if k == SymKind::ExternT { return 32; };
+    if k == SymKind::Method { return 64; };
+    if k == SymKind::Field { return 128; };
+    if k == SymKind::Variant { return 256; };
+    if k == SymKind::ExtT { return 512; };
+    if k == SymKind::ExtFn { return 1024; };
+    if k == SymKind::ExtendB { return 2048; };
+    return 4096;
+};
+
+u32 mask_fn() { return kind_mask(SymKind::Fn) | kind_mask(SymKind::ExternT); };
+u32 mask_type() { return kind_mask(SymKind::StructT) | kind_mask(SymKind::EnumT) | kind_mask(SymKind::EnumStructT); };
+u32 mask_global() { return kind_mask(SymKind::GlobalV); };
+u32 mask_ext() { return kind_mask(SymKind::ExtT); };
+
+// First symbol of `kind` owned by `owner` with `name`, in table order.
+u32 idx_owned_first(Generator* g, u32 owner, libAether::v0::str::StrView name, SymKind kind, bool skip_special) {
+    u32 best = 0;
+    u32 e = idx_bucket_head(g, u8(SymIndexKind::OwnedIdx), owner, name);
+    while e != 0 {
+        SymIndexEntry en = g->idx_entries[usize(e - 1)];
+        if en.key_owner == owner && libAether::v0::str::eq(en.key, name) {
+            Sym* s = &g->syms[usize(en.sym - 1)];
+            if s->kind == kind && s->owner == owner {
+                if !(skip_special && is_special_method(s->flags)) {
+                    if best == 0 || en.sym < best { best = en.sym; };
+                };
+            };
+        };
+        e = en.next;
+    };
+    return best;
+};
+
+// True when `name` is a declared type symbol (struct, enum, enum struct, alias).
+bool idx_type_named(Generator* g, libAether::v0::str::StrView name) {
+    u32 e = idx_bucket_head(g, u8(SymIndexKind::NameIdx), 0, name);
+    while e != 0 {
+        SymIndexEntry en = g->idx_entries[usize(e - 1)];
+        if en.key_owner == 0 && libAether::v0::str::eq(en.key, name) {
+            Sym* s = &g->syms[usize(en.sym - 1)];
+            if (s->kind == SymKind::StructT || s->kind == SymKind::EnumT || s->kind == SymKind::EnumStructT || s->kind == SymKind::AliasT) && libAether::v0::str::eq(s->name, name) { return true; };
+        };
+        e = en.next;
+    };
+    return false;
+};
+
+// True when `qual` is the qualified name of a declared type symbol.
+bool idx_type_qualified(Generator* g, libAether::v0::str::StrView qual) {
+    u32 e = idx_bucket_head(g, u8(SymIndexKind::QualIdx), 0, qual);
+    while e != 0 {
+        SymIndexEntry en = g->idx_entries[usize(e - 1)];
+        if en.key_owner == 0 && libAether::v0::str::eq(en.key, qual) {
+            Sym* s = &g->syms[usize(en.sym - 1)];
+            if (s->kind == SymKind::StructT || s->kind == SymKind::EnumT || s->kind == SymKind::EnumStructT || s->kind == SymKind::AliasT) && libAether::v0::str::eq(s->qual, qual) { return true; };
+        };
+        e = en.next;
+    };
+    return false;
+};
+
+
+};

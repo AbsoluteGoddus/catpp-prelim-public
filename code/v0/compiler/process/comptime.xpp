@@ -1,0 +1,2632 @@
+// Catpp v0 process split: comptime.
+pub module process {
+    @static_root: true;
+
+// ---------------------------------------------------------------- constant evaluation
+// Value generic parameters are substituted as integer/bool text. These helpers
+// evaluate constant expressions over them so `if N == 0` folds and nested calls
+// like `inner<N - 1>()` get a literal argument.
+
+pub bool mono_text_int(libAether::v0::str::StrView s, i64& out) {
+    libAether::v0::str::StrView t = proc_trim(s);
+    if t.length == 0 { return false; };
+    usize i = 0;
+    let neg = false;
+    if u8(t.data[0]) == 45 { neg = true; i = 1; };
+    if i >= t.length { return false; };
+    i64 v = 0;
+    while i < t.length {
+        u8 c = u8(t.data[i]);
+        if c < 48 || c > 57 { return false; };
+        v = v * 10 + i64(c - 48);
+        i = i + 1;
+    };
+    if neg { v = 0 - v; };
+    out = v;
+    return true;
+};
+
+struct MonoFP {
+    libAether::v0::str::StrView s;
+    usize pos;
+    bool ok;
+};
+
+void mfp_skip(MonoFP& p) {
+    while p.pos < p.s.length && (u8(p.s.data[p.pos]) == 32 || u8(p.s.data[p.pos]) == 9) { p.pos = p.pos + 1; };
+};
+
+bool mfp_peek(MonoFP& p, libAether::v0::str::StrView op) {
+    mfp_skip(p);
+    if p.pos + op.length > p.s.length { return false; };
+    for (usize i = 0; i < op.length; i = i + 1) {
+        if u8(p.s.data[p.pos + i]) != u8(op.data[i]) { return false; };
+    };
+    return true;
+};
+
+bool mfp_or(MonoFP& p, i64& out) {
+    if !mfp_and(p, out) { return false; };
+    while mfp_peek(p, sv_lit("||")) {
+        p.pos = p.pos + 2;
+        i64 r = 0;
+        if !mfp_and(p, r) { return false; };
+        if out != 0 || r != 0 { out = 1; } else { out = 0; };
+    };
+    return true;
+};
+
+bool mfp_and(MonoFP& p, i64& out) {
+    if !mfp_rel(p, out) { return false; };
+    while mfp_peek(p, sv_lit("&&")) {
+        p.pos = p.pos + 2;
+        i64 r = 0;
+        if !mfp_rel(p, r) { return false; };
+        if out != 0 && r != 0 { out = 1; } else { out = 0; };
+    };
+    return true;
+};
+
+bool mfp_rel(MonoFP& p, i64& out) {
+    if !mfp_add(p, out) { return false; };
+    while true {
+        mfp_skip(p);
+        let op = 0;
+        if mfp_peek(p, sv_lit("==")) { op = 1; } else if mfp_peek(p, sv_lit("!=")) { op = 2; } else if mfp_peek(p, sv_lit("<=")) { op = 3; } else if mfp_peek(p, sv_lit(">=")) { op = 4; } else if mfp_peek(p, sv_lit("<")) { op = 5; } else if mfp_peek(p, sv_lit(">")) { op = 6; };
+        if op == 0 { break; };
+        if op <= 4 { p.pos = p.pos + 2; } else { p.pos = p.pos + 1; };
+        i64 r = 0;
+        if !mfp_add(p, r) { return false; };
+        if op == 1 { if out == r { out = 1; } else { out = 0; }; }
+        else if op == 2 { if out != r { out = 1; } else { out = 0; }; }
+        else if op == 3 { if out <= r { out = 1; } else { out = 0; }; }
+        else if op == 4 { if out >= r { out = 1; } else { out = 0; }; }
+        else if op == 5 { if out < r { out = 1; } else { out = 0; }; }
+        else { if out > r { out = 1; } else { out = 0; }; };
+    };
+    return true;
+};
+
+bool mfp_add(MonoFP& p, i64& out) {
+    if !mfp_mul(p, out) { return false; };
+    while true {
+        mfp_skip(p);
+        if mfp_peek(p, sv_lit("+")) { p.pos = p.pos + 1; i64 r = 0; if !mfp_mul(p, r) { return false; }; out = out + r; }
+        else if mfp_peek(p, sv_lit("-")) { p.pos = p.pos + 1; i64 r = 0; if !mfp_mul(p, r) { return false; }; out = out - r; }
+        else { break; };
+    };
+    return true;
+};
+
+bool mfp_mul(MonoFP& p, i64& out) {
+    if !mfp_unary(p, out) { return false; };
+    while true {
+        mfp_skip(p);
+        if mfp_peek(p, sv_lit("*")) { p.pos = p.pos + 1; i64 r = 0; if !mfp_unary(p, r) { return false; }; out = out * r; }
+        else if mfp_peek(p, sv_lit("/")) { p.pos = p.pos + 1; i64 r = 0; if !mfp_unary(p, r) { return false; }; if r == 0 { return false; }; out = out / r; }
+        else if mfp_peek(p, sv_lit("%")) { p.pos = p.pos + 1; i64 r = 0; if !mfp_unary(p, r) { return false; }; if r == 0 { return false; }; out = out % r; }
+        else { break; };
+    };
+    return true;
+};
+
+bool mfp_unary(MonoFP& p, i64& out) {
+    mfp_skip(p);
+    if mfp_peek(p, sv_lit("!")) { if mfp_peek(p, sv_lit("!=")) { return false; }; p.pos = p.pos + 1; i64 r = 0; if !mfp_unary(p, r) { return false; }; if r == 0 { out = 1; } else { out = 0; }; return true; };
+    if mfp_peek(p, sv_lit("-")) { p.pos = p.pos + 1; i64 r = 0; if !mfp_unary(p, r) { return false; }; out = 0 - r; return true; };
+    if mfp_peek(p, sv_lit("~")) { p.pos = p.pos + 1; i64 r = 0; if !mfp_unary(p, r) { return false; }; out = ~r; return true; };
+    return mfp_prim(p, out);
+};
+
+bool mfp_prim(MonoFP& p, i64& out) {
+    mfp_skip(p);
+    if p.pos >= p.s.length { return false; };
+    if u8(p.s.data[p.pos]) == 40 {
+        p.pos = p.pos + 1;
+        i64 r = 0;
+        if !mfp_or(p, r) { return false; };
+        mfp_skip(p);
+        if p.pos >= p.s.length || u8(p.s.data[p.pos]) != 41 { return false; };
+        p.pos = p.pos + 1;
+        out = r;
+        return true;
+    };
+    if mfp_peek(p, sv_lit("true")) { p.pos = p.pos + 4; out = 1; return true; };
+    if mfp_peek(p, sv_lit("false")) { p.pos = p.pos + 5; out = 0; return true; };
+    let neg = false;
+    if u8(p.s.data[p.pos]) == 45 { neg = true; p.pos = p.pos + 1; };
+    usize st = p.pos;
+    i64 v = 0;
+    while p.pos < p.s.length {
+        u8 c = u8(p.s.data[p.pos]);
+        if c >= 48 && c <= 57 { v = v * 10 + i64(c - 48); p.pos = p.pos + 1; } else { break; };
+    };
+    if p.pos == st { return false; };
+    if neg { v = 0 - v; };
+    out = v;
+    return true;
+};
+
+// Folds a constant expression text to its decimal/bool form; returns the input
+// unchanged when it is not a constant expression.
+pub libAether::v0::str::StrView mono_fold_text(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView s) {
+    libAether::v0::str::StrView t = proc_trim(s);
+    if t.length == 0 { return t; };
+    MonoFP p = MonoFP { .s = t, .pos = 0, .ok = true };
+    i64 v = 0;
+    if !mfp_or(p, v) { return t; };
+    mfp_skip(p);
+    if p.pos != t.length { return t; };
+    text::TextBuf b;
+    text::tb_init(b);
+    text::tb_i64(a, b, v);
+    return text::tb_view(b);
+};
+
+// Evaluates a substituted constant AST expression (integers, bools, unary and
+// binary operators). Returns false when the node is not a constant.
+pub bool mono_eval_ast(ast::AstUnit& unit, u32 id, i64& out) {
+    ast::AstNode* n = ast::ast_get(unit, id);
+    if n == null { return false; };
+    if n->kind == ast::NodeKind::IntLit || n->kind == ast::NodeKind::CharLit || n->kind == ast::NodeKind::BoolLit {
+        out = i64(n->payload);
+        return true;
+    };
+    if n->kind == ast::NodeKind::Unary {
+        i64 x = 0;
+        if n->first_child == 0 || !mono_eval_ast(unit, n->first_child, x) { return false; };
+        if text::sv_eq_cstr(proc_trim(n->text), "-") { out = 0 - x; return true; };
+        if text::sv_eq_cstr(proc_trim(n->text), "!") { if x == 0 { out = 1; } else { out = 0; }; return true; };
+        if text::sv_eq_cstr(proc_trim(n->text), "~") { out = ~x; return true; };
+        return false;
+    };
+    if n->kind == ast::NodeKind::Call {
+        // Built-in type predicate: `fn_is_void<F>()`.
+        ast::AstNode* cal = ast::ast_get(unit, n->first_child);
+        if cal != null && (cal->kind == ast::NodeKind::Ident || cal->kind == ast::NodeKind::Path) {
+            if text::sv_eq_cstr(last_segment(cal->text), "fn_is_void") {
+                u32 ta = cal->next_sibling;
+                ast::AstNode* tan = ast::ast_get(unit, ta);
+                if tan != null && tan->kind == ast::NodeKind::TypeArg {
+                    libAether::v0::str::StrView t = proc_trim(tan->text);
+                    for (usize i = 0; i < usize(t.length); i = i + 1) {
+                        if u8(t.data[i]) == 40 {
+                            libAether::v0::str::StrView ret = proc_trim(libAether::v0::str::slice(t, 0, i));
+                            if text::sv_eq_cstr(ret, "void") { out = 1; } else { out = 0; };
+                            return true;
+                        };
+                    };
+                };
+                out = 0;
+                return true;
+            };
+        };
+        return false;
+    };
+    if n->kind == ast::NodeKind::Binary {
+        if n->first_child == 0 { return false; };
+        ast::AstNode* l = ast::ast_get(unit, n->first_child);
+        if l == null || l->next_sibling == 0 { return false; };
+        i64 x = 0;
+        i64 y = 0;
+        if !mono_eval_ast(unit, n->first_child, x) { return false; };
+        if !mono_eval_ast(unit, l->next_sibling, y) { return false; };
+        libAether::v0::str::StrView op = proc_trim(n->text);
+        if text::sv_eq_cstr(op, "+") { out = x + y; return true; };
+        if text::sv_eq_cstr(op, "-") { out = x - y; return true; };
+        if text::sv_eq_cstr(op, "*") { out = x * y; return true; };
+        if text::sv_eq_cstr(op, "/") { if y == 0 { return false; }; out = x / y; return true; };
+        if text::sv_eq_cstr(op, "%") { if y == 0 { return false; }; out = x % y; return true; };
+        if text::sv_eq_cstr(op, "==") { if x == y { out = 1; } else { out = 0; }; return true; };
+        if text::sv_eq_cstr(op, "!=") { if x != y { out = 1; } else { out = 0; }; return true; };
+        if text::sv_eq_cstr(op, "<") { if x < y { out = 1; } else { out = 0; }; return true; };
+        if text::sv_eq_cstr(op, "<=") { if x <= y { out = 1; } else { out = 0; }; return true; };
+        if text::sv_eq_cstr(op, ">") { if x > y { out = 1; } else { out = 0; }; return true; };
+        if text::sv_eq_cstr(op, ">=") { if x >= y { out = 1; } else { out = 0; }; return true; };
+        if text::sv_eq_cstr(op, "&&") { if x != 0 && y != 0 { out = 1; } else { out = 0; }; return true; };
+        if text::sv_eq_cstr(op, "||") { if x != 0 || y != 0 { out = 1; } else { out = 0; }; return true; };
+        return false;
+    };
+    return false;
+};
+
+// Qualifies one type argument written in `scope` using the shared symbol table
+// (for example `SourceFile` in module `source` -> `source::SourceFile`).
+pub libAether::v0::str::StrView mono_qualify_arg(process::Program& prog, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView arg, libAether::v0::str::StrView scope) {
+    libAether::v0::str::StrView t = proc_trim(arg);
+    if t.length == 0 { return t; };
+    for (usize i = 0; i < t.length; i = i + 1) {
+        u8 c = u8(t.data[i]);
+        if c == 60 || c == 40 || c == 41 || c == 62 { return t; };
+    };
+    i32 hit = resolve_name(prog, a, scope, t);
+    if hit != 0 {
+        ProcSym s = prog.syms[usize(hit - 1)];
+        if s.kind == ProcKind::PKStruct || s.kind == ProcKind::PKEnum || s.kind == ProcKind::PKEnumStruct {
+            return s.qname;
+        };
+    };
+    return t;
+};
+
+// Clones the subtree at `id` with type substitutions applied to type texts.
+// Appends a copy of subtree `tid` (from `tmp`) to `unit`. Spans are cleared.
+u32 mono_append_subtree(ast::AstUnit& unit, libAether::v0::alloc::Arena& a, ast::AstUnit& tmp, u32 tid) {
+    ast::AstNode* src = ast::ast_get(tmp, tid);
+    if src == null { return 0; };
+    ast::AstNode copy = *src;
+    u32 old_first = copy.first_child;
+    copy.parent = 0;
+    copy.first_child = 0;
+    copy.last_child = 0;
+    copy.next_sibling = 0;
+    copy.span = source::span_make(0, 0, 0);
+    u32 new_id = mono_append_node(unit, a, copy);
+    if new_id == 0 { return 0; };
+    u32 prev = 0;
+    u32 ch = old_first;
+    while ch != 0 {
+        ast::AstNode* oldn = ast::ast_get(tmp, ch);
+        if oldn == null { break; };
+        u32 nxt = oldn->next_sibling;
+        u32 cid = mono_append_subtree(unit, a, tmp, ch);
+        if cid == 0 { break; };
+        ast::AstNode* cn = ast::ast_get(unit, cid);
+        if cn != null { cn->parent = new_id; };
+        if prev == 0 {
+            ast::AstNode* nn = ast::ast_get(unit, new_id);
+            if nn != null { nn->first_child = cid; };
+        } else {
+            ast::AstNode* pn = ast::ast_get(unit, prev);
+            if pn != null { pn->next_sibling = cid; };
+        };
+        prev = cid;
+        ch = nxt;
+    };
+    return new_id;
+};
+
+// Parses expression text `text` with the shared parser and appends the
+// expression subtree to `unit`. Returns 0 when the text does not parse.
+pub u32 mono_splice_expr(ast::AstUnit& unit, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView text) {
+    if text.length == 0 { return 0; };
+    text::TextBuf b;
+    text::tb_init(b);
+    text::tb_str(a, b, "i32 __mono_expr() { return (");
+    text::tb_view_add(a, b, text);
+    text::tb_str(a, b, "); };");
+    source::SourceManager sm;
+    source::sm_init(sm);
+    u32 fid = source::sm_add_file(sm, a, "<mono>", text::tb_view(b));
+    diag::DiagList dl;
+    diag::dl_init(dl);
+    token::TokenList tl = lexer::lex_file(sm, a, fid, dl);
+    ast::AstUnit tmp = parser::parse_unit(sm, a, tl, dl, fid);
+    if dl.len > 0 || tmp.len == 0 { return 0; };
+    u32 ch = tmp.nodes[0].first_child;
+    while ch != 0 {
+        ast::AstNode* fn = ast::ast_get(tmp, ch);
+        if fn == null { break; };
+        if fn->kind == ast::NodeKind::Function {
+            u32 bc = fn->first_child;
+            while bc != 0 {
+                ast::AstNode* blk = ast::ast_get(tmp, bc);
+                if blk == null { break; };
+                if blk->kind == ast::NodeKind::Block {
+                    u32 st = blk->first_child;
+                    if st != 0 {
+                        ast::AstNode* sn = ast::ast_get(tmp, st);
+                        if sn != null && sn->kind == ast::NodeKind::Return && sn->first_child != 0 {
+                            return mono_append_subtree(unit, a, tmp, sn->first_child);
+                        };
+                    };
+                };
+                bc = ast::ast_get(tmp, bc)->next_sibling;
+            };
+        };
+        ch = ast::ast_get(tmp, ch)->next_sibling;
+    };
+    return 0;
+};
+
+pub u32 mono_clone(ast::AstUnit& unit, libAether::v0::alloc::Arena& a, u32 id, process::MonoSubst* subs, usize nsubs) {
+    ast::AstNode* src = ast::ast_get(unit, id);
+    if src == null { return 0; };
+    ast::AstNode copy = *src;
+    u32 old_first = copy.first_child;
+    u32 old_parent = copy.parent;
+    copy.parent = 0;
+    copy.first_child = 0;
+    copy.last_child = 0;
+    copy.next_sibling = 0;
+    if nsubs > 0 {
+        switch (copy.kind) {
+            ast::NodeKind::Function: { copy.text2 = mono_subst(a, copy.text2, subs, nsubs); break; };
+            ast::NodeKind::Param: { copy.text2 = mono_subst(a, copy.text2, subs, nsubs); break; };
+            ast::NodeKind::Field: { copy.text2 = mono_subst(a, copy.text2, subs, nsubs); break; };
+            ast::NodeKind::Let: { copy.text2 = mono_subst(a, copy.text2, subs, nsubs); break; };
+            ast::NodeKind::Global: { copy.text2 = mono_subst(a, copy.text2, subs, nsubs); break; };
+            ast::NodeKind::TypeRef: { copy.text = mono_subst(a, copy.text, subs, nsubs); break; };
+            ast::NodeKind::TypeArg: { copy.text = mono_fold_text(a, mono_subst(a, copy.text, subs, nsubs)); break; };
+            ast::NodeKind::StructInit: { copy.text = mono_subst(a, copy.text, subs, nsubs); break; };
+            // Switch labels can name generic variants: `Result<T, E>::Ok`.
+            ast::NodeKind::Case: { copy.text = mono_subst(a, copy.text, subs, nsubs); break; };
+            ast::NodeKind::Path: { copy.text = mono_subst(a, copy.text, subs, nsubs); break; };
+            ast::NodeKind::Ident: {
+                // Type parameter in `T(x)` conversions and value parameters in
+                // expressions (`N`, `N - 1`). A numeric or bool value becomes a
+                // literal node so constant conditions fold.
+                for (usize k = 0; k < nsubs; k = k + 1) {
+                    if libAether::v0::str::eq(subs[k].from, copy.text) {
+                        if subs[k].is_value {
+                            // Value/reference argument: splice the parsed
+                            // expression so casts, member access and enum
+                            // paths remain real AST nodes in both backends.
+                            // Substitute only the OTHER parameters, so an argument
+                            // text like `origin.x` is not touched by its own `x`.
+                            MonoSubst* oth = libAether::v0::alloc::arena_alloc_type<process::MonoSubst>(a, nsubs + 1);
+                            usize noth = 0;
+                            if oth != null {
+                                for (usize j = 0; j < nsubs; j = j + 1) {
+                                    if j != k { oth[noth] = subs[j]; noth = noth + 1; };
+                                };
+                            };
+                            libAether::v0::str::StrView stxt = mono_subst(a, subs[k].to, oth, noth);
+                            u32 sid = mono_splice_expr(unit, a, stxt);
+                            if sid != 0 { return sid; };
+                        };
+                        copy.text = subs[k].to;
+                        i64 iv = 0;
+                        if mono_text_int(copy.text, iv) {
+                            copy.kind = ast::NodeKind::IntLit;
+                            copy.payload = u64(iv);
+                        } else if text::sv_eq_cstr(proc_trim(copy.text), "true") {
+                            copy.kind = ast::NodeKind::BoolLit;
+                            copy.payload = 1;
+                        } else if text::sv_eq_cstr(proc_trim(copy.text), "false") {
+                            copy.kind = ast::NodeKind::BoolLit;
+                            copy.payload = 0;
+                        };
+                        break;
+                    };
+                };
+                break;
+            };
+            default: { };
+        };
+    };
+    u32 new_id = mono_append_node(unit, a, copy);
+    if new_id == 0 { return 0; };
+    u32 prev = 0;
+    u32 ch = old_first;
+    while ch != 0 {
+        ast::AstNode* oldn = ast::ast_get(unit, ch);
+        if oldn == null { break; };
+        u32 next = oldn->next_sibling;
+        u32 cid = mono_clone(unit, a, ch, subs, nsubs);
+        if cid == 0 { break; };
+        ast::AstNode* cn = ast::ast_get(unit, cid);
+        if cn != null { cn->parent = new_id; };
+        if prev == 0 {
+            ast::AstNode* nn = ast::ast_get(unit, new_id);
+            if nn != null { nn->first_child = cid; };
+        } else {
+            ast::AstNode* pn = ast::ast_get(unit, prev);
+            if pn != null { pn->next_sibling = cid; };
+        };
+        prev = cid;
+        ch = next;
+    };
+    // Fold a constant `if` (for example `if N == 0 { ... }`) into a block with
+    // only the selected branch, so recursive value generics terminate.
+    ast::AstNode* nn = ast::ast_get(unit, new_id);
+    if nn != null && nn->kind == ast::NodeKind::If {
+        u32 cond = nn->first_child;
+        ast::AstNode* cn = ast::ast_get(unit, cond);
+        u32 thenb = 0;
+        u32 elseb = 0;
+        if cn != null {
+            thenb = cn->next_sibling;
+            ast::AstNode* tn = ast::ast_get(unit, thenb);
+            if tn != null { elseb = tn->next_sibling; };
+        };
+        i64 cv = 0;
+        if cond != 0 && mono_eval_ast(unit, cond, cv) {
+            u32 chosen = 0;
+            if cv != 0 { chosen = thenb; } else { chosen = elseb; };
+            nn->kind = ast::NodeKind::Block;
+            nn->text = sv_empty();
+            nn->first_child = 0;
+            nn->last_child = 0;
+            if chosen != 0 {
+                ast::AstNode* chb = ast::ast_get(unit, chosen);
+                if chb != null && chb->kind == ast::NodeKind::Block {
+                    nn->first_child = chb->first_child;
+                    u32 q = chb->first_child;
+                    while q != 0 {
+                        ast::AstNode* qn = ast::ast_get(unit, q);
+                        if qn == null { break; };
+                        qn->parent = new_id;
+                        q = qn->next_sibling;
+                    };
+                } else if chb != null {
+                    nn->first_child = chosen;
+                    chb->parent = new_id;
+                    chb->next_sibling = 0;
+                };
+            };
+        };
+    };
+    return new_id;
+};
+
+// Splits `Box<u32, ...>` into its base name.
+pub libAether::v0::str::StrView mono_generic_base(Program& prog, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView full) {
+    typetext::TypeText tt;
+    if !typetext::parse(prog.type_pattern, a, full, tt) { return proc_trim(full); };
+    return tt.head;
+};
+
+// Instantiates a generic function (or generic method) for `targs` and caches it.
+pub u32 mono_fn(ast::AstUnit& unit, libAether::v0::alloc::Arena& a, MonoCache& cache, u32 fn_node, libAether::v0::str::StrView* targs, usize ntargs) {
+    text::TextBuf kb;
+    text::tb_init(kb);
+    text::tb_putc(a, kb, 'F');
+    text::tb_u32(a, kb, fn_node);
+    text::tb_putc(a, kb, ':');
+    for (usize i = 0; i < ntargs; i = i + 1) {
+        if i > 0 { text::tb_putc(a, kb, ','); };
+        text::tb_view_add(a, kb, targs[i]);
+    };
+    libAether::v0::str::StrView key = text::tb_view(kb);
+    u32 hit = mono_cache_get(cache, key);
+    if hit != 0 { return hit; };
+    MonoSubst* subs = libAether::v0::alloc::arena_alloc_type<process::MonoSubst>(a, ntargs + 1);
+    if subs == null { return 0; };
+    usize nsubs = 0;
+    ast::AstNode* fn = ast::ast_get(unit, fn_node);
+    if fn == null { return 0; };
+    u32 ch = fn->first_child;
+    usize ti = 0;
+    while ch != 0 {
+        ast::AstNode* tn = ast::ast_get(unit, ch);
+        if tn != null && tn->kind == ast::NodeKind::TypeParam {
+            if is_type_array_constraint(tn->text2) {
+                // Variadic type parameter: one name binds all remaining args.
+                if ti < ntargs {
+                    text::TextBuf jb;
+                    text::tb_init(jb);
+                    for (usize aj = ti; aj < ntargs; aj = aj + 1) {
+                        if aj > ti { text::tb_putc(a, jb, ','); };
+                        text::tb_view_add(a, jb, targs[aj]);
+                    };
+                    subs[nsubs] = MonoSubst { .from = tn->text, .to = text::tb_view(jb), .is_value = false, .is_array = true };
+                    nsubs = nsubs + 1;
+                };
+                ti = ntargs;
+            } else if ti < ntargs {
+                let isv = tn->text2.length > 0 && !text::sv_eq_cstr(proc_trim(tn->text2), "type") && !tmpl_constraint_is_trait(unit, tn->text2);
+                subs[nsubs] = MonoSubst { .from = tn->text, .to = targs[ti], .is_value = isv, .is_array = false };
+                nsubs = nsubs + 1;
+                ti = ti + 1;
+            } else {
+                ti = ti + 1;
+            };
+        };
+        ch = tn->next_sibling;
+    };
+    u32 inst = mono_clone(unit, a, fn_node, subs, nsubs);
+    if inst != 0 { mono_cache_put(cache, a, key, inst); };
+    return inst;
+};
+
+// Splits generic parameter text `<T: type, N: u32>` (the struct text2 form)
+// into names and value-parameter flags. Returns the number of parameters.
+pub usize mono_parse_params_u(ast::AstUnit* unit, libAether::v0::str::StrView t2, libAether::v0::str::StrView* names, bool* isvals, bool* isvars, usize cap) {
+    libAether::v0::str::StrView t = proc_trim(t2);
+    usize a = 0;
+    usize b = t.length;
+    if b > 0 && u8(t.data[0]) == 60 { a = 1; };
+    if b > a && u8(t.data[b - 1]) == 62 { b = b - 1; };
+    libAether::v0::str::StrView inner = libAether::v0::str::slice(t, a, b);
+    usize outn = 0;
+    usize seg = 0;
+    i32 depth = 0;
+    for (usize i = 0; i <= inner.length; i = i + 1) {
+        let sep = false;
+        if i == inner.length { sep = true; }
+        else {
+            u8 c = u8(inner.data[i]);
+            if c == 60 || c == 40 { depth = depth + 1; }
+            else if c == 62 || c == 41 { if depth > 0 { depth = depth - 1; }; }
+            else if c == 44 && depth == 0 { sep = true; };
+        };
+        if sep {
+            libAether::v0::str::StrView part = proc_trim(libAether::v0::str::slice(inner, seg, i));
+            seg = i + 1;
+            if part.length == 0 { continue; };
+            usize col = part.length;
+            for (usize k = 0; k < part.length; k = k + 1) {
+                if u8(part.data[k]) == 58 { col = k; break; };
+            };
+            libAether::v0::str::StrView nm = proc_trim(libAether::v0::str::slice(part, 0, col));
+            bool isval = false;
+            bool isvar = false;
+            if col < part.length {
+                libAether::v0::str::StrView cons = proc_trim(libAether::v0::str::slice(part, col + 1, part.length));
+                if is_type_array_constraint(cons) { isvar = true; }
+                else if !text::sv_eq_cstr(cons, "type") && (unit == null || !tmpl_constraint_is_trait(*unit, cons)) { isval = true; };
+            };
+            if nm.length > 0 && outn < cap {
+                names[outn] = nm;
+                isvals[outn] = isval;
+                isvars[outn] = isvar;
+                outn = outn + 1;
+            };
+        };
+    };
+    return outn;
+};
+
+pub usize mono_parse_params(libAether::v0::str::StrView t2, libAether::v0::str::StrView* names, bool* isvals, bool* isvars, usize cap) {
+    return mono_parse_params_u(null, t2, names, isvals, isvars, cap);
+};
+
+bool tmpl_builtin_type(libAether::v0::str::StrView b) {
+    if text::sv_eq_cstr(b, "u8") || text::sv_eq_cstr(b, "u16") || text::sv_eq_cstr(b, "u32") || text::sv_eq_cstr(b, "u64") { return true; };
+    if text::sv_eq_cstr(b, "i8") || text::sv_eq_cstr(b, "i16") || text::sv_eq_cstr(b, "i32") || text::sv_eq_cstr(b, "i64") { return true; };
+    if text::sv_eq_cstr(b, "f32") || text::sv_eq_cstr(b, "f64") || text::sv_eq_cstr(b, "bool") || text::sv_eq_cstr(b, "c8") { return true; };
+    if text::sv_eq_cstr(b, "usize") || text::sv_eq_cstr(b, "isize") || text::sv_eq_cstr(b, "str") { return true; };
+    return false;
+};
+
+bool tmpl_primitive_method(libAether::v0::str::StrView m) {
+    if text::sv_eq_cstr(m, "len") || text::sv_eq_cstr(m, "as") || text::sv_eq_cstr(m, "toString") { return true; };
+    if text::sv_eq_cstr(m, "wrapping_add") || text::sv_eq_cstr(m, "wrapping_sub") || text::sv_eq_cstr(m, "wrapping_mul") { return true; };
+    if text::sv_eq_cstr(m, "saturating_add") || text::sv_eq_cstr(m, "saturating_sub") { return true; };
+    if text::sv_eq_cstr(m, "add") || text::sv_eq_cstr(m, "sub") || text::sv_eq_cstr(m, "mul") { return true; };
+    if text::sv_eq_cstr(m, "min") || text::sv_eq_cstr(m, "max") || text::sv_eq_cstr(m, "abs") { return true; };
+    return false;
+};
+
+libAether::v0::str::StrView tmpl_base_of(libAether::v0::str::StrView t) {
+    libAether::v0::str::StrView x = proc_trim(t);
+    if x.length > 0 && u8(x.data[0]) == 38 { x = proc_trim(libAether::v0::str::slice(x, 1, x.length)); };
+    for (usize i = 0; i < x.length; i = i + 1) {
+        if u8(x.data[i]) == 60 || u8(x.data[i]) == 91 || u8(x.data[i]) == 42 || u8(x.data[i]) == 38 || u8(x.data[i]) == 32 { return proc_trim(libAether::v0::str::slice(x, 0, i)); };
+    };
+    return x;
+};
+
+// Checks whether `concrete` has a field/method `member`. Returns true when the
+// type cannot be resolved locally (do not report uncertain errors).
+bool tmpl_concrete_has_member(ast::AstUnit& unit, libAether::v0::str::StrView concrete, libAether::v0::str::StrView member, bool& known) {
+    known = true;
+    libAether::v0::str::StrView base = tmpl_base_of(concrete);
+    libAether::v0::str::StrView last = base;
+    for (usize i = 0; i + 2 <= base.length; i = i + 1) {
+        if u8(base.data[i]) == 58 && u8(base.data[i + 1]) == 58 { last = libAether::v0::str::slice(base, i + 2, base.length); };
+    };
+    if tmpl_builtin_type(base) || tmpl_builtin_type(last) { return tmpl_primitive_method(member); };
+    for (usize i = 0; i < unit.len; i = i + 1) {
+        ast::AstNode n = unit.nodes[i];
+        if n.kind != ast::NodeKind::Struct && n.kind != ast::NodeKind::EnumStruct { continue; };
+        if !libAether::v0::str::eq(n.text, base) && !libAether::v0::str::eq(n.text, last) { continue; };
+        u32 ch = n.first_child;
+        while ch != 0 {
+            ast::AstNode* c = ast::ast_get(unit, ch);
+            if c == null { break; };
+            if (c->kind == ast::NodeKind::Field || c->kind == ast::NodeKind::Function) && libAether::v0::str::eq(c->text, member) { return true; };
+            ch = c->next_sibling;
+        };
+        return false;
+    };
+    known = false;
+    return true;
+};
+
+void tmpl_walk_members(ast::AstUnit& unit, u32 id, libAether::v0::str::StrView* pvalnames, libAether::v0::str::StrView* pnames, libAether::v0::str::StrView* pcons, libAether::v0::str::StrView* pconcrete, usize np, libAether::v0::str::StrView* tnames, libAether::v0::str::StrView* tcons, libAether::v0::str::StrView* tconcrete, usize ntp, libAether::v0::str::StrView tmpl_name, libAether::v0::alloc::Arena& a, diag::DiagList& diags, source::Span sp) {
+    if id == 0 || usize(id) > unit.len { return; };
+    ast::AstNode* n = &unit.nodes[usize(id - 1)];
+    if n->kind == ast::NodeKind::TypeParam || n->kind == ast::NodeKind::Param { return; };
+    if n->kind == ast::NodeKind::Member {
+        u32 base = n->first_child;
+        while base != 0 {
+            ast::AstNode* bn = ast::ast_get(unit, base);
+            if bn == null { break; };
+            if bn->kind == ast::NodeKind::Member || bn->kind == ast::NodeKind::Index || bn->kind == ast::NodeKind::ArrowCall || bn->kind == ast::NodeKind::Call {
+                if bn->first_child == 0 { break; };
+                base = bn->first_child;
+                continue;
+            };
+            break;
+        };
+        ast::AstNode* bn = ast::ast_get(unit, base);
+        if bn != null && bn->kind == ast::NodeKind::Ident {
+            usize pi = np;
+            for (usize k = 0; k < np; k = k + 1) { if libAether::v0::str::eq(pvalnames[k], bn->text) { pi = k; break; } };
+            if pi < np {
+                libAether::v0::str::StrView cons = pcons[pi];
+                libAether::v0::str::StrView concrete = pconcrete[pi];
+                bool known = true;
+                bool has = tmpl_concrete_has_member(unit, concrete, n->text, known);
+                if !has && known {
+                    bool is_trait = tmpl_constraint_is_trait(unit, cons);
+                    text::TextBuf mb;
+                    text::tb_init(mb);
+                    text::tb_str(a, mb, "template `");
+                    text::tb_view_add(a, mb, tmpl_name);
+                    text::tb_str(a, mb, "`: parameter `");
+                    text::tb_view_add(a, mb, pnames[pi]);
+                    if is_trait {
+                        text::tb_str(a, mb, "` breaks trait bound `");
+                        text::tb_view_add(a, mb, proc_trim(cons));
+                        text::tb_str(a, mb, "`: operation `");
+                        text::tb_view_add(a, mb, bn->text);
+                        text::tb_str(a, mb, ".");
+                        text::tb_view_add(a, mb, n->text);
+                        text::tb_str(a, mb, "` needs member `");
+                        text::tb_view_add(a, mb, n->text);
+                        text::tb_str(a, mb, "`, but type `");
+                        text::tb_view_add(a, mb, concrete);
+                        text::tb_str(a, mb, "` lacks trait `");
+                        text::tb_view_add(a, mb, proc_trim(cons));
+                        text::tb_str(a, mb, "`");
+                    } else {
+                        text::tb_str(a, mb, "` breaks bound `");
+                        text::tb_view_add(a, mb, proc_trim(cons));
+                        text::tb_str(a, mb, "`: operation `");
+                        text::tb_view_add(a, mb, bn->text);
+                        text::tb_str(a, mb, ".");
+                        text::tb_view_add(a, mb, n->text);
+                        text::tb_str(a, mb, "` needs member `");
+                        text::tb_view_add(a, mb, n->text);
+                        text::tb_str(a, mb, "`, but type `");
+                        text::tb_view_add(a, mb, concrete);
+                        text::tb_str(a, mb, "` has no member `");
+                        text::tb_view_add(a, mb, n->text);
+                        text::tb_str(a, mb, "`");
+                    };
+                    proc_err(diags, a, 3007, sp, text::tb_view(mb), sv_lit("pass a type that provides the member, or add a trait bound and apply the trait to that type"));
+                    return;
+                };
+            };
+        };
+    };
+    u32 ch = n->first_child;
+    while ch != 0 {
+        u32 nx = unit.nodes[usize(ch - 1)].next_sibling;
+        tmpl_walk_members(unit, ch, pvalnames, pnames, pcons, pconcrete, np, tnames, tcons, tconcrete, ntp, tmpl_name, a, diags, sp);
+        ch = nx;
+    };
+};
+
+void tmpl_check_fn_node(ast::AstUnit& unit, u32 fn_id, libAether::v0::str::StrView* tnames, libAether::v0::str::StrView* tcons, libAether::v0::str::StrView* tconcrete, usize ntp, libAether::v0::str::StrView tmpl_name, libAether::v0::alloc::Arena& a, diag::DiagList& diags, source::Span sp) {
+    ast::AstNode* fn = ast::ast_get(unit, fn_id);
+    if fn == null || fn->kind != ast::NodeKind::Function { return; };
+    libAether::v0::str::StrView* pvalnames = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(a, 16);
+    libAether::v0::str::StrView* pnames = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(a, 16);
+    libAether::v0::str::StrView* pcons = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(a, 16);
+    libAether::v0::str::StrView* pconcrete = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(a, 16);
+    if pvalnames == null || pnames == null || pcons == null || pconcrete == null { return; };
+    usize np = 0;
+    u32 ch = fn->first_child;
+    while ch != 0 {
+        ast::AstNode* c = ast::ast_get(unit, ch);
+        if c == null { break; };
+        if c->kind == ast::NodeKind::Param && np < 16 {
+            libAether::v0::str::StrView pt = proc_trim(c->text2);
+            for (usize k = 0; k < ntp; k = k + 1) {
+                if libAether::v0::str::eq(pt, tnames[k]) {
+                    pvalnames[np] = c->text;
+                    pnames[np] = tnames[k];
+                    pcons[np] = tcons[k];
+                    pconcrete[np] = tconcrete[k];
+                    np = np + 1;
+                    break;
+                };
+            };
+        };
+        ch = c->next_sibling;
+    };
+    if np == 0 { return; };
+    ch = fn->first_child;
+    while ch != 0 {
+        u32 nx = unit.nodes[usize(ch - 1)].next_sibling;
+        tmpl_walk_members(unit, ch, pvalnames, pnames, pcons, pconcrete, np, tnames, tcons, tconcrete, ntp, tmpl_name, a, diags, sp);
+        ch = nx;
+    };
+};
+
+// Validates a generic function or generic struct instantiation against its
+// parameter bounds and the concrete type arguments. Emits E3007 naming the
+// template, parameter, bound and operation on failure.
+pub bool tmpl_validate_instance(ast::AstUnit& unit, libAether::v0::alloc::Arena& a, u32 decl_node, libAether::v0::str::StrView* targs, usize ntargs, diag::DiagList& diags, source::Span sp, libAether::v0::str::StrView tmpl_name) {
+    ast::AstNode* dn = ast::ast_get(unit, decl_node);
+    if dn == null { return true; };
+    usize before_diag = diags.len;
+    libAether::v0::str::StrView* tnames = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(a, 16);
+    libAether::v0::str::StrView* tcons = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(a, 16);
+    libAether::v0::str::StrView* tconcrete = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(a, 16);
+    if tnames == null || tcons == null || tconcrete == null { return true; };
+    usize ntp = 0;
+    if dn->kind == ast::NodeKind::Function {
+        u32 ch = dn->first_child;
+        usize ti = 0;
+        while ch != 0 {
+            ast::AstNode* c = ast::ast_get(unit, ch);
+            if c == null { break; };
+            if c->kind == ast::NodeKind::TypeParam && ntp < 16 {
+                libAether::v0::str::StrView cons = proc_trim(c->text2);
+                if is_type_array_constraint(cons) { ti = ntargs; }
+                else if ti < ntargs {
+                    tnames[ntp] = c->text;
+                    tcons[ntp] = cons;
+                    tconcrete[ntp] = proc_trim(targs[ti]);
+                    ntp = ntp + 1;
+                    ti = ti + 1;
+                } else { ti = ti + 1; };
+            };
+            ch = c->next_sibling;
+        };
+        if ntp > 0 { tmpl_check_fn_node(unit, decl_node, tnames, tcons, tconcrete, ntp, tmpl_name, a, diags, sp); }
+        return diags.len == before_diag;
+    };
+    if dn->kind == ast::NodeKind::Struct || dn->kind == ast::NodeKind::EnumStruct {
+        libAether::v0::str::StrView* pn = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(a, 16);
+        bool* pv = libAether::v0::alloc::arena_alloc_type<bool>(a, 16);
+        bool* pa = libAether::v0::alloc::arena_alloc_type<bool>(a, 16);
+        if pn == null || pv == null || pa == null { return true; };
+        usize np = mono_parse_params_u(&unit, dn->text2, pn, pv, pa, 16);
+        usize ai = 0;
+        usize k = 0;
+        while k < np && ntp < 16 {
+            if pa[k] { ai = ntargs; }
+            else if ai < ntargs {
+                tnames[ntp] = pn[k];
+                tcons[ntp] = sv_lit("type");
+                tconcrete[ntp] = proc_trim(targs[ai]);
+                ntp = ntp + 1;
+                ai = ai + 1;
+            } else { ai = ai + 1; };
+            k = k + 1;
+        };
+        if ntp > 0 {
+            u32 ch = dn->first_child;
+            while ch != 0 {
+                ast::AstNode* c = ast::ast_get(unit, ch);
+                if c == null { break; };
+                if c->kind == ast::NodeKind::Function { tmpl_check_fn_node(unit, ch, tnames, tcons, tconcrete, ntp, tmpl_name, a, diags, sp); };
+                ch = c->next_sibling;
+            };
+        };
+        return diags.len == before_diag;
+    };
+    return true;
+};
+
+// Fallback diagnostic when instantiation fails after bound validation. It never
+// emits a bare "instantiation failed": it names the template, parameter, bound
+// and concrete type argument.
+pub void tmpl_emit_fallback(ast::AstUnit& unit, libAether::v0::alloc::Arena& a, u32 decl_node, libAether::v0::str::StrView* targs, usize ntargs, diag::DiagList& diags, source::Span sp, libAether::v0::str::StrView tmpl_name) {
+    libAether::v0::str::StrView pname = sv_lit("T");
+    libAether::v0::str::StrView bound = sv_lit("type");
+    libAether::v0::str::StrView conc = sv_lit("unknown");
+    if ntargs > 0 { conc = proc_trim(targs[0]); };
+    ast::AstNode* dn = ast::ast_get(unit, decl_node);
+    if dn != null && dn->kind == ast::NodeKind::Function {
+        u32 ch = dn->first_child;
+        while ch != 0 {
+            ast::AstNode* c = ast::ast_get(unit, ch);
+            if c == null { break; };
+            if c->kind == ast::NodeKind::TypeParam {
+                pname = c->text;
+                libAether::v0::str::StrView b = proc_trim(c->text2);
+                if b.length > 0 { bound = b; };
+                break;
+            };
+            ch = c->next_sibling;
+        };
+    };
+    text::TextBuf mb;
+    text::tb_init(mb);
+    text::tb_str(a, mb, "template `");
+    text::tb_view_add(a, mb, tmpl_name);
+    text::tb_str(a, mb, "`: parameter `");
+    text::tb_view_add(a, mb, pname);
+    text::tb_str(a, mb, "` breaks bound `");
+    text::tb_view_add(a, mb, bound);
+    text::tb_str(a, mb, "`: operation `instantiate` failed for type `");
+    text::tb_view_add(a, mb, conc);
+    text::tb_str(a, mb, "`");
+    diag::diag_error(diags, a, 3007, sp, text::tb_view(mb), sv_lit("use a type argument that satisfies the template parameter bound"));
+};
+
+// Appends `child` as the last child of `parent` in the unit.
+pub void mono_append_child(ast::AstUnit& unit, u32 parent, u32 child) {
+    ast::AstNode* pn = ast::ast_get(unit, parent);
+    ast::AstNode* cn = ast::ast_get(unit, child);
+    if pn == null || cn == null { return; };
+    cn->parent = parent;
+    cn->next_sibling = 0;
+    if pn->first_child == 0 { pn->first_child = child; return; };
+    u32 c = pn->first_child;
+    while true {
+        ast::AstNode* x = ast::ast_get(unit, c);
+        if x == null { return; };
+        if x->next_sibling == 0 { x->next_sibling = child; return; };
+        c = x->next_sibling;
+    };
+};
+
+// True when the clone node already has a child function called `name`.
+bool mono_has_method(ast::AstUnit& unit, u32 node, libAether::v0::str::StrView name) {
+    ast::AstNode* n = ast::ast_get(unit, node);
+    if n == null { return false; };
+    u32 ch = n->first_child;
+    while ch != 0 {
+        ast::AstNode* c = ast::ast_get(unit, ch);
+        if c == null { break; };
+        if c->kind == ast::NodeKind::Function && libAether::v0::str::eq(c->text, name) { return true; };
+        ch = c->next_sibling;
+    };
+    return false;
+};
+
+// True when the struct clone already has a method with the same name,
+// parameter count and generic status. Generic and non-generic overloads with
+// the same arity can coexist.
+bool mono_has_method_sig(ast::AstUnit& unit, u32 node, libAether::v0::str::StrView name, u32 params, bool isgen) {
+    ast::AstNode* n = ast::ast_get(unit, node);
+    if n == null { return false; };
+    u32 ch = n->first_child;
+    while ch != 0 {
+        ast::AstNode* c = ast::ast_get(unit, ch);
+        if c == null { break; };
+        if c->kind == ast::NodeKind::Function && libAether::v0::str::eq(c->text, name) {
+            u32 np = 0;
+            let hasgen = false;
+            u32 cc = c->first_child;
+            while cc != 0 {
+                ast::AstNode* cn = ast::ast_get(unit, cc);
+                if cn == null { break; };
+                if cn->kind == ast::NodeKind::Param { np = np + 1; };
+                if cn->kind == ast::NodeKind::TypeParam { hasgen = true; };
+                cc = cn->next_sibling;
+            };
+            if np == params && hasgen == isgen { return true; };
+        };
+        ch = c->next_sibling;
+    };
+    return false;
+};
+
+// Shared struct instantiation. When `prog` is given, the clone also carries the
+// extension methods bound to `base_qname` (provide/define, skipped when the
+// template already has a concrete method of the same name).
+// `key_scope` keeps instance caches apart for same-named types in different modules.
+u32 mono_struct_impl(ast::AstUnit& unit, libAether::v0::alloc::Arena& a, MonoCache& cache, libAether::v0::str::StrView full, u32 base_id, libAether::v0::str::StrView key_scope, Program& prog, libAether::v0::str::StrView base_qname, u32* unit_base, usize unit_count) {
+    libAether::v0::str::StrView trimmed = proc_trim(full);
+    text::TextBuf kb;
+    text::tb_init(kb);
+    text::tb_putc(a, kb, 'S');
+    if key_scope.length > 0 {
+        text::tb_view_add(a, kb, key_scope);
+        text::tb_putc(a, kb, '>');
+    };
+    text::tb_view_add(a, kb, trimmed);
+    libAether::v0::str::StrView key = text::tb_view(kb);
+    u32 hit = mono_cache_get(cache, key);
+    if hit != 0 { return hit; };
+    if base_id == 0 { return 0; };
+    ast::AstNode* bn = ast::ast_get(unit, base_id);
+    if bn == null { return 0; };
+    if bn->kind != ast::NodeKind::Struct && bn->kind != ast::NodeKind::EnumStruct { return 0; };
+    libAether::v0::str::StrView* targs = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(a, usize(16));
+    MonoSubst* subs = libAether::v0::alloc::arena_alloc_type<process::MonoSubst>(a, usize(16));
+    libAether::v0::str::StrView* pnames = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(a, usize(16));
+    bool* pisvals = libAether::v0::alloc::arena_alloc_type<bool>(a, usize(16));
+    bool* pisvars = libAether::v0::alloc::arena_alloc_type<bool>(a, usize(16));
+    if targs == null || subs == null || pnames == null || pisvals == null || pisvars == null { return 0; };
+    typetext::TypeText mt;
+    let mok = typetext::parse(prog.type_pattern, a, trimmed, mt);
+    usize ntargs = 0;
+    if mok { ntargs = mt.generic_args.len; };
+    if ntargs > 16 { ntargs = 16; };
+    usize tk = 0;
+    while tk < ntargs { targs[tk] = mt.generic_args.items[tk]; tk = tk + 1; };
+    usize np = mono_parse_params_u(&unit, bn->text2, pnames, pisvals, pisvars, 16);
+    usize nsubs = 0;
+    usize ti = 0;
+    usize ai = 0;
+    while ti < np {
+        if pisvars[ti] {
+            if ai < ntargs {
+                text::TextBuf jb;
+                text::tb_init(jb);
+                for (usize aj = ai; aj < ntargs; aj = aj + 1) {
+                    if aj > ai { text::tb_putc(a, jb, ','); };
+                    text::tb_view_add(a, jb, targs[aj]);
+                };
+                subs[nsubs] = MonoSubst { .from = pnames[ti], .to = text::tb_view(jb), .is_value = false, .is_array = true };
+                nsubs = nsubs + 1;
+                ai = ntargs;
+            };
+        } else if ai < ntargs {
+            subs[nsubs] = MonoSubst { .from = pnames[ti], .to = targs[ai], .is_value = pisvals[ti], .is_array = false };
+            nsubs = nsubs + 1;
+            ai = ai + 1;
+        };
+        ti = ti + 1;
+    };
+    u32 inst = mono_clone(unit, a, base_id, subs, nsubs);
+    if inst == 0 { return 0; };
+    // Extension bindings: clone the provide/define methods of each bound
+    // extension with the target's own type parameters substituted.
+    if base_qname.length > 0 && bn->kind == ast::NodeKind::Struct {
+        for (usize bi = 0; bi < prog.ext_len; bi = bi + 1) {
+            ExtBind b = prog.ext_binds[bi];
+            if !libAether::v0::str::eq(b.target_qname, base_qname) { continue; };
+            for (usize mi = 0; mi < prog.len; mi = mi + 1) {
+                ProcSym m = prog.syms[mi];
+                if m.kind != ProcKind::PKFunction { continue; };
+                if m.owner != b.ext_sym { continue; };
+                if m.section != ProcSection::PSProvide && m.section != ProcSection::PSDefine { continue; };
+                if m.node == 0 { continue; };
+                // Node ids are per unit; map them into the combined unit when
+                // the caller passes unit bases.
+                u32 mn = m.node;
+                if unit_base != null && usize(m.unit) < unit_count { mn = unit_base[usize(m.unit)] + m.node; };
+                ast::AstNode* mnx = ast::ast_get(unit, mn);
+                u32 mparams = 0;
+                let mgen = false;
+                if mnx != null {
+                    u32 cc = mnx->first_child;
+                    while cc != 0 {
+                        ast::AstNode* cn = ast::ast_get(unit, cc);
+                        if cn == null { break; };
+                        if cn->kind == ast::NodeKind::Param { mparams = mparams + 1; };
+                        if cn->kind == ast::NodeKind::TypeParam { mgen = true; };
+                        cc = cn->next_sibling;
+                    };
+                };
+                if mono_has_method_sig(unit, inst, m.name, mparams, mgen) { continue; };
+                // The extension method's own type parameters shadow the target
+                // type parameters, so do not substitute a shadowed name.
+                MonoSubst* exsubs = libAether::v0::alloc::arena_alloc_type<process::MonoSubst>(a, usize(16));
+                if exsubs == null { continue; };
+                usize nex = 0;
+                for (usize sk = 0; sk < nsubs; sk = sk + 1) {
+                    let shadowed = false;
+                    if mnx != null {
+                        u32 cc = mnx->first_child;
+                        while cc != 0 {
+                            ast::AstNode* cn = ast::ast_get(unit, cc);
+                            if cn == null { break; };
+                            if cn->kind == ast::NodeKind::TypeParam && libAether::v0::str::eq(cn->text, subs[sk].from) { shadowed = true; break; };
+                            cc = cn->next_sibling;
+                        };
+                    };
+                    if !shadowed && nex < 16 {
+                        exsubs[nex] = subs[sk];
+                        nex = nex + 1;
+                    };
+                };
+                u32 mc = mono_clone(unit, a, mn, exsubs, nex);
+                if mc != 0 { mono_append_child(unit, inst, mc); };
+            };
+        };
+    };
+    mono_cache_put(cache, a, key, inst);
+    return inst;
+};
+
+// Instantiates a generic struct type text like `Box<u32>` and caches it.
+// `base_id` is the declaration node id of the generic struct in `unit`.
+pub u32 mono_struct(Program& prog, ast::AstUnit& unit, libAether::v0::alloc::Arena& a, MonoCache& cache, libAether::v0::str::StrView full, u32 base_id) {
+    return mono_struct_impl(unit, a, cache, full, base_id, sv_empty(), prog, sv_empty(), null, 0);
+};
+
+// Instantiates a generic struct and carries its extension bindings. `base_node`
+// is the declaration node id in the SAME unit the clone goes into; `unit_base`
+// maps Program unit ids to node bases of that combined unit.
+pub u32 mono_instance_struct(Program& prog, ast::AstUnit& unit, libAether::v0::alloc::Arena& a, MonoCache& cache, libAether::v0::str::StrView full, u32 base_node, libAether::v0::str::StrView base_qname, u32* unit_base, usize unit_count) {
+    return mono_struct_impl(unit, a, cache, full, base_node, base_qname, prog, base_qname, unit_base, unit_count);
+};
+
+// Extension method queries used by consumers that register a generic instance
+// from its clone (provide/define methods of all extensions bound to the target).
+pub usize mono_ext_method_count(Program& prog, libAether::v0::str::StrView target_qname) {
+    usize n = 0;
+    for (usize bi = 0; bi < prog.ext_len; bi = bi + 1) {
+        ExtBind b = prog.ext_binds[bi];
+        if !libAether::v0::str::eq(b.target_qname, target_qname) { continue; };
+        for (usize mi = 0; mi < prog.len; mi = mi + 1) {
+            ProcSym m = prog.syms[mi];
+            if m.kind == ProcKind::PKFunction && m.owner == b.ext_sym && (m.section == ProcSection::PSProvide || m.section == ProcSection::PSDefine) { n = n + 1; };
+        };
+    };
+    return n;
+};
+
+pub libAether::v0::str::StrView mono_ext_binding_qname(Program& prog, usize index) {
+    usize n = 0;
+    for (usize bi = 0; bi < prog.ext_len; bi = bi + 1) {
+        ExtBind b = prog.ext_binds[bi];
+        for (usize mi = 0; mi < prog.len; mi = mi + 1) {
+            ProcSym m = prog.syms[mi];
+            if m.kind == ProcKind::PKFunction && m.owner == b.ext_sym && (m.section == ProcSection::PSProvide || m.section == ProcSection::PSDefine) {
+                if n == index { return b.ext_qname; };
+                n = n + 1;
+            };
+        };
+    };
+    return sv_empty();
+};
+
+// Scope text of an `extend` symbol qname (`<scope>#extend:<target>` -> `<scope>`).
+pub libAether::v0::str::StrView extend_scope(libAether::v0::str::StrView qname) {
+    for (usize i = 0; i + 8 <= qname.length; i = i + 1) {
+        if u8(qname.data[i]) == 35 && u8(qname.data[i + 1]) == 101 && u8(qname.data[i + 2]) == 120 && u8(qname.data[i + 3]) == 116 && u8(qname.data[i + 4]) == 101 && u8(qname.data[i + 5]) == 110 && u8(qname.data[i + 6]) == 100 && u8(qname.data[i + 7]) == 58 {
+            return libAether::v0::str::slice(qname, 0, i);
+        };
+    };
+    return sv_empty();
+};
+// ---------------------------------------------------------------- typeof resolution
+//
+// `typeof(expr)` and `typeof(type)` are compile-time type values. The parser
+// accepts them in type positions (`Type name`, casts, generic type args,
+// `sizeof`/`alignof`). This pass rewrites every `typeof(...)` type text into
+// the concrete type name, before the comptime pass and the backends read it.
+// `typeof(type)` returns the type name; `typeof(expr)` infers the type of an
+// identifier (local, parameter or global), literal, cast, call to a known
+// function, unary/binary expression or known struct field.
+
+pub struct LocalType {
+        public:
+    libAether::v0::str::StrView name;
+    libAether::v0::str::StrView type_text;
+};
+
+libAether::v0::str::StrView tf_trim(libAether::v0::str::StrView s) {
+    usize a = 0;
+    usize b = s.length;
+    while a < b {
+        u8 c = u8(s.data[a]);
+        if c == 32 || c == 9 || c == 10 || c == 13 { a = a + 1; } else { break; };
+    };
+    while b > a {
+        u8 c = u8(s.data[b - 1]);
+        if c == 32 || c == 9 || c == 10 || c == 13 { b = b - 1; } else { break; };
+    };
+    return libAether::v0::str::StrView { .data = s.data + a, .length = b - a };
+};
+
+bool tf_contains(libAether::v0::str::StrView s, c8* needle) {
+    libAether::v0::str::StrView nd = libAether::v0::str::from_cstr(needle);
+    if nd.length == 0 || s.length < nd.length { return false; };
+    for (usize i = 0; i + nd.length <= s.length; i = i + 1) {
+        let ok = true;
+        for (usize j = 0; j < nd.length; j = j + 1) {
+            if u8(s.data[i + j]) != u8(nd.data[j]) { ok = false; break; };
+        };
+        if ok { return true; };
+    };
+    return false;
+};
+
+// Base of a type text: drop trailing `*`/`&`/spaces, generic `<...>` and `const `.
+libAether::v0::str::StrView tf_base(Program& prog, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView t) {
+    // Fast path: plain names and qualified paths need no trimming or parsing.
+    usize fi = 0;
+    let is_plain = true;
+    while fi < t.length {
+        u8 fc = u8(t.data[fi]);
+        if !((fc >= 65 && fc <= 90) || (fc >= 97 && fc <= 122) || (fc >= 48 && fc <= 57) || fc == 95 || fc == 58) { is_plain = false; break; };
+        fi = fi + 1;
+    };
+    if is_plain { return t; };
+    t = typetext::tt_strip_safe(t);
+    // Common suffix/generic forms need only the head scan, not a full parse.
+    let complex = false;
+    for (usize ci = 0; ci < t.length; ci = ci + 1) {
+        u8 cc = u8(t.data[ci]);
+        if cc == 40 || cc == 41 || cc == 91 || cc == 93 || cc == 123 || cc == 125 || cc == 34 || cc == 39 { complex = true; break; };
+    };
+    if !complex {
+        usize lt = t.length;
+        for (usize ci = 0; ci < t.length; ci = ci + 1) {
+            if u8(t.data[ci]) == 60 { lt = ci; break; };
+        };
+        libAether::v0::str::StrView head = tf_trim(libAether::v0::str::slice(t, 0, lt));
+        usize hb = head.length;
+        while hb > 0 {
+            u8 ec = u8(head.data[hb - 1]);
+            if ec == 42 || ec == 38 || ec == 32 { hb = hb - 1; } else { break; };
+        };
+        head = tf_trim(libAether::v0::str::slice(head, 0, hb));
+        if head.length > 6 && text::sv_starts_with_cstr(head, "const ") { head = tf_trim(libAether::v0::str::slice(head, 6, head.length)); };
+        return head;
+    };
+    typetext::TypeText tt;
+    if !typetext::parse(prog.type_pattern, a, t, tt) { return tf_trim(t); };
+    return tt.tf_base;
+};
+
+bool tf_is_type_name(Program& prog, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView t) {
+    libAether::v0::str::StrView b = tf_base(prog, a, t);
+    if b.length == 0 { return false; };
+    if is_builtin_type(b) { return true; };
+    if tf_contains(t, "typeof(") { return false; };
+    libAether::v0::str::StrView last = b;
+    for (usize i = 0; i + 1 < b.length; i = i + 1) {
+        if u8(b.data[i]) == 58 && u8(b.data[i + 1]) == 58 {
+            last = libAether::v0::str::StrView { .data = b.data + (i + 2), .length = b.length - i - 2 };
+        };
+    };
+    if prog.sym_key_ready {
+        u32 si = sym_bucket_head(prog, last);
+        while si != 0 {
+            u32 sidx = sym_node_idx(si);
+            ProcSym sy = prog.syms[usize(sidx - 1)];
+            if (sy.kind == ProcKind::PKStruct || sy.kind == ProcKind::PKEnum || sy.kind == ProcKind::PKEnumStruct) && libAether::v0::str::eq(sy.name, last) { return true; };
+            si = sym_next_in_bucket(prog, si);
+        };
+        si = sym_bucket_head(prog, b);
+        while si != 0 {
+            u32 sidx = sym_node_idx(si);
+            ProcSym sy = prog.syms[usize(sidx - 1)];
+            if (sy.kind == ProcKind::PKStruct || sy.kind == ProcKind::PKEnum || sy.kind == ProcKind::PKEnumStruct) && libAether::v0::str::eq(sy.qname, b) { return true; };
+            si = sym_next_in_bucket(prog, si);
+        };
+        return false;
+    };
+    for (usize i = 0; i < prog.len; i = i + 1) {
+        ProcSym sy = prog.syms[i];
+        if sy.kind == ProcKind::PKStruct || sy.kind == ProcKind::PKEnum || sy.kind == ProcKind::PKEnumStruct {
+            if libAether::v0::str::eq(sy.name, last) || libAether::v0::str::eq(sy.qname, b) { return true; };
+        };
+    };
+    return false;
+};
+
+u32 tf_rank(Program& prog, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView t) {
+    libAether::v0::str::StrView b = tf_base(prog, a, t);
+    if text::sv_eq_cstr(b, "f64") { return 9; };
+    if text::sv_eq_cstr(b, "f32") { return 8; };
+    if text::sv_eq_cstr(b, "i64") || text::sv_eq_cstr(b, "u64") || text::sv_eq_cstr(b, "isize") || text::sv_eq_cstr(b, "usize") { return 7; };
+    if text::sv_eq_cstr(b, "i32") || text::sv_eq_cstr(b, "u32") { return 6; };
+    if text::sv_eq_cstr(b, "i16") || text::sv_eq_cstr(b, "u16") { return 5; };
+    return 2;
+};
+
+// True when a type text cannot give a concrete type yet: empty, an unresolved
+// `let` function, or an unresolved `typeof(...)`.
+bool tf_name_unresolved(Program& prog, libAether::v0::str::StrView t) {
+    libAether::v0::str::StrView v = tf_trim(t);
+    if v.length == 0 { return true; };
+    if text::sv_eq_cstr(v, "let") { return true; };
+    if tf_contains(v, "typeof(") { return true; };
+    return false;
+};
+
+// Program sym index (1-based) of the struct, enum struct or variant whose base
+// type text is `bt`, or 0.
+u32 tf_find_owner_sym(Program& prog, libAether::v0::str::StrView bt) {
+    if prog.sym_key_ready {
+        u32 si = sym_bucket_head(prog, bt);
+        while si != 0 {
+            u32 sidx = sym_node_idx(si);
+            ProcSym sy = prog.syms[usize(sidx - 1)];
+            if (sy.kind == ProcKind::PKStruct || sy.kind == ProcKind::PKEnumStruct) {
+                if libAether::v0::str::eq(sy.name, bt) || libAether::v0::str::eq(sy.qname, bt) { return sidx; };
+            };
+            si = sym_next_in_bucket(prog, si);
+        };
+        si = sym_bucket_head(prog, bt);
+        while si != 0 {
+            u32 sidx = sym_node_idx(si);
+            ProcSym sy = prog.syms[usize(sidx - 1)];
+            if sy.kind == ProcKind::PKVariant {
+                if libAether::v0::str::eq(sy.name, bt) || libAether::v0::str::eq(sy.qname, bt) { return sidx; };
+            };
+            si = sym_next_in_bucket(prog, si);
+        };
+        return 0;
+    };
+    for (usize i = 0; i < prog.len; i = i + 1) {
+        ProcSym sy = prog.syms[i];
+        if (sy.kind == ProcKind::PKStruct || sy.kind == ProcKind::PKEnumStruct) {
+            if libAether::v0::str::eq(sy.name, bt) || libAether::v0::str::eq(sy.qname, bt) { return u32(i + 1); };
+        };
+    };
+    for (usize i = 0; i < prog.len; i = i + 1) {
+        ProcSym sy = prog.syms[i];
+        if (sy.kind == ProcKind::PKVariant) {
+            if libAether::v0::str::eq(sy.name, bt) || libAether::v0::str::eq(sy.qname, bt) { return u32(i + 1); };
+        };
+    };
+    return 0;
+};
+
+u32 tf_find_field_sym(Program& prog, u32 owner, libAether::v0::str::StrView mem) {
+    if prog.sym_key_ready {
+        u32 si = sym_bucket_head(prog, mem);
+        while si != 0 {
+            u32 sidx = sym_node_idx(si);
+            ProcSym sy = prog.syms[usize(sidx - 1)];
+            if sy.kind == ProcKind::PKField && sy.owner == owner && libAether::v0::str::eq(sy.name, mem) { return sidx; };
+            si = sym_next_in_bucket(prog, si);
+        };
+        return 0;
+    };
+    for (usize i = 0; i < prog.len; i = i + 1) {
+        ProcSym sy = prog.syms[i];
+        if sy.kind == ProcKind::PKField && sy.owner == owner && libAether::v0::str::eq(sy.name, mem) { return u32(i + 1); };
+    };
+    return 0;
+};
+
+u32 tf_find_method_sym(Program& prog, u32 owner, libAether::v0::str::StrView name) {
+    if prog.sym_key_ready {
+        u32 si = sym_bucket_head(prog, name);
+        while si != 0 {
+            u32 sidx = sym_node_idx(si);
+            ProcSym sy = prog.syms[usize(sidx - 1)];
+            if sy.kind == ProcKind::PKFunction && sy.owner == owner && sy.section == ProcSection::PSPlain && libAether::v0::str::eq(sy.name, name) { return sidx; };
+            si = sym_next_in_bucket(prog, si);
+        };
+        return 0;
+    };
+    for (usize i = 0; i < prog.len; i = i + 1) {
+        ProcSym sy = prog.syms[i];
+        if sy.kind != ProcKind::PKFunction { continue; };
+        if sy.owner != owner { continue; };
+        if sy.section != ProcSection::PSPlain { continue; };
+        if libAether::v0::str::eq(sy.name, name) { return u32(i + 1); };
+    };
+    return 0;
+};
+
+// Element type of an indexed value: strip one `*`, `&` or `[N]` suffix.
+libAether::v0::str::StrView tf_elem_type(libAether::v0::str::StrView bt) {
+    libAether::v0::str::StrView t = tf_trim(bt);
+    if t.length == 0 { return sv_empty(); };
+    u8 last = u8(t.data[t.length - 1]);
+    if last == 42 || last == 38 { t.length = t.length - 1; return tf_trim(t); };
+    if last == 93 {
+        i32 open = -1;
+        for (usize i = 0; i < t.length; i = i + 1) {
+            if u8(t.data[i]) == 91 { open = i32(i); };
+        };
+        if open >= 0 { return tf_trim(libAether::v0::str::slice(t, 0, usize(open))); };
+    };
+    return sv_empty();
+};
+
+// Owner sym (struct, enum struct or variant) of a `Member` node's receiver:
+// `this` gives the current owner, `obj` uses the inferred type of `obj`.
+u32 tf_member_owner(Program& prog, u32 self, ast::AstUnit& tmp, u32 member_id, LocalType* locals, usize nlocals, libAether::v0::alloc::Arena& a, source::SourceManager& sm, diag::DiagList& diags) {
+    ast::AstNode* mn = ast::ast_get(tmp, member_id);
+    if mn == null { return 0; };
+    u32 bc = mn->first_child;
+    if bc == 0 { return self; };
+    ast::AstNode* bn = ast::ast_get(tmp, bc);
+    if bn == null { return 0; };
+    if bn->kind == ast::NodeKind::This { return self; };
+    libAether::v0::str::StrView bt = tf_base(prog, a, tf_infer(prog, self, tmp, bc, locals, nlocals, a, sm, diags));
+    if bt.length == 0 { return 0; };
+    return tf_find_owner_sym(prog, bt);
+};
+
+libAether::v0::str::StrView proc_lit_suffix_type(libAether::v0::str::StrView sf) {
+    libAether::v0::str::StrView t = tf_trim(sf);
+    if (text::sv_eq_cstr(t, "u8") || text::sv_eq_cstr(t, "u16") || text::sv_eq_cstr(t, "u32") || text::sv_eq_cstr(t, "u64") || text::sv_eq_cstr(t, "usize")) { return t; };
+    if (text::sv_eq_cstr(t, "i8") || text::sv_eq_cstr(t, "i16") || text::sv_eq_cstr(t, "i32") || text::sv_eq_cstr(t, "i64") || text::sv_eq_cstr(t, "isize")) { return t; };
+    if (text::sv_eq_cstr(t, "f32") || text::sv_eq_cstr(t, "f64")) { return t; };
+    return sv_empty();
+};
+
+// True when the node is an integer literal without a type suffix (including
+// unary `+`/`-`/`~` over one). Such a literal takes the other operand's type
+// in a binary expression instead of its default type.
+bool proc_untyped_int_lit(ast::AstUnit& u, u32 id) {
+    ast::AstNode* n = ast::ast_get(u, id);
+    if n == null { return false; };
+    if n->kind == ast::NodeKind::IntLit { return n->text2.length == 0; };
+    if n->kind == ast::NodeKind::Unary {
+        libAether::v0::str::StrView sp = tf_trim(n->text);
+        if (text::sv_eq_cstr(sp, "-") || text::sv_eq_cstr(sp, "+") || text::sv_eq_cstr(sp, "~")) {
+            return proc_untyped_int_lit(u, n->first_child);
+        };
+    };
+    return false;
+};
+
+// Integer value of an untyped literal expression (`1`, `-1`, `+1`).
+bool proc_lit_value(ast::AstUnit& u, u32 id, i64& out) {
+    ast::AstNode* n = ast::ast_get(u, id);
+    if n == null { return false; };
+    if n->kind == ast::NodeKind::IntLit {
+        if n->payload > 9223372036854775807 { return false; };
+        out = i64(n->payload);
+        return true;
+    };
+    if n->kind == ast::NodeKind::Unary {
+        libAether::v0::str::StrView op = tf_trim(n->text);
+        if text::sv_eq_cstr(op, "+") || text::sv_eq_cstr(op, "-") {
+            i64 v = 0;
+            if !proc_lit_value(u, n->first_child, v) { return false; };
+            if text::sv_eq_cstr(op, "-") { out = 0 - v; } else { out = v; };
+            return true;
+        };
+    };
+    return false;
+};
+
+// True when an untyped literal value fits the target type. Unknown and
+// non-integer targets keep the old adoption rule.
+bool proc_lit_fits_type(ast::AstUnit& u, u32 id, libAether::v0::str::StrView t) {
+    libAether::v0::str::StrView b = tf_trim(t);
+    i32 bits = 0;
+    let sg = false;
+    if text::sv_eq_cstr(b, "bool") {
+        i64 v = 0;
+        if !proc_lit_value(u, id, v) { return false; };
+        if v == 0 || v == 1 { return true; };
+        return false;
+    };
+    if text::sv_eq_cstr(b, "u8") || text::sv_eq_cstr(b, "c8") { bits = 8; }
+    else if text::sv_eq_cstr(b, "i8") { bits = 8; sg = true; }
+    else if text::sv_eq_cstr(b, "u16") { bits = 16; }
+    else if text::sv_eq_cstr(b, "i16") { bits = 16; sg = true; }
+    else if text::sv_eq_cstr(b, "u32") { bits = 32; }
+    else if text::sv_eq_cstr(b, "i32") || text::sv_eq_cstr(b, "c32") { bits = 32; sg = true; }
+    else { return true; };
+    i64 v = 0;
+    if !proc_lit_value(u, id, v) { return false; };
+    if sg {
+        i64 maxv = 1;
+        i32 i = 0;
+        while i < bits - 1 { maxv = maxv * 2; i = i + 1; };
+        i64 minv = 0 - maxv;
+        if v < minv || v > maxv - 1 { return false; };
+        return true;
+    };
+    if v < 0 { return false; };
+    u64 lim = 1;
+    i32 i = 0;
+    while i < bits { lim = lim * 2; i = i + 1; };
+    return u64(v) < lim;
+};
+
+libAether::v0::str::StrView tf_infer(Program& prog, u32 self, ast::AstUnit& tmp, u32 id, LocalType* locals, usize nlocals, libAether::v0::alloc::Arena& a, source::SourceManager& sm, diag::DiagList& diags) {
+    if id == 0 || usize(id) > tmp.len { return sv_empty(); };
+    ast::AstNode* n = &tmp.nodes[usize(id - 1)];
+    if n->kind == ast::NodeKind::IntLit {
+        libAether::v0::str::StrView st = proc_lit_suffix_type(n->text2);
+        if st.length > 0 { return st; };
+        return sv_lit("i32");
+    };
+    if n->kind == ast::NodeKind::This {
+        if self != 0 && usize(self) <= prog.len {
+            ProcSym ts = prog.syms[usize(self - 1)];
+            if ts.name.length > 0 { return tf_trim(ts.name); };
+        };
+        return sv_empty();
+    };
+    if n->kind == ast::NodeKind::StructInit {
+        if n->text.length > 0 { return tf_trim(n->text); };
+        return sv_empty();
+    };
+    if n->kind == ast::NodeKind::Index {
+        u32 ic = n->first_child;
+        if ic == 0 { return sv_empty(); };
+        libAether::v0::str::StrView bt = tf_infer(prog, self, tmp, ic, locals, nlocals, a, sm, diags);
+        return tf_elem_type(bt);
+    };
+    if n->kind == ast::NodeKind::FloatLit { return sv_lit("f64"); };
+    if n->kind == ast::NodeKind::StringLit { return sv_lit("c8*"); };
+    if n->kind == ast::NodeKind::CharLit { return sv_lit("c8"); };
+    if n->kind == ast::NodeKind::BoolLit { return sv_lit("bool"); };
+    if n->kind == ast::NodeKind::NullLit { return sv_lit("c8*"); };
+    if n->kind == ast::NodeKind::Ident || n->kind == ast::NodeKind::Path {
+        libAether::v0::str::StrView nm = n->text;
+        for (usize i = 0; i + 1 < nm.length; i = i + 1) {
+            if u8(nm.data[i]) == 58 && u8(nm.data[i + 1]) == 58 {
+                nm = libAether::v0::str::StrView { .data = nm.data + (i + 2), .length = nm.length - i - 2 };
+            };
+        };
+        for (usize i = nlocals; i > 0; i = i - 1) {
+            if libAether::v0::str::eq(locals[i - 1].name, nm) { return tf_trim(locals[i - 1].type_text); };
+        };
+        for (usize i = 0; i < prog.len; i = i + 1) {
+            ProcSym sy = prog.syms[i];
+            if sy.kind == ProcKind::PKGlobal && libAether::v0::str::eq(sy.name, nm) { return tf_trim(sy.type_text); };
+        };
+        // Unqualified field or method name inside a method body.
+        if self != 0 {
+            u32 fs = tf_find_field_sym(prog, self, nm);
+            if fs != 0 {
+                ProcSym f = prog.syms[usize(fs - 1)];
+                if !tf_name_unresolved(prog, f.type_text) { return tf_trim(f.type_text); };
+            };
+        };
+        // A bare type name used as a value is a type value.
+        if is_builtin_type(nm) || tf_is_type_name(prog, a, nm) { return sv_lit("type"); };
+        return sv_empty();
+    };
+    if n->kind == ast::NodeKind::Cast {
+        u32 c = n->first_child;
+        if c != 0 {
+            ast::AstNode* tn = &tmp.nodes[usize(c - 1)];
+            if tf_contains(tn->text, "typeof(") { return sv_empty(); };
+            return tf_trim(tn->text);
+        };
+        return sv_empty();
+    };
+    if n->kind == ast::NodeKind::Call {
+        u32 c = n->first_child;
+        if c == 0 { return sv_empty(); };
+        ast::AstNode* cn = &tmp.nodes[usize(c - 1)];
+        if cn->kind == ast::NodeKind::Ident || cn->kind == ast::NodeKind::Path {
+            libAether::v0::str::StrView nm = cn->text;
+            if text::sv_eq_cstr(nm, "sizeof") || text::sv_eq_cstr(nm, "alignof") { return sv_lit("usize"); };
+            // Conversion call: `i32(x)`, `u8(x)`, `Point(x)`.
+            if is_builtin_type(tf_base(prog, a, nm)) || tf_is_type_name(prog, a, nm) { return tf_trim(nm); };
+            for (usize i = 0; i < prog.len; i = i + 1) {
+                ProcSym sy = prog.syms[i];
+                if (sy.kind == ProcKind::PKFunction || sy.kind == ProcKind::PKExternFn) && sy.owner == 0 && libAether::v0::str::eq(sy.name, nm) {
+                    if tf_name_unresolved(prog, sy.type_text) { return sv_empty(); };
+                    return tf_trim(sy.type_text);
+                };
+            };
+            if self != 0 {
+                u32 ms = tf_find_method_sym(prog, self, nm);
+                if ms != 0 {
+                    ProcSym m = prog.syms[usize(ms - 1)];
+                    if tf_name_unresolved(prog, m.type_text) { return sv_empty(); };
+                    return tf_trim(m.type_text);
+                };
+            };
+            return sv_empty();
+        };
+        if cn->kind == ast::NodeKind::Member {
+            u32 owner = tf_member_owner(prog, self, tmp, c, locals, nlocals, a, sm, diags);
+            if owner != 0 {
+                u32 ms = tf_find_method_sym(prog, owner, cn->text);
+                if ms != 0 {
+                    ProcSym m = prog.syms[usize(ms - 1)];
+                    if tf_name_unresolved(prog, m.type_text) { return sv_empty(); };
+                    return tf_trim(m.type_text);
+                };
+            };
+            return sv_empty();
+        };
+        if cn->kind == ast::NodeKind::GenericExpr {
+            u32 gc = cn->first_child;
+            if gc != 0 {
+                ast::AstNode* gn = &tmp.nodes[usize(gc - 1)];
+                if gn->kind == ast::NodeKind::Ident || gn->kind == ast::NodeKind::Path {
+                    for (usize i = 0; i < prog.len; i = i + 1) {
+                        ProcSym sy = prog.syms[i];
+                        if sy.kind == ProcKind::PKFunction && sy.owner == 0 && libAether::v0::str::eq(sy.name, gn->text) {
+                            if tf_name_unresolved(prog, sy.type_text) { return sv_empty(); };
+                            return tf_trim(sy.type_text);
+                        };
+                    };
+                } else if gn->kind == ast::NodeKind::Member {
+                    u32 owner = tf_member_owner(prog, self, tmp, gc, locals, nlocals, a, sm, diags);
+                    if owner != 0 {
+                        u32 ms = tf_find_method_sym(prog, owner, gn->text);
+                        if ms != 0 {
+                            ProcSym m = prog.syms[usize(ms - 1)];
+                            if tf_name_unresolved(prog, m.type_text) { return sv_empty(); };
+                            return tf_trim(m.type_text);
+                        };
+                    };
+                };
+            };
+            return sv_empty();
+        };
+        return sv_empty();
+    };
+    if n->kind == ast::NodeKind::Unary {
+        u32 c = n->first_child;
+        libAether::v0::str::StrView inner = tf_infer(prog, self, tmp, c, locals, nlocals, a, sm, diags);
+        libAether::v0::str::StrView op = tf_trim(n->text);
+        if text::sv_eq_cstr(op, "!") { return sv_lit("bool"); };
+        if text::sv_eq_cstr(op, "&") {
+            if inner.length == 0 { return sv_empty(); };
+            text::TextBuf b;
+            text::tb_init(b);
+            text::tb_view_add(a, b, inner);
+            text::tb_putc(a, b, '*');
+            return text::tb_view(b);
+        };
+        if text::sv_eq_cstr(op, "*") {
+            libAether::v0::str::StrView t = tf_trim(inner);
+            if t.length > 0 && u8(t.data[t.length - 1]) == 42 { t.length = t.length - 1; };
+            return tf_trim(t);
+        };
+        return inner;
+    };
+    if n->kind == ast::NodeKind::Binary {
+        libAether::v0::str::StrView op = tf_trim(n->text);
+        if text::sv_eq_cstr(op, "<") || text::sv_eq_cstr(op, ">") || text::sv_eq_cstr(op, "<=") || text::sv_eq_cstr(op, ">=") || text::sv_eq_cstr(op, "==") || text::sv_eq_cstr(op, "!=") || text::sv_eq_cstr(op, "&&") || text::sv_eq_cstr(op, "||") { return sv_lit("bool"); };
+        u32 l = n->first_child;
+        u32 r = 0;
+        if l != 0 { r = tmp.nodes[usize(l - 1)].next_sibling; };
+        libAether::v0::str::StrView tl = tf_infer(prog, self, tmp, l, locals, nlocals, a, sm, diags);
+        libAether::v0::str::StrView tr = tf_infer(prog, self, tmp, r, locals, nlocals, a, sm, diags);
+        bool ul = proc_untyped_int_lit(tmp, l);
+        bool ur = proc_untyped_int_lit(tmp, r);
+        if ul && !ur && tr.length > 0 && proc_lit_fits_type(tmp, l, tr) { return tr; };
+        if ur && !ul && tl.length > 0 && proc_lit_fits_type(tmp, r, tl) { return tl; };
+        if tl.length == 0 { return tr; };
+        if tr.length == 0 { return tl; };
+        libAether::v0::str::StrView binop = tf_trim(n->text);
+        if (text::sv_eq_cstr(binop, "<<") || text::sv_eq_cstr(binop, ">>")) { return tl; };
+        if tf_rank(prog, a, tr) > tf_rank(prog, a, tl) { return tr; };
+        return tl;
+    };
+    if n->kind == ast::NodeKind::Member {
+        u32 owner = tf_member_owner(prog, self, tmp, id, locals, nlocals, a, sm, diags);
+        if owner != 0 {
+            u32 fs = tf_find_field_sym(prog, owner, n->text);
+            if fs != 0 {
+                ProcSym f = prog.syms[usize(fs - 1)];
+                if !tf_name_unresolved(prog, f.type_text) { return tf_trim(f.type_text); };
+            };
+        };
+        return sv_empty();
+    };
+    return sv_empty();
+};
+
+// Infers the type of an expression text by parsing it with the shared parser.
+libAether::v0::str::StrView tf_infer_text(Program& prog, libAether::v0::alloc::Arena& a, source::SourceManager& sm, libAether::v0::str::StrView inner, LocalType* locals, usize nlocals, source::Span sp, diag::DiagList& diags) {
+    text::TextBuf b;
+    text::tb_init(b);
+    text::tb_str(a, b, "i32 __catpp_typeof() { return (");
+    text::tb_view_add(a, b, inner);
+    text::tb_str(a, b, "); };");
+    source::SourceManager tsm;
+    source::sm_init(tsm);
+    u32 fid = source::sm_add_file(tsm, a, "<typeof>", text::tb_view(b));
+    diag::DiagList td;
+    diag::dl_init(td);
+    token::TokenList tl = lexer::lex_file(tsm, a, fid, td);
+    ast::AstUnit tmp = parser::parse_unit(tsm, a, tl, td, fid);
+    if td.len > 0 || tmp.len == 0 { return sv_empty(); };
+    u32 ch = tmp.nodes[0].first_child;
+    while ch != 0 {
+        ast::AstNode* fn = &tmp.nodes[usize(ch - 1)];
+        if fn->kind == ast::NodeKind::Function {
+            u32 bc = fn->first_child;
+            while bc != 0 {
+                ast::AstNode* blk = &tmp.nodes[usize(bc - 1)];
+                if blk->kind == ast::NodeKind::Block {
+                    u32 st = blk->first_child;
+                    if st != 0 {
+                        ast::AstNode* sn = &tmp.nodes[usize(st - 1)];
+                        if sn->kind == ast::NodeKind::Return { return tf_infer(prog, 0, tmp, sn->first_child, locals, nlocals, a, sm, diags); };
+                    };
+                };
+                bc = tmp.nodes[usize(bc - 1)].next_sibling;
+            };
+        };
+        ch = tmp.nodes[usize(ch - 1)].next_sibling;
+    };
+    return sv_empty();
+};
+
+// Replaces every `typeof(...)` inside a type text with the resolved type name.
+libAether::v0::str::StrView tf_resolve(Program& prog, ast::AstUnit* units, usize count, libAether::v0::alloc::Arena& a, source::SourceManager& sm, libAether::v0::str::StrView text, LocalType* locals, usize nlocals, source::Span sp, diag::DiagList& diags) {
+    if !tf_contains(text, "typeof(") { return tf_trim(text); };
+    text::TextBuf out;
+    text::tb_init(out);
+    usize i = 0;
+    let steps = 0;
+    while i < usize(text.length) && steps < 256 {
+        steps = steps + 1;
+        let matched = false;
+        if i + 7 <= usize(text.length) {
+            if u8(text.data[i]) == 116 && u8(text.data[i + 1]) == 121 && u8(text.data[i + 2]) == 112 && u8(text.data[i + 3]) == 101 && u8(text.data[i + 4]) == 111 && u8(text.data[i + 5]) == 102 && u8(text.data[i + 6]) == 40 {
+                usize j = i + 7;
+                usize depth = 0;
+                while j < usize(text.length) {
+                    u8 c = u8(text.data[j]);
+                    if c == 40 { depth = depth + 1; }
+                    else if c == 41 {
+                        if depth == 0 { j = j + 1; break; };
+                        depth = depth - 1;
+                    };
+                    j = j + 1;
+                };
+                usize close = j;
+                if close > i + 7 && u8(text.data[close - 1]) == 41 { close = close - 1; };
+                usize ilen = 0;
+                if close > i + 7 { ilen = close - (i + 7); };
+                libAether::v0::str::StrView inner = tf_trim(libAether::v0::str::StrView { .data = text.data + (i + 7), .length = ilen });
+                libAether::v0::str::StrView res = sv_empty();
+                if inner.length > 0 {
+                    if units != null && tf_contains(inner, "<") { inner = tc_resolve_text(prog, units, count, a, inner, diags, sp, 0); };
+                    if tf_is_type_name(prog, a, inner) { res = inner; }
+                    else { res = tf_infer_text(prog, a, sm, inner, locals, nlocals, sp, diags); };
+                };
+                if res.length == 0 {
+                    text::TextBuf mb;
+                    text::tb_init(mb);
+                    text::tb_str(a, mb, "cannot resolve `typeof(");
+                    text::tb_view_add(a, mb, inner);
+                    text::tb_str(a, mb, ")`");
+                    diag::diag_error(diags, a, 4004, sp, text::tb_view(mb), sv_lit("use a type name or an expression with a known type"));
+                    res = sv_lit("i32");
+                };
+                text::tb_view_add(a, out, res);
+                i = j;
+                matched = true;
+            };
+        };
+        if !matched {
+            text::tb_putc(a, out, c8(text.data[i]));
+            i = i + 1;
+        };
+    };
+    return tf_trim(text::tb_view(out));
+};
+
+void tf_walk(Program& prog, ast::AstUnit* units, usize count, libAether::v0::alloc::Arena& a, source::SourceManager& sm, ast::AstUnit& au, u32 id, LocalType* locals, usize& nl, diag::DiagList& diags) {
+    if id == 0 || usize(id) > au.len { return; };
+    ast::AstNode* n = &au.nodes[usize(id - 1)];
+    ast::NodeKind k = n->kind;
+    if k == ast::NodeKind::Function {
+        usize saved = nl;
+        u32 ch = n->first_child;
+        while ch != 0 {
+            ast::AstNode* cn = &au.nodes[usize(ch - 1)];
+            if cn->kind == ast::NodeKind::Param {
+                libAether::v0::str::StrView pt = tf_resolve(prog, units, count, a, sm, cn->text2, locals, nl, cn->span, diags);
+                au.nodes[usize(ch - 1)].text2 = pt;
+                if cn->text.length > 0 && nl < 256 { locals[nl] = LocalType { .name = cn->text, .type_text = pt }; nl = nl + 1; };
+            };
+            ch = au.nodes[usize(ch - 1)].next_sibling;
+        };
+        au.nodes[usize(id - 1)].text2 = tf_resolve(prog, units, count, a, sm, n->text2, locals, nl, n->span, diags);
+        ch = au.nodes[usize(id - 1)].first_child;
+        while ch != 0 {
+            ast::AstNode* cn = &au.nodes[usize(ch - 1)];
+            if cn->kind != ast::NodeKind::Param { tf_walk(prog, units, count, a, sm, au, ch, locals, nl, diags); };
+            ch = au.nodes[usize(ch - 1)].next_sibling;
+        };
+        nl = saved;
+        return;
+    };
+    if k == ast::NodeKind::Let {
+        libAether::v0::str::StrView vt = tf_resolve(prog, units, count, a, sm, n->text2, locals, nl, n->span, diags);
+        au.nodes[usize(id - 1)].text2 = vt;
+        if n->text.length > 0 && nl < 256 { locals[nl] = LocalType { .name = n->text, .type_text = vt }; nl = nl + 1; };
+        u32 ch = au.nodes[usize(id - 1)].first_child;
+        while ch != 0 {
+            tf_walk(prog, units, count, a, sm, au, ch, locals, nl, diags);
+            ch = au.nodes[usize(ch - 1)].next_sibling;
+        };
+        return;
+    };
+    if k != ast::NodeKind::StringLit && k != ast::NodeKind::CharLit && tf_contains(n->text2, "typeof(") {
+        au.nodes[usize(id - 1)].text2 = tf_resolve(prog, units, count, a, sm, n->text2, locals, nl, n->span, diags);
+    };
+    if (k == ast::NodeKind::TypeRef || k == ast::NodeKind::TypeArg || k == ast::NodeKind::Ident || k == ast::NodeKind::StructInit) && tf_contains(n->text, "typeof(") {
+        au.nodes[usize(id - 1)].text = tf_resolve(prog, units, count, a, sm, n->text, locals, nl, n->span, diags);
+    };
+    u32 ch = au.nodes[usize(id - 1)].first_child;
+    while ch != 0 {
+        tf_walk(prog, units, count, a, sm, au, ch, locals, nl, diags);
+        ch = au.nodes[usize(ch - 1)].next_sibling;
+    };
+};
+
+// ---------------------------------------------------------------- let return type inference
+//
+// `let` as a function return type infers the type from the return statements.
+// Runtime functions need one type; a comptime function may return different types.
+
+bool is_let_return_type(libAether::v0::str::StrView t) {
+    return text::sv_eq_cstr(tf_trim(t), "let");
+};
+
+// True when the expression subtree calls `name`: a self-recursive return is
+// not used to infer the return type (the function's type is still open).
+bool let_expr_calls(ast::AstUnit& u, u32 id, libAether::v0::str::StrView name) {
+    if id == 0 || usize(id) > u.len { return false; };
+    ast::AstNode* n = &u.nodes[usize(id - 1)];
+    if n->kind == ast::NodeKind::Call {
+        u32 c = n->first_child;
+        if c != 0 {
+            ast::AstNode* cn = ast::ast_get(u, c);
+            if cn != null && (cn->kind == ast::NodeKind::Ident || cn->kind == ast::NodeKind::Path) {
+                if libAether::v0::str::eq(last_segment(cn->text), name) { return true; };
+            };
+        };
+    };
+    u32 ch = n->first_child;
+    while ch != 0 {
+        ast::AstNode* cn = ast::ast_get(u, ch);
+        if cn == null { break; };
+        if let_expr_calls(u, ch, name) { return true; };
+        ch = cn->next_sibling;
+    };
+    return false;
+};
+
+void let_scan_returns(Program& prog, u32 self, libAether::v0::alloc::Arena& a, source::SourceManager& sm, ast::AstUnit& u, u32 id, LocalType* locals, usize& nl, bool report, libAether::v0::str::StrView fname, bool& have, libAether::v0::str::StrView& first, diag::DiagList& diags, bool* all_type) {
+    if id == 0 || usize(id) > u.len { return; };
+    ast::AstNode* n = &u.nodes[usize(id - 1)];
+    if n->kind == ast::NodeKind::Return {
+        libAether::v0::str::StrView rt = sv_lit("void");
+        u32 ex = n->first_child;
+        if ex != 0 {
+            if let_expr_calls(u, ex, fname) { return; };
+            rt = tf_trim(tf_infer(prog, self, u, ex, locals, nl, a, sm, diags));
+        };
+        if all_type != null {
+            if rt.length == 0 || !text::sv_eq_cstr(rt, "type") { *all_type = false; };
+        };
+        if rt.length == 0 {
+            if report {
+                text::TextBuf b;
+                text::tb_init(b);
+                text::tb_str(a, b, "cannot infer the return type of `let` function `");
+                text::tb_view_add(a, b, fname);
+                text::tb_str(a, b, "`");
+                diag::diag_error(diags, a, 4005, n->span, text::tb_view(b), sv_lit("use a value with a known type or write the return type explicitly"));
+            };
+            return;
+        };
+        if !have { have = true; first = rt; return; };
+        if report && !libAether::v0::str::eq(tf_trim(rt), tf_trim(first)) {
+            text::TextBuf b;
+            text::tb_init(b);
+            text::tb_str(a, b, "inferred return type mismatch in `");
+            text::tb_view_add(a, b, fname);
+            text::tb_str(a, b, "`: earlier return has type `");
+            text::tb_view_add(a, b, tf_trim(first));
+            text::tb_str(a, b, "`, this return has type `");
+            text::tb_view_add(a, b, rt);
+            text::tb_str(a, b, "`");
+            diag::diag_error(diags, a, 4005, n->span, text::tb_view(b), sv_lit("use the same type on every return, or write the return type explicitly"));
+        };
+        return;
+    };
+    if n->kind == ast::NodeKind::Let {
+        libAether::v0::str::StrView vt = tf_trim(n->text2);
+        if vt.length == 0 || is_let_return_type(vt) {
+            if n->first_child != 0 { vt = tf_trim(tf_infer(prog, self, u, n->first_child, locals, nl, a, sm, diags)); };
+        };
+        if vt.length > 0 && n->text.length > 0 && nl < 256 {
+            locals[nl] = LocalType { .name = n->text, .type_text = vt };
+            nl = nl + 1;
+        };
+        return;
+    };
+    if n->kind == ast::NodeKind::Block || n->kind == ast::NodeKind::If || n->kind == ast::NodeKind::While
+        || n->kind == ast::NodeKind::For || n->kind == ast::NodeKind::Switch || n->kind == ast::NodeKind::Case
+        || n->kind == ast::NodeKind::DefaultCase {
+        u32 ch = n->first_child;
+        while ch != 0 {
+            ast::AstNode* cn = ast::ast_get(u, ch);
+            if cn == null { break; };
+            u32 nx = cn->next_sibling;
+            let_scan_returns(prog, self, a, sm, u, ch, locals, nl, report, fname, have, first, diags, all_type);
+            ch = nx;
+        };
+    };
+};
+
+struct LetFn {
+    u32 unit_idx;
+    u32 node;
+    u32 self_sym;
+    bool is_ct;
+};
+
+struct LetFnList {
+    LetFn* items;
+    usize len;
+    usize cap;
+
+    public:
+    bool push(libAether::v0::alloc::Arena& a, LetFn item) {
+        using this;
+        LetFn* p = items;
+        usize l = len;
+        usize c = cap;
+        if !libAether::v0::vec::append<LetFn>(a, &p, l, c, item, 16) { return false; };
+        items = p;
+        len = l;
+        cap = c;
+        return true;
+    };
+};
+
+// Program sym index of a struct, enum struct or variant node in a unit.
+u32 let_decl_sym(Program& prog, u32 unit_idx, u32 node_id, libAether::v0::str::StrView name) {
+    for (usize i = 0; i < prog.len; i = i + 1) {
+        ProcSym s = prog.syms[i];
+        if (s.unit != unit_idx || s.node != node_id) { continue; };
+        if s.kind == ProcKind::PKStruct || s.kind == ProcKind::PKEnumStruct || s.kind == ProcKind::PKVariant {
+            if libAether::v0::str::eq(s.name, name) { return u32(i + 1); };
+        };
+    };
+    return 0;
+};
+
+void let_list_add(LetFnList& list, libAether::v0::alloc::Arena& a, LetFn item) {
+    list.push(a, item);
+};
+
+// Collects every runtime `let` function with its owning struct/variant sym.
+void let_collect(Program& prog, ast::AstUnit& u, u32 id, u32 unit_idx, u32 self, LetFnList& list, libAether::v0::alloc::Arena& a) {
+    if id == 0 || usize(id) > u.len { return; };
+    ast::AstNode* n = &u.nodes[usize(id - 1)];
+    u32 child_self = self;
+    if n->kind == ast::NodeKind::Struct || n->kind == ast::NodeKind::EnumStruct || n->kind == ast::NodeKind::Variant {
+        u32 si = let_decl_sym(prog, unit_idx, id, n->text);
+        if si != 0 { child_self = si; };
+    };
+    if n->kind == ast::NodeKind::Function && is_let_return_type(n->text2) {
+        let_list_add(list, a, LetFn { .unit_idx = unit_idx, .node = id, .self_sym = self, .is_ct = n->flags.is_comptime });
+    };
+    u32 ch = n->first_child;
+    while ch != 0 {
+        ast::AstNode* cn = ast::ast_get(u, ch);
+        if cn == null { break; };
+        u32 nx = cn->next_sibling;
+        let_collect(prog, u, ch, unit_idx, child_self, list, a);
+        ch = nx;
+    };
+};
+
+// Infers the return type of one `let` function from its return statements.
+// With report=false it only computes the type; with report=true it emits
+// E4005 for a runtime mismatch or an unknown return type.
+libAether::v0::str::StrView let_fn_type(Program& prog, ast::AstUnit& u, u32 fn_id, u32 self, libAether::v0::alloc::Arena& a, source::SourceManager& sm, diag::DiagList& diags, bool report, bool* all_type) {
+    ast::AstNode* n = ast::ast_get(u, fn_id);
+    if n == null { return sv_lit("void"); };
+    LocalType* locals = libAether::v0::alloc::arena_alloc_type<LocalType>(a, 256);
+    if locals == null { return sv_lit("void"); };
+    usize nl = 0;
+    u32 ch = n->first_child;
+    while ch != 0 {
+        ast::AstNode* cn = ast::ast_get(u, ch);
+        if cn == null { break; };
+        if cn->kind == ast::NodeKind::Param && cn->text.length > 0 && nl < 256 {
+            locals[nl] = LocalType { .name = cn->text, .type_text = tf_trim(cn->text2) };
+            nl = nl + 1;
+        } else if cn->kind == ast::NodeKind::TypeParam && cn->text.length > 0 && nl < 256 {
+            // A type parameter used as a value is a type value.
+            libAether::v0::str::StrView ct = tf_trim(cn->text2);
+            if ct.length == 0 { ct = sv_lit("type"); };
+            locals[nl] = LocalType { .name = cn->text, .type_text = ct };
+            nl = nl + 1;
+        };
+        ch = cn->next_sibling;
+    };
+    bool have = false;
+    libAether::v0::str::StrView first = sv_empty();
+    u32 ch2 = n->first_child;
+    while ch2 != 0 {
+        ast::AstNode* cn = ast::ast_get(u, ch2);
+        if cn == null { break; };
+        if cn->kind == ast::NodeKind::Block {
+            let_scan_returns(prog, self, a, sm, u, ch2, locals, nl, report, n->text, have, first, diags, all_type);
+        };
+        ch2 = cn->next_sibling;
+    };
+    libAether::v0::str::StrView ft = first;
+    if !have || ft.length == 0 { ft = sv_lit("void"); };
+    return ft;
+};
+
+void resolve_let_functions(Program& prog, ast::AstUnit* units, usize count, source::SourceManager& sm, libAether::v0::alloc::Arena& a, diag::DiagList& diags) {
+    LetFnList list;
+    list.items = null;
+    list.len = 0;
+    list.cap = 0;
+    for (usize u = 0; u < count; u = u + 1) {
+        let_collect(prog, units[u], 1, u32(u), 0, list, a);
+    };
+    if list.len == 0 { return; };
+    // Fixpoint: forward calls and methods resolve over a few passes.
+    for (usize pass = 0; pass < 16; pass = pass + 1) {
+        bool changed = false;
+        for (usize i = 0; i < list.len; i = i + 1) {
+            LetFn it = list.items[i];
+            ast::AstUnit& u = units[usize(it.unit_idx)];
+            bool all_type = true;
+            libAether::v0::str::StrView fresh = let_fn_type(prog, u, it.node, it.self_sym, a, sm, diags, false, &all_type);
+            ast::AstNode* n = ast::ast_get(u, it.node);
+            if n == null { continue; };
+            libAether::v0::str::StrView want = fresh;
+            if it.is_ct {
+                // Comptime functions may return different types; one whose
+                // returns are all types becomes a type function.
+                want = sv_lit("let");
+                if text::sv_eq_cstr(tf_trim(fresh), "type") && all_type { want = sv_lit("type"); };
+            };
+            bool differs = !libAether::v0::str::eq(tf_trim(n->text2), want);
+            for (usize s = 0; s < prog.len; s = s + 1) {
+                if prog.syms[s].kind == ProcKind::PKFunction && prog.syms[s].unit == it.unit_idx && prog.syms[s].node == it.node {
+                    if !libAether::v0::str::eq(prog.syms[s].type_text, want) { differs = true; };
+                };
+            };
+            if differs {
+                u.nodes[usize(it.node - 1)].text2 = want;
+                for (usize s = 0; s < prog.len; s = s + 1) {
+                    if prog.syms[s].kind == ProcKind::PKFunction && prog.syms[s].unit == it.unit_idx && prog.syms[s].node == it.node {
+                        prog.syms[s].type_text = want;
+                    };
+                };
+                changed = true;
+            };
+        };
+        if !changed { break; };
+    };
+    // Diagnostics use the final types. Comptime functions are exempt: they
+    // may return different types.
+    for (usize i = 0; i < list.len; i = i + 1) {
+        LetFn it = list.items[i];
+        if it.is_ct { continue; };
+        ast::AstUnit& u = units[usize(it.unit_idx)];
+        let_fn_type(prog, u, it.node, it.self_sym, a, sm, diags, true, null);
+    };
+};
+
+// ---------------------------------------------------------------- comptime type calls (type positions)
+//
+// A comptime function whose return type is `type` gives a type value:
+//   comptime type get_first_type<Ts: type[]>() { return Ts[0]; };
+// A type call like `get_first_type<u32, f64>` is resolved in every type text
+// after `typeof`, before the comptime pass and the backends read types.
+
+struct TypeCallBind {
+    libAether::v0::str::StrView name;
+    libAether::v0::str::StrView joined;
+    bool is_array;
+};
+
+struct TypeCallCtx {
+    TypeCallBind* items;
+    usize len;
+    usize cap;
+};
+
+bool tc_ident_start(u8 c) {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+};
+
+bool tc_ident_cont(u8 c) {
+    return tc_ident_start(c) || (c >= 48 && c <= 57);
+};
+
+bool tc_has_angle(libAether::v0::str::StrView t) {
+    if t.data == null { return false; };
+    for (usize i = 0; i < t.length; i = i + 1) {
+        if u8(t.data[i]) == 60 { return true; };
+    };
+    return false;
+};
+
+// Collects the symbols of comptime functions whose return type is exactly
+// `type`. The list is built once per symbol table.
+void tc_build_type_fns(Program& prog, libAether::v0::alloc::Arena& a) {
+    prog.type_fn_len = 0;
+    usize i = 0;
+    while i < prog.len {
+        ProcSym* s = &prog.syms[i];
+        i = i + 1;
+        if s->kind != ProcKind::PKFunction { continue; };
+        if s->owner != 0 || s->node == 0 { continue; };
+        if !s->flags.is_comptime { continue; };
+        if !text::sv_eq_cstr(proc_trim(s->type_text), "type") { continue; };
+        u32* p = prog.type_fn_syms;
+        usize l = prog.type_fn_len;
+        usize c = prog.type_fn_cap;
+        if !libAether::v0::vec::append<u32>(a, &p, l, c, u32(i), 8) { return; };
+        prog.type_fn_syms = p;
+        prog.type_fn_len = l;
+        prog.type_fn_cap = c;
+    };
+    prog.type_fn_ready = true;
+};
+
+// Finds a comptime function whose return type is exactly `type`.
+u32 tc_find_type_fn(Program& prog, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView name) {
+    if !prog.type_fn_ready { tc_build_type_fns(prog, a); };
+    if prog.type_fn_ready {
+        usize i = 0;
+        while i < prog.type_fn_len {
+            u32 sid = prog.type_fn_syms[i];
+            ProcSym* s = &prog.syms[usize(sid - 1)];
+            if libAether::v0::str::eq(s->name, name) || libAether::v0::str::eq(s->qname, name) { return sid; };
+            i = i + 1;
+        };
+        return 0;
+    };
+    for (usize i = 0; i < prog.len; i = i + 1) {
+        ProcSym* s = &prog.syms[i];
+        if s->kind != ProcKind::PKFunction { continue; };
+        if s->owner != 0 || s->node == 0 { continue; };
+        if !s->flags.is_comptime { continue; };
+        if !text::sv_eq_cstr(proc_trim(s->type_text), "type") { continue; };
+        if libAether::v0::str::eq(s->name, name) || libAether::v0::str::eq(s->qname, name) { return u32(i + 1); };
+    };
+    return 0;
+};
+
+// Splits a type-argument list on top-level commas.
+usize tc_split_args(libAether::v0::str::StrView inner, libAether::v0::str::StrView* out, usize cap) {
+    usize n = 0;
+    usize st = 0;
+    i32 depth = 0;
+    for (usize i = 0; i <= inner.length; i = i + 1) {
+        u8 c = 0;
+        if i < inner.length { c = u8(inner.data[i]); };
+        if i == inner.length || (c == 44 && depth == 0) {
+            libAether::v0::str::StrView part = proc_trim(libAether::v0::str::slice(inner, st, i));
+            if part.length > 0 && n < cap { out[n] = part; n = n + 1; };
+            st = i + 1;
+        } else if c == 60 || c == 40 || c == 123 || c == 91 { depth = depth + 1; }
+        else if c == 62 || c == 41 || c == 125 || c == 93 { if depth > 0 { depth = depth - 1; }; };
+    };
+    return n;
+};
+
+libAether::v0::str::StrView tc_join_args(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView* args, usize from, usize n) {
+    text::TextBuf b;
+    text::tb_init(b);
+    for (usize i = from; i < n; i = i + 1) {
+        if i > from { text::tb_putc(a, b, ','); };
+        text::tb_view_add(a, b, args[i]);
+    };
+    return text::tb_view(b);
+};
+
+usize tc_find_bind(TypeCallCtx* ctx, libAether::v0::str::StrView name) {
+    if ctx == null { return 0; };
+    libAether::v0::str::StrView last = last_segment(name);
+    for (usize i = 0; i < ctx->len; i = i + 1) {
+        if libAether::v0::str::eq(ctx->items[i].name, name) || libAether::v0::str::eq(ctx->items[i].name, last) { return i + 1; };
+    };
+    return 0;
+};
+
+libAether::v0::str::StrView tc_eval_expr(Program& prog, ast::AstUnit* units, usize count, libAether::v0::alloc::Arena& a, ast::AstUnit& u, u32 id, TypeCallCtx* ctx, diag::DiagList& diags, source::Span sp, usize depth, bool& bad) {
+    ast::AstNode* n = ast::ast_get(u, id);
+    if n == null { bad = true; return sv_empty(); };
+    if n->kind == ast::NodeKind::Ident || n->kind == ast::NodeKind::Path {
+        usize bi = tc_find_bind(ctx, n->text);
+        if bi != 0 { return ctx->items[bi - 1].joined; };
+        return n->text;
+    };
+    if n->kind == ast::NodeKind::TypeRef { return n->text; };
+    if n->kind == ast::NodeKind::Index {
+        u32 base = n->first_child;
+        ast::AstNode* bn = ast::ast_get(u, base);
+        if bn == null || (bn->kind != ast::NodeKind::Ident && bn->kind != ast::NodeKind::Path) { bad = true; return sv_empty(); };
+        usize bi = tc_find_bind(ctx, bn->text);
+        if bi == 0 { bad = true; return sv_empty(); };
+        TypeCallBind b = ctx->items[bi - 1];
+        u32 ix = bn->next_sibling;
+        ast::AstNode* xn = ast::ast_get(u, ix);
+        if xn == null || xn->kind != ast::NodeKind::IntLit { bad = true; return sv_empty(); };
+        usize idx = usize(xn->payload);
+        if !b.is_array {
+            if idx != 0 { bad = true; return sv_empty(); };
+            return b.joined;
+        };
+        libAether::v0::str::StrView res = mono_nth_arg(b.joined, idx);
+        if res.length == 0 { bad = true; return sv_empty(); };
+        return res;
+    };
+    if n->kind == ast::NodeKind::GenericExpr || n->kind == ast::NodeKind::Call {
+        u32 base = n->first_child;
+        ast::AstNode* bn = ast::ast_get(u, base);
+        if bn == null || (bn->kind != ast::NodeKind::Ident && bn->kind != ast::NodeKind::Path) { bad = true; return sv_empty(); };
+        u32 symi = tc_find_type_fn(prog, a, bn->text);
+        if symi == 0 { bad = true; return sv_empty(); };
+        libAether::v0::str::StrView* cargs = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(a, 17);
+        if cargs == null { bad = true; return sv_empty(); };
+        usize na = 0;
+        u32 c = bn->next_sibling;
+        while c != 0 {
+            ast::AstNode* cn = ast::ast_get(u, c);
+            if cn == null { break; };
+            if cn->kind == ast::NodeKind::TypeArg && na < 16 {
+                cargs[na] = tc_resolve_text(prog, units, count, a, cn->text, diags, sp, depth + 1);
+                na = na + 1;
+            };
+            c = cn->next_sibling;
+        };
+        return tc_eval_type_fn(prog, units, count, a, symi, cargs, na, diags, sp, depth + 1, bad);
+    };
+    bad = true;
+    return sv_empty();
+};
+
+libAether::v0::str::StrView tc_eval_block(Program& prog, ast::AstUnit* units, usize count, libAether::v0::alloc::Arena& a, ast::AstUnit& u, u32 block_id, TypeCallCtx* ctx, diag::DiagList& diags, source::Span sp, usize depth, bool& bad, bool& returned) {
+    ast::AstNode* bn = ast::ast_get(u, block_id);
+    if bn == null { return sv_empty(); };
+    u32 ch = bn->first_child;
+    while ch != 0 {
+        ast::AstNode* sn = ast::ast_get(u, ch);
+        if sn == null { break; };
+        u32 next = sn->next_sibling;
+        if sn->kind == ast::NodeKind::Return {
+            returned = true;
+            u32 ex = sn->first_child;
+            if ex == 0 { return sv_lit("void"); };
+            return tc_eval_expr(prog, units, count, a, u, ex, ctx, diags, sp, depth, bad);
+        };
+        if sn->kind == ast::NodeKind::Let {
+            u32 init = sn->first_child;
+            if init != 0 && sn->text.length > 0 {
+                bool lb = false;
+                libAether::v0::str::StrView lv = tc_eval_expr(prog, units, count, a, u, init, ctx, diags, sp, depth, lb);
+                if !lb && lv.length > 0 && ctx->len < ctx->cap {
+                    ctx->items[ctx->len] = TypeCallBind { .name = sn->text, .joined = lv, .is_array = false };
+                    ctx->len = ctx->len + 1;
+                };
+            };
+        } else if sn->kind == ast::NodeKind::Block {
+            libAether::v0::str::StrView r = tc_eval_block(prog, units, count, a, u, ch, ctx, diags, sp, depth, bad, returned);
+            if returned || bad { return r; };
+        } else if sn->kind == ast::NodeKind::If {
+            u32 cond = sn->first_child;
+            ast::AstNode* cn = ast::ast_get(u, cond);
+            u32 thenb = 0;
+            u32 elseb = 0;
+            if cn != null {
+                thenb = cn->next_sibling;
+                ast::AstNode* tn = ast::ast_get(u, thenb);
+                if tn != null { elseb = tn->next_sibling; };
+            };
+            if cn != null && cn->kind == ast::NodeKind::BoolLit {
+                u32 chosen = 0;
+                if cn->payload != 0 { chosen = thenb; } else { chosen = elseb; };
+                if chosen != 0 {
+                    libAether::v0::str::StrView r = tc_eval_block(prog, units, count, a, u, chosen, ctx, diags, sp, depth, bad, returned);
+                    if returned || bad { return r; };
+                };
+            } else {
+                bad = true;
+                return sv_empty();
+            };
+        };
+        ch = next;
+    };
+    return sv_empty();
+};
+
+libAether::v0::str::StrView tc_eval_type_fn(Program& prog, ast::AstUnit* units, usize count, libAether::v0::alloc::Arena& a, u32 sym_index, libAether::v0::str::StrView* args, usize nargs, diag::DiagList& diags, source::Span sp, usize depth, bool& bad) {
+    if depth > 16 { bad = true; return sv_empty(); };
+    if sym_index == 0 || usize(sym_index) > prog.len { bad = true; return sv_empty(); };
+    ProcSym s = prog.syms[usize(sym_index - 1)];
+    if usize(s.unit) >= count || s.node == 0 { bad = true; return sv_empty(); };
+    ast::AstUnit& u = units[usize(s.unit)];
+    ast::AstNode* fn = ast::ast_get(u, s.node);
+    if fn == null { bad = true; return sv_empty(); };
+    TypeCallBind* binds = libAether::v0::alloc::arena_alloc_type<TypeCallBind>(a, 32);
+    if binds == null { bad = true; return sv_empty(); };
+    TypeCallCtx ctx = TypeCallCtx { .items = binds, .len = 0, .cap = 32 };
+    usize ai = 0;
+    u32 body = 0;
+    u32 ch = fn->first_child;
+    while ch != 0 {
+        ast::AstNode* tp = ast::ast_get(u, ch);
+        if tp == null { break; };
+        if tp->kind == ast::NodeKind::TypeParam {
+            if is_type_array_constraint(tp->text2) {
+                libAether::v0::str::StrView joined = tc_join_args(a, args, ai, nargs);
+                if ctx.len < ctx.cap {
+                    binds[ctx.len] = TypeCallBind { .name = tp->text, .joined = joined, .is_array = true };
+                    ctx.len = ctx.len + 1;
+                };
+                ai = nargs;
+            } else {
+                if ai < nargs && ctx.len < ctx.cap {
+                    binds[ctx.len] = TypeCallBind { .name = tp->text, .joined = args[ai], .is_array = false };
+                    ctx.len = ctx.len + 1;
+                };
+                ai = ai + 1;
+            };
+        } else if tp->kind == ast::NodeKind::Block { body = ch; };
+        ch = tp->next_sibling;
+    };
+    if body == 0 { bad = true; return sv_empty(); };
+    bool returned = false;
+    libAether::v0::str::StrView res = tc_eval_block(prog, units, count, a, u, body, &ctx, diags, sp, depth + 1, bad, returned);
+    if !returned || bad { bad = true; return sv_empty(); };
+    return res;
+};
+
+libAether::v0::str::StrView tc_resolve_text(Program& prog, ast::AstUnit* units, usize count, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView text, diag::DiagList& diags, source::Span sp, usize depth) {
+    if depth > 12 || text.length == 0 || text.data == null || !tc_has_angle(text) { return proc_trim(text); };
+    text::TextBuf out;
+    text::tb_init(out);
+    usize i = 0;
+    usize guard = 0;
+    while i < usize(text.length) && guard < 1024 {
+        guard = guard + 1;
+        u8 c = u8(text.data[i]);
+        if tc_ident_start(c) {
+            usize j = i + 1;
+            while j < usize(text.length) {
+                u8 cj = u8(text.data[j]);
+                if tc_ident_cont(cj) {
+                    j = j + 1;
+                } else if cj == 58 && j + 2 < usize(text.length) && u8(text.data[j + 1]) == 58 && tc_ident_start(u8(text.data[j + 2])) {
+                    j = j + 2;
+                    while j < usize(text.length) && tc_ident_cont(u8(text.data[j])) { j = j + 1; };
+                } else {
+                    break;
+                };
+            };
+            libAether::v0::str::StrView name = libAether::v0::str::slice(text, i, j);
+            usize k = j;
+            while k < usize(text.length) && (u8(text.data[k]) == 32 || u8(text.data[k]) == 9) { k = k + 1; };
+            if k < usize(text.length) && u8(text.data[k]) == 60 {
+                u32 symi = tc_find_type_fn(prog, a, name);
+                if symi != 0 {
+                    usize m = k + 1;
+                    i32 dep = 1;
+                    while m < usize(text.length) && dep > 0 {
+                        u8 mc = u8(text.data[m]);
+                        if mc == 60 { dep = dep + 1; }
+                        else if mc == 62 { dep = dep - 1; };
+                        if dep > 0 { m = m + 1; };
+                    };
+                    if dep == 0 {
+                        libAether::v0::str::StrView inner = libAether::v0::str::slice(text, k + 1, m);
+                        libAether::v0::str::StrView* raw = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(a, 17);
+                        libAether::v0::str::StrView* rargs = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(a, 17);
+                        bool ok = raw != null && rargs != null;
+                        usize nr = 0;
+                        if ok { nr = tc_split_args(inner, raw, 16); };
+                        if ok {
+                            for (usize q = 0; q < nr; q = q + 1) {
+                                rargs[q] = tc_resolve_text(prog, units, count, a, raw[q], diags, sp, depth + 1);
+                            };
+                            bool bad = false;
+                            libAether::v0::str::StrView res = tc_eval_type_fn(prog, units, count, a, symi, rargs, nr, diags, sp, depth + 1, bad);
+                            if !bad && res.length > 0 {
+                                text::tb_view_add(a, out, res);
+                                i = m + 1;
+                                continue;
+                            };
+                        };
+                        text::TextBuf mb;
+                        text::tb_init(mb);
+                        text::tb_str(a, mb, "cannot evaluate comptime type call `");
+                        text::tb_view_add(a, mb, name);
+                        text::tb_str(a, mb, "`");
+                        diag::diag_error(diags, a, 4004, sp, text::tb_view(mb), sv_lit("check the arguments and return statements of the type function"));
+                        i = m + 1;
+                        continue;
+                    };
+                };
+            };
+            text::tb_view_add(a, out, name);
+            i = j;
+            continue;
+        };
+        text::tb_putc(a, out, c8(c));
+        i = i + 1;
+    };
+    return proc_trim(text::tb_view(out));
+};
+
+// Keeps the Program symbol table in step with a rewritten type text: backends
+// read field/global/function types from the syms snapshot, not from the AST.
+void tc_sync_sym(Program& prog, u32 unit_idx, u32 node_id, libAether::v0::str::StrView nt) {
+    for (usize i = 0; i < prog.len; i = i + 1) {
+        ProcSym s = prog.syms[i];
+        if (s.unit != unit_idx || s.node != node_id) { continue; };
+        if s.kind == ProcKind::PKFunction || s.kind == ProcKind::PKExternFn || s.kind == ProcKind::PKField
+            || s.kind == ProcKind::PKGlobal || s.kind == ProcKind::PKTypeAlias {
+            prog.syms[usize(i)].type_text = nt;
+        };
+    };
+};
+
+void tc_walk(Program& prog, ast::AstUnit* units, usize count, libAether::v0::alloc::Arena& a, ast::AstUnit& au, u32 unit_idx, u32 id, diag::DiagList& diags) {
+    if id == 0 || usize(id) > au.len { return; };
+    ast::NodeKind k = au.nodes[usize(id - 1)].kind;
+    source::Span sp = au.nodes[usize(id - 1)].span;
+    if k == ast::NodeKind::Function || k == ast::NodeKind::ExternFn || k == ast::NodeKind::Param
+        || k == ast::NodeKind::Field || k == ast::NodeKind::Let || k == ast::NodeKind::Global
+        || k == ast::NodeKind::TypeAlias {
+        if tc_has_angle(au.nodes[usize(id - 1)].text2) {
+            libAether::v0::str::StrView nt = tc_resolve_text(prog, units, count, a, au.nodes[usize(id - 1)].text2, diags, sp, 0);
+            au.nodes[usize(id - 1)].text2 = nt;
+            tc_sync_sym(prog, unit_idx, id, nt);
+        };
+    } else if k == ast::NodeKind::TypeRef || k == ast::NodeKind::TypeArg || k == ast::NodeKind::StructInit {
+        if tc_has_angle(au.nodes[usize(id - 1)].text) {
+            au.nodes[usize(id - 1)].text = tc_resolve_text(prog, units, count, a, au.nodes[usize(id - 1)].text, diags, sp, 0);
+        };
+    } else if k == ast::NodeKind::Call {
+        // Conversion call whose type is a comptime type function:
+        // `get_first_type<f64, u32>(1.5)` becomes `f64(1.5)`.
+        u32 c = au.nodes[usize(id - 1)].first_child;
+        if c != 0 {
+            ast::AstNode* cal = &au.nodes[usize(c - 1)];
+            if cal->kind == ast::NodeKind::Ident || cal->kind == ast::NodeKind::Path {
+                libAether::v0::str::StrView cname = cal->text;
+                u32 symi = tc_find_type_fn(prog, a, cname);
+                if symi != 0 {
+                    libAether::v0::str::StrView* cargs = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(a, 17);
+                    usize na = 0;
+                    u32 q = cal->next_sibling;
+                    while q != 0 {
+                        ast::AstNode* qn = ast::ast_get(au, q);
+                        if qn == null { break; };
+                        if qn->kind != ast::NodeKind::TypeArg { break; };
+                        if cargs != null && na < 16 {
+                            cargs[na] = tc_resolve_text(prog, units, count, a, qn->text, diags, sp, 0);
+                            na = na + 1;
+                        };
+                        q = qn->next_sibling;
+                    };
+                    let ok_tc = false;
+                    libAether::v0::str::StrView res = sv_empty();
+                    if cargs != null && na > 0 {
+                        bool bad = false;
+                        res = tc_eval_type_fn(prog, units, count, a, symi, cargs, na, diags, sp, 0, bad);
+                        if !bad && res.length > 0 { ok_tc = true; };
+                    };
+                    if ok_tc {
+                        u32 first_arg = 0;
+                        u32 s2 = cal->next_sibling;
+                        while s2 != 0 {
+                            ast::AstNode* sn = ast::ast_get(au, s2);
+                            if sn == null { break; };
+                            if sn->kind != ast::NodeKind::TypeArg { first_arg = s2; break; };
+                            s2 = sn->next_sibling;
+                        };
+                        cal->next_sibling = first_arg;
+                        cal->text = res;
+                        cal->kind = ast::NodeKind::Ident;
+                    } else {
+                        text::TextBuf mb;
+                        text::tb_init(mb);
+                        text::tb_str(a, mb, "cannot evaluate comptime type call `");
+                        text::tb_view_add(a, mb, cname);
+                        text::tb_str(a, mb, "`");
+                        diag::diag_error(diags, a, 4004, sp, text::tb_view(mb), sv_lit("check the arguments and return statements of the type function"));
+                    };
+                };
+            };
+        };
+    };
+    u32 ch = au.nodes[usize(id - 1)].first_child;
+    while ch != 0 {
+        ast::AstNode* cn = ast::ast_get(au, ch);
+        if cn == null { break; };
+        u32 nx = cn->next_sibling;
+        tc_walk(prog, units, count, a, au, unit_idx, ch, diags);
+        ch = nx;
+    };
+};
+
+// ---------------------------------------------------------------- type array checks
+//
+// A variadic type array `Ts: type[]` is comptime-only and must be used through
+// an index (`Ts[0]`). A bare `Ts` in a type text would silently mean the first
+// type argument, so it is rejected here.
+
+bool vta_word_at(libAether::v0::str::StrView t, usize p, libAether::v0::str::StrView w) {
+    if p + usize(w.length) > usize(t.length) { return false; };
+    for (usize i = 0; i < usize(w.length); i = i + 1) {
+        if u8(t.data[p + i]) != u8(w.data[i]) { return false; };
+    };
+    if p > 0 && tc_ident_cont(u8(t.data[p - 1])) { return false; };
+    if p + usize(w.length) < usize(t.length) && tc_ident_cont(u8(t.data[p + usize(w.length)])) { return false; };
+    return true;
+};
+
+bool vta_indexed_at(libAether::v0::str::StrView t, usize p) {
+    usize q = p;
+    while q < usize(t.length) && (u8(t.data[q]) == 32 || u8(t.data[q]) == 9) { q = q + 1; };
+    if q >= usize(t.length) || u8(t.data[q]) != 91 { return false; };
+    q = q + 1;
+    let any = false;
+    while q < usize(t.length) && u8(t.data[q]) >= 48 && u8(t.data[q]) <= 57 { any = true; q = q + 1; };
+    if !any { return false; };
+    return q < usize(t.length) && u8(t.data[q]) == 93;
+};
+
+bool vta_pack_at(libAether::v0::str::StrView t, usize p) {
+    usize q = p;
+    while q < usize(t.length) && (u8(t.data[q]) == 32 || u8(t.data[q]) == 9) { q = q + 1; };
+    if q + 2 >= usize(t.length) { return false; };
+    return u8(t.data[q]) == 46 && u8(t.data[q + 1]) == 46 && u8(t.data[q + 2]) == 46;
+};
+
+bool vta_bad_in_text(libAether::v0::str::StrView t, libAether::v0::str::StrView* names, usize nn, libAether::v0::str::StrView& which) {
+    if t.data == null || t.length == 0 { return false; };
+    usize i = 0;
+    while i < usize(t.length) {
+        u8 c = u8(t.data[i]);
+        if tc_ident_start(c) {
+            usize j = i + 1;
+            while j < usize(t.length) && tc_ident_cont(u8(t.data[j])) { j = j + 1; };
+            for (usize k = 0; k < nn; k = k + 1) {
+                if vta_word_at(t, i, names[k]) {
+                    usize after = i + usize(names[k].length);
+                    if !vta_indexed_at(t, after) && !vta_pack_at(t, after) { which = names[k]; return true; };
+                };
+            };
+            i = j;
+        } else {
+            i = i + 1;
+        };
+    };
+    return false;
+};
+
+void vta_check_text(ast::AstUnit& u, u32 id, libAether::v0::str::StrView t, libAether::v0::str::StrView* names, usize nn, libAether::v0::alloc::Arena& a, diag::DiagList& diags) {
+    libAether::v0::str::StrView w = sv_empty();
+    if vta_bad_in_text(t, names, nn, w) {
+        text::TextBuf b;
+        text::tb_init(b);
+        text::tb_str(a, b, "type array `");
+        text::tb_view_add(a, b, w);
+        text::tb_str(a, b, "` is comptime-only; index it as `");
+        text::tb_view_add(a, b, w);
+        text::tb_str(a, b, "[0]`");
+        diag::diag_error(diags, a, 4004, u.nodes[usize(id - 1)].span, text::tb_view(b), sv_lit("use Ts[0], Ts[1], ... to select a type from the array"));
+    };
+};
+
+void vta_scan(ast::AstUnit& u, u32 id, libAether::v0::str::StrView* names, usize nn, libAether::v0::alloc::Arena& a, diag::DiagList& diags) {
+    if id == 0 || usize(id) > u.len { return; };
+    ast::AstNode* n = &u.nodes[usize(id - 1)];
+    ast::NodeKind k = n->kind;
+    if k == ast::NodeKind::Struct || k == ast::NodeKind::EnumStruct || k == ast::NodeKind::EnumDecl
+        || k == ast::NodeKind::Extension || k == ast::NodeKind::ExternFn || k == ast::NodeKind::ExternBlock {
+        return;
+    };
+    if k == ast::NodeKind::Function {
+        let own = false;
+        u32 tc0 = n->first_child;
+        while tc0 != 0 {
+            ast::AstNode* tcn = ast::ast_get(u, tc0);
+            if tcn == null { break; };
+            if tcn->kind == ast::NodeKind::TypeParam { own = true; break; };
+            tc0 = tcn->next_sibling;
+        };
+        if own { return; };
+        vta_check_text(u, id, n->text2, names, nn, a, diags);
+    } else if k == ast::NodeKind::Param || k == ast::NodeKind::Field || k == ast::NodeKind::Let
+        || k == ast::NodeKind::Global || k == ast::NodeKind::TypeAlias {
+        vta_check_text(u, id, n->text2, names, nn, a, diags);
+    } else if k == ast::NodeKind::TypeRef || k == ast::NodeKind::TypeArg || k == ast::NodeKind::StructInit {
+        vta_check_text(u, id, n->text, names, nn, a, diags);
+    };
+    u32 ch = n->first_child;
+    while ch != 0 {
+        ast::AstNode* cn = ast::ast_get(u, ch);
+        if cn == null { break; };
+        u32 nx = cn->next_sibling;
+        vta_scan(u, ch, names, nn, a, diags);
+        ch = nx;
+    };
+};
+
+// Adds the names of type-array parameters from a generic parameter list text
+// like `<Ts: type[], U: type>`. Struct and enum struct nodes store their
+// parameters in `text2`; functions store them as TypeParam children.
+void vta_add_param_text(libAether::v0::str::StrView t2, libAether::v0::str::StrView* names, usize& nn, usize cap) {
+    libAether::v0::str::StrView t = proc_trim(t2);
+    if t.length == 0 { return; };
+    usize a = 0;
+    usize b = usize(t.length);
+    if b > a && u8(t.data[0]) == 60 { a = 1; };
+    if b > a && u8(t.data[b - 1]) == 62 { b = b - 1; };
+    usize st = a;
+    i32 depth = 0;
+    for (usize i = a; i <= b; i = i + 1) {
+        u8 c = 0;
+        if i < b { c = u8(t.data[i]); };
+        if i == b || (c == 44 && depth == 0) {
+            libAether::v0::str::StrView seg = proc_trim(libAether::v0::str::slice(t, st, i));
+            if seg.length > 0 && nn < cap {
+                usize e = 0;
+                while e < usize(seg.length) && tc_ident_cont(u8(seg.data[e])) { e = e + 1; };
+                libAether::v0::str::StrView pname = libAether::v0::str::slice(seg, 0, e);
+                usize col = e;
+                while col < usize(seg.length) && u8(seg.data[col]) != 58 { col = col + 1; };
+                if pname.length > 0 && col < usize(seg.length) {
+                    libAether::v0::str::StrView cons = proc_trim(libAether::v0::str::slice(seg, col + 1, usize(seg.length)));
+                    if is_type_array_constraint(cons) {
+                        names[nn] = pname;
+                        nn = nn + 1;
+                    };
+                };
+            };
+            st = i + 1;
+        } else if c == 60 || c == 40 || c == 123 || c == 91 { depth = depth + 1; }
+        else if c == 62 || c == 41 || c == 125 || c == 93 { if depth > 0 { depth = depth - 1; }; };
+    };
+};
+
+void vta_walk(ast::AstUnit& u, u32 id, libAether::v0::alloc::Arena& a, diag::DiagList& diags) {
+    if id == 0 || usize(id) > u.len { return; };
+    ast::AstNode* n = &u.nodes[usize(id - 1)];
+    ast::NodeKind k = n->kind;
+    if k == ast::NodeKind::Struct || k == ast::NodeKind::EnumStruct || k == ast::NodeKind::EnumDecl
+        || k == ast::NodeKind::Function || k == ast::NodeKind::ExternFn || k == ast::NodeKind::Extension {
+        libAether::v0::str::StrView* names = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(a, 16);
+        if names != null {
+            usize nn = 0;
+            u32 ch = n->first_child;
+            while ch != 0 {
+                ast::AstNode* cn = ast::ast_get(u, ch);
+                if cn == null { break; };
+                if cn->kind == ast::NodeKind::TypeParam && nn < 16 && is_type_array_constraint(cn->text2) {
+                    names[nn] = cn->text;
+                    nn = nn + 1;
+                };
+                ch = cn->next_sibling;
+            };
+            if k == ast::NodeKind::Struct || k == ast::NodeKind::EnumStruct || k == ast::NodeKind::EnumDecl {
+                vta_add_param_text(n->text2, names, nn, 16);
+            };
+            if nn > 0 {
+                if k == ast::NodeKind::Function || k == ast::NodeKind::ExternFn {
+                    vta_check_text(u, id, n->text2, names, nn, a, diags);
+                };
+                u32 c2 = n->first_child;
+                while c2 != 0 {
+                    ast::AstNode* cn = ast::ast_get(u, c2);
+                    if cn == null { break; };
+                    u32 nx = cn->next_sibling;
+                    vta_scan(u, c2, names, nn, a, diags);
+                    c2 = nx;
+                };
+            };
+        };
+    };
+    u32 ch = n->first_child;
+    while ch != 0 {
+        ast::AstNode* cn = ast::ast_get(u, ch);
+        if cn == null { break; };
+        u32 nx = cn->next_sibling;
+        vta_walk(u, ch, a, diags);
+        ch = nx;
+    };
+};
+
+// Resolves `typeof(expr)` / `typeof(type)` and comptime type-call texts across
+// all units, in place, before the comptime pass and the backends read types.
+pub void resolve_typeof(Program& prog, ast::AstUnit* units, usize count, source::SourceManager& sm, libAether::v0::alloc::Arena& a, diag::DiagList& diags) {
+    if prog.typeof_done { return; };
+    prog.typeof_done = true;
+    LocalType* locals = libAether::v0::alloc::arena_alloc_type<LocalType>(a, 256);
+    if locals == null { return; };
+    resolve_let_functions(prog, units, count, sm, a, diags);
+    for (usize u = 0; u < count; u = u + 1) {
+        usize nl = 0;
+        tf_walk(prog, units, count, a, sm, units[u], 1, locals, nl, diags);
+    };
+    for (usize u = 0; u < count; u = u + 1) {
+        tc_walk(prog, units, count, a, units[u], u32(u), 1, diags);
+    };
+    for (usize u = 0; u < count; u = u + 1) {
+        vta_walk(units[u], 1, a, diags);
+    };
+};
+};

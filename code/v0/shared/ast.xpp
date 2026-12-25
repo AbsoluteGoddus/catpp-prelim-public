@@ -1,0 +1,497 @@
+// Catpp v0 shared frontend: AST node table.
+// Implicit module of this file: `ast`.
+//
+// The AST is a flat array of nodes. A node id is its 1-based array index
+// (0 = none). Nodes are created parent-before-children, so walking ids in
+// order gives pre-order. Every node has a span, a parent link, and sibling /
+// child links. `text` and `text2` carry the kind-specific fields documented
+// below (also printed by dump.xpp).
+//
+// Field meaning per node kind (text / text2 / value):
+//   module/namespace   text = module path ("a::b"), value = 0
+//   struct             text = name, text2 = generic params as written
+//   field              text = name, text2 = type text
+//   enum_decl          text = name; children: variant (plain enum variants)
+//   enum_struct        text = name; children: variant
+//   variant            text = name, value = explicit value+1 (0 = none)
+//                      children: field (payload fields of enum struct variants)
+//   extension          text = name; children: function (value = section)
+//   extend             text = target type; children: ident/path (extension names)
+//   function           text = name, text2 = return type text,
+//                      value = 0 plain, 1 require, 2 provide, 3 define
+//                      children: type_param*, param*, block?
+//   param              text = name, text2 = type text ("..." for variadic)
+//   type_param         text = name, text2 = constraint text ("type" or a type)
+//   extern_block       children: extern_fn* (C pulls, `extern("C") { ... };`)
+//   extern_fn          text = name, text2 = return type text; children: param*
+//   attribute          text = name; children: string_lit* or bool_lit (value)
+//   global             text = name, text2 = type text; children: init expr?
+//   let                text = name, text2 = type text ("" for `let`),
+//                      children: init expr?
+//   block              children: statements
+//   if                 children: cond, then (block), else (block or if)?
+//   while              children: cond, body
+//   for                value bits: 1 = has init, 2 = has cond, 4 = has step;
+//                      children in order: init?, cond?, step?, body
+//   switch             children: value expr, case/default_case*
+//   case               text = case label text; children: block
+//   default_case       children: block
+//   return             children: expr?
+//   break/continue     no fields
+//   using              text = path ("this" or "a::b")
+//   label/goto         text = name
+//   type_ref           text = type text as written
+//   type_arg           text = generic argument text as written
+//   path               text = qualified name without leading `::`
+//   ident              text = name
+//   int_lit            text = lexeme, value = parsed value
+//   float_lit          text = lexeme
+//   string_lit         text = lexeme with quotes, text2 = decoded bytes
+//   char_lit           text = lexeme, value = byte value
+//   bool_lit           text = "true"/"false", value = 1/0
+//   null_lit           text = "null"
+//   this               text = "this"
+//   binary             text = operator, children: left, right
+//   unary              text = operator, children: operand
+//   assign             text = operator ("=", "+=", ...), children: target, value
+//   call               children: callee, type_arg*, arg*
+//   member             text = member name, value = 1 for `->`, 0 for `.`;
+//                      children: base
+//   index              children: base, index expr
+//   cast               children: type_ref, expr
+//   struct_init        text = type text; children: field_init*
+//   field_init         text = field name; children: value expr
+//   array_init         children: element exprs
+//   tuple_init         children: element exprs
+//   lambda             text2 = inferred return type; children: capture*, param*, block
+//   capture            text = captured name, value = 1 for `&name`, 0 for `name`
+//   error              text = message (recovery node)
+
+pub module ast {
+    @static_root: true;
+
+pub enum NodeKind {
+    Module,
+    Namespace,
+    Struct,
+    Field,
+    EnumDecl,
+    EnumStruct,
+    Variant,
+    Extension,
+    Extend,
+    Function,
+    Param,
+    TypeParam,
+    ExternBlock,
+    ExternFn,
+    Attribute,
+    Global,
+    Let,
+    Block,
+    If,
+    While,
+    For,
+    Switch,
+    Case,
+    DefaultCase,
+    Return,
+    Break,
+    Continue,
+    Using,
+    Label,
+    Goto,
+    TypeRef,
+    TypeArg,
+    Path,
+    Ident,
+    IntLit,
+    FloatLit,
+    StringLit,
+    CharLit,
+    BoolLit,
+    NullLit,
+    This,
+    Binary,
+    Unary,
+    Assign,
+    Call,
+    Member,
+    Index,
+    Cast,
+    StructInit,
+    FieldInit,
+    ArrayInit,
+    TupleInit,
+    Error,
+    TypeAlias,
+    ArrowCall,
+    GenericExpr,
+    Emit,
+    Lambda,
+    Capture,
+    TraitApply,
+    Contract
+};
+
+pub enum struct FoldedValue {
+    None { };
+    Int { i64 i; };
+    Float { f64 f; };
+    Str { libAether::v0::str::StrView s; };
+};
+
+pub struct NodeFlags {
+        public:
+    bool is_pub;
+    bool is_comptime;
+    bool folded_void;
+    bool is_lax;
+    bool is_safe;
+    bool is_proof;
+    bool is_generated;
+    bool ct_checked;
+    bool contract_proven;
+    bool contract_checked;
+    bool lax_warned;
+    bool lax_demoted;
+    bool lax_demote_no_reason;
+    bool is_extern_c;
+    bool is_expr_emit;
+    bool is_trait;
+    // Conversion operator marks: conv_marked = written `implicit`/`explicit`,
+    // conv_explicit = written `explicit`.
+    bool conv_marked;
+    bool conv_explicit;
+    bool is_tag;
+    bool is_override;
+    bool is_default_variant;
+    // Raw layer code: 0 = no layer, N+1 = layer N (wraps modulo 256).
+    u8 layer;
+};
+
+pub struct AstNode {
+        public:
+    NodeKind kind;
+    source::Span span;
+    u32 parent;
+    u32 first_child;
+    u32 last_child;
+    u32 next_sibling;
+    libAether::v0::str::StrView text;
+    libAether::v0::str::StrView text2;
+    // Compact payload for node kinds that carry a number, offset or bit field.
+    u64 payload;
+    FoldedValue folded;
+    NodeFlags flags;
+    // Macro origin chain for generated nodes (0 for user-written code):
+    // macro definition span, emit scope span, call-site span, and the 1-based
+    // index of the origin frame in the shared Program frame table (0 = none).
+    u32 gen;
+    source::Span gen_macro;
+    source::Span gen_emit;
+    source::Span gen_call;
+    u32 gen_frame;
+};
+
+pub struct AstUnit {
+        public:
+    AstNode* nodes;
+    usize len;
+    usize cap;
+
+        public:
+    bool push(libAether::v0::alloc::Arena& a, AstNode node) {
+        using this;
+        AstNode* p = nodes;
+        usize l = len;
+        usize c = cap;
+        if !libAether::v0::vec::append<AstNode>(a, &p, l, c, node, 128) { return false; };
+        nodes = p;
+        len = l;
+        cap = c;
+        return true;
+    };
+};
+
+pub void au_init(AstUnit& u) {
+    u.nodes = null;
+    u.len = 0;
+    u.cap = 0;
+};
+
+pub libAether::v0::str::StrView au_empty() {
+    return libAether::v0::str::StrView { .data = "", .length = 0 };
+};
+
+// Adds a node and returns its id (1-based).
+pub u32 ast_new(AstUnit& u, libAether::v0::alloc::Arena& a, NodeKind kind, source::Span sp, libAether::v0::str::StrView text, libAether::v0::str::StrView text2) {
+    AstNode node = AstNode {
+        .kind = kind,
+        .span = sp,
+        .parent = 0,
+        .first_child = 0,
+        .last_child = 0,
+        .next_sibling = 0,
+        .text = text,
+        .text2 = text2,
+        .payload = 0,
+        .folded = folded_none(),
+        .flags = node_flags_empty(),
+        .gen = 0,
+        .gen_macro = source::span_make(0, 0, 0),
+        .gen_emit = source::span_make(0, 0, 0),
+        .gen_call = source::span_make(0, 0, 0),
+        .gen_frame = 0
+    };
+    if !u.push(a, node) { return 0; };
+    return u32(u.len);
+};
+
+// Node pointer for an id; null for id 0 or an unknown id.
+pub AstNode* ast_get(AstUnit& u, u32 id) {
+    if id == 0 || usize(id) > u.len { return null; };
+    AstNode* n = &u.nodes[usize(id - 1)];
+    return n;
+};
+
+// Links `child` as the last child of `parent` (0 = top level). Returns `child`.
+pub u32 ast_append(AstUnit& u, u32 parent, u32 child) {
+    if child == 0 { return 0; };
+    AstNode* cn = ast_get(u, child);
+    if cn == null { return 0; };
+    cn->parent = parent;
+    if parent == 0 { return child; };
+    AstNode* pn = ast_get(u, parent);
+    if pn == null { return child; };
+    if pn->first_child == 0 {
+        pn->first_child = child;
+        pn->last_child = child;
+        return child;
+    };
+    AstNode* last = ast_get(u, pn->last_child);
+    if last != null && last->next_sibling == 0 {
+        last->next_sibling = child;
+        pn->last_child = child;
+        return child;
+    };
+    u32 cur = pn->first_child;
+    while true {
+        AstNode* cur_node = ast_get(u, cur);
+        if cur_node == null { break; };
+        if cur_node->next_sibling == 0 { break; };
+        cur = cur_node->next_sibling;
+    };
+    last = ast_get(u, cur);
+    if last != null {
+        last->next_sibling = child;
+        pn->last_child = child;
+    };
+    return child;
+};
+
+pub void ast_set_payload(AstUnit& u, u32 id, u64 v) {
+    AstNode* n = ast_get(u, id);
+    if n != null { n->payload = v; };
+};
+
+pub FoldedValue folded_none() {
+    return FoldedValue::None;
+};
+
+pub bool folded_is_int(FoldedValue v) {
+    switch (v) {
+        FoldedValue::Int: { return true; };
+        FoldedValue::None: { return false; };
+        FoldedValue::Float: { return false; };
+        FoldedValue::Str: { return false; };
+    };
+    return false;
+};
+
+pub bool folded_is_float(FoldedValue v) {
+    switch (v) {
+        FoldedValue::Float: { return true; };
+        FoldedValue::None: { return false; };
+        FoldedValue::Int: { return false; };
+        FoldedValue::Str: { return false; };
+    };
+    return false;
+};
+
+pub bool folded_is_str(FoldedValue v) {
+    switch (v) {
+        FoldedValue::Str: { return true; };
+        FoldedValue::None: { return false; };
+        FoldedValue::Int: { return false; };
+        FoldedValue::Float: { return false; };
+    };
+    return false;
+};
+
+pub bool folded_has_value(FoldedValue v) {
+    switch (v) {
+        FoldedValue::Int: { return true; };
+        FoldedValue::Float: { return true; };
+        FoldedValue::Str: { return true; };
+        default: { return false; };
+    };
+    return false;
+};
+
+pub i64 folded_get_int(FoldedValue v) {
+    switch (v) {
+        FoldedValue::Int: { return v.i; };
+        default: { return 0; };
+    };
+    return 0;
+};
+
+pub f64 folded_get_float(FoldedValue v) {
+    switch (v) {
+        FoldedValue::Float: { return v.f; };
+        default: { return 0.0; };
+    };
+    return 0.0;
+};
+
+pub libAether::v0::str::StrView folded_get_str(FoldedValue v) {
+    switch (v) {
+        FoldedValue::Str: { return v.s; };
+        default: { return au_empty(); };
+    };
+    return au_empty();
+};
+
+pub void node_set_folded_int(AstNode& n, i64 v) {
+    n.folded = FoldedValue::Int { .i = v };
+};
+
+pub void node_set_folded_float(AstNode& n, f64 v) {
+    n.folded = FoldedValue::Float { .f = v };
+};
+
+pub void node_set_folded_str(AstNode& n, libAether::v0::str::StrView v) {
+    n.folded = FoldedValue::Str { .s = v };
+};
+
+pub void node_clear_folded(AstNode& n) {
+    n.folded = FoldedValue::None;
+};
+
+pub void ast_set_text2(AstUnit& u, u32 id, libAether::v0::str::StrView t) {
+    AstNode* n = ast_get(u, id);
+    if n != null { n->text2 = t; };
+};
+
+pub NodeFlags node_flags_empty() {
+    return NodeFlags {
+        .is_pub = false,
+        .is_comptime = false,
+        .folded_void = false,
+        .is_lax = false,
+        .is_safe = false,
+        .is_proof = false,
+        .is_generated = false,
+        .ct_checked = false,
+        .contract_proven = false,
+        .contract_checked = false,
+        .lax_warned = false,
+        .lax_demoted = false,
+        .lax_demote_no_reason = false,
+        .is_extern_c = false,
+        .is_expr_emit = false,
+        .is_trait = false,
+        .conv_marked = false,
+        .conv_explicit = false,
+        .is_tag = false,
+        .is_override = false,
+        .is_default_variant = false,
+        .layer = 0
+    };
+};
+
+// Bit 1 of `flags`: the declaration is marked `pub`.
+pub void ast_set_pub(AstUnit& u, u32 id) {
+    AstNode* n = ast_get(u, id);
+    if n != null { n->flags.is_pub = true; };
+};
+
+// True when the declaration is a block trait.
+pub void ast_set_tag(AstUnit& u, u32 id) {
+    AstNode* n = ast_get(u, id);
+    if n != null { n->flags.is_tag = true; };
+};
+
+pub void ast_set_override(AstUnit& u, u32 id) {
+    AstNode* n = ast_get(u, id);
+    if n != null { n->flags.is_override = true; };
+};
+
+pub void ast_set_default_variant(AstUnit& u, u32 id) {
+    AstNode* n = ast_get(u, id);
+    if n != null { n->flags.is_default_variant = true; };
+};
+
+pub void ast_set_trait(AstUnit& u, u32 id) {
+    AstNode* n = ast_get(u, id);
+    if n != null { n->flags.is_trait = true; };
+};
+
+// Bit 2 of `flags`: the declaration is marked `comptime`.
+pub void ast_set_comptime(AstUnit& u, u32 id) {
+    AstNode* n = ast_get(u, id);
+    if n != null { n->flags.is_comptime = true; };
+};
+
+// Bit 32 of `flags`: the declaration is marked `lax`.
+pub void ast_set_lax(AstUnit& u, u32 id) {
+    AstNode* n = ast_get(u, id);
+    if n != null { n->flags.is_lax = true; };
+};
+
+// Block trait `safe`: block, function, class, namespace or module.
+pub void ast_set_safe(AstUnit& u, u32 id) {
+    AstNode* n = ast_get(u, id);
+    if n != null { n->flags.is_safe = true; };
+};
+
+// Block trait `lax proof("reason") { ... }` on a block node.
+pub void ast_set_proof(AstUnit& u, u32 id) {
+    AstNode* n = ast_get(u, id);
+    if n != null { n->flags.is_proof = true; };
+};
+
+// Comptime layer `comptime(N)`: stored in flags.layer as N+1
+// (0 means layer 0 / no explicit layer).
+pub u32 ast_node_layer(const AstNode& n) {
+    u32 b = u32(n.flags.layer);
+    if b == 0 { return 0; };
+    return b - 1;
+};
+
+pub void ast_set_node_layer(AstNode& n, u32 layer) {
+    if layer > 0 { n.flags.layer = u8((layer + 1) % 256); } else { n.flags.layer = 0; };
+};
+
+pub void ast_set_layer(AstUnit& u, u32 id, u32 layer) {
+    AstNode* n = ast_get(u, id);
+    if n != null { ast_set_node_layer(*n, layer); };
+};
+
+pub u32 ast_depth(AstUnit& u, u32 id) {
+    u32 depth = 0;
+    u32 cur = id;
+    while cur != 0 {
+        AstNode* n = ast_get(u, cur);
+        if n == null { break; };
+        cur = n->parent;
+        depth = depth + 1;
+    };
+    return depth;
+};
+
+pub libAether::v0::str::StrView node_kind_name(NodeKind kind) {
+    return libAether::v0::str::from_cstr(token::node_name_cstr(kind));
+};
+};

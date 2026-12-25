@@ -1,0 +1,1289 @@
+// Catpp v0 aetherc split: decls.
+pub module aetherc {
+    @static_root: true;
+
+// ---------------------------------------------------------------- declaration collection
+
+// Sym.flags.is_template marks a generic declaration: it is not emitted
+// directly; concrete instances get their own symbols (node = shared mono clone).
+bool has_template_flag(SymFlags flags) { return flags.is_template; };
+
+// Sym.flags.is_comptime marks a `comptime` function. Its calls are folded by the
+// interpreter in the comptime pass; it is never emitted as C.
+bool has_comptime_flag(SymFlags flags) { return flags.is_comptime; };
+
+bool text_has_angle(libAether::v0::str::StrView t) {
+    for (usize i = 0; i < t.length; i = i + 1) {
+        if u8(t.data[i]) == 60 { return true; };
+    };
+    return false;
+};
+
+bool has_type_param_child(Generator* g, u32 node) {
+    ast::AstNode* n = ast::ast_get(*g->unit, node);
+    if n == null { return false; };
+    u32 ch = n->first_child;
+    while ch != 0 {
+        ast::AstNode* c = ast::ast_get(*g->unit, ch);
+        if c == null { break; };
+        if c->kind == ast::NodeKind::TypeParam { return true; };
+        ch = c->next_sibling;
+    };
+    return false;
+};
+
+// Module part of a qualified name (`a::b::c` -> `a::b`; `c` -> empty).
+libAether::v0::str::StrView ae_module_of(libAether::v0::str::StrView q) {
+    i32 last = -1;
+    for (usize i = 0; i < q.length; i = i + 1) {
+        if u8(q.data[i]) == 58 && i + 1 < q.length && u8(q.data[i + 1]) == 58 { last = i32(i); };
+    };
+    if last < 0 { return emptyv(); };
+    return libAether::v0::str::slice(q, 0, usize(last));
+};
+
+// Node id in the combined AST for a Program symbol (unit ids are remapped).
+u32 prog_node(Generator* g, process::ProcSym ps) {
+    if usize(ps.unit) < g->unit_count && g->unit_base != null { return g->unit_base[usize(ps.unit)] + ps.node; };
+    return ps.node;
+};
+
+// True when a function node has a body block. Bodyless predeclarations stay
+// unmangled like `extern("C")` declarations.
+bool fn_node_has_body(Generator* g, u32 node) {
+    ast::AstNode* fn = ast::ast_get(*g->unit, node);
+    if fn == null { return false; };
+    u32 ch = fn->first_child;
+    while ch != 0 {
+        ast::AstNode* c = ast::ast_get(*g->unit, ch);
+        if c == null { break; };
+        if c->kind == ast::NodeKind::Block { return true; };
+        ch = c->next_sibling;
+    };
+    return false;
+};
+
+// Builds the generator symbol table from the shared processing result. This
+// replaces the generator's own AST walk (declaration collection).
+void collect_from_program(Generator* g) {
+    if g->prog == null { return; };
+    process::Program& prog = *g->prog;
+    g->prog_to_sym = libAether::v0::alloc::arena_alloc_type<u32>(*g->arena, prog.len + 1);
+    if g->prog_to_sym == null { return; };
+    for (usize i = 0; i <= prog.len; i = i + 1) { g->prog_to_sym[i] = 0; };
+    for (usize i = 0; i < prog.len; i = i + 1) {
+        process::ProcSym ps = prog.syms[i];
+        u32 node = prog_node(g, ps);
+        if ps.kind == process::ProcKind::PKModule { continue; };
+        if ps.kind == process::ProcKind::PKStruct {
+            libAether::v0::str::StrView cn = mangle(g, ps.qname);
+            u32 si = sym_add(g, SymKind::StructT, ps.name, ps.qname, cn, emptyv(), ae_module_of(ps.qname), 0, node);
+            if text_has_angle(ps.type_text) { sym_at(g, si)->flags.is_template = true; };
+            g->prog_to_sym[i] = si;
+            continue;
+        };
+        if ps.kind == process::ProcKind::PKEnum {
+            libAether::v0::str::StrView cn = mangle(g, ps.qname);
+            u32 ei = sym_add(g, SymKind::EnumT, ps.name, ps.qname, cn, emptyv(), ae_module_of(ps.qname), 0, node);
+            g->prog_to_sym[i] = ei;
+            continue;
+        };
+        if ps.kind == process::ProcKind::PKEnumStruct {
+            libAether::v0::str::StrView cn = mangle(g, ps.qname);
+            u32 ei = sym_add(g, SymKind::EnumStructT, ps.name, ps.qname, cn, emptyv(), ae_module_of(ps.qname), 0, node);
+            if text_has_angle(ps.type_text) { sym_at(g, ei)->flags.is_template = true; };
+            g->prog_to_sym[i] = ei;
+            continue;
+        };
+        if ps.kind == process::ProcKind::PKVariant {
+            if ps.owner == 0 || usize(ps.owner) > prog.len { continue; };
+            u32 og = g->prog_to_sym[usize(ps.owner - 1)];
+            Sym* os = sym_at(g, og);
+            if os == null { continue; };
+            libAether::v0::str::StrView vcn = emptyv();
+            if os->kind == SymKind::EnumStructT { vcn = ink_enum_tag_value_cname(g, os, ps.name); }
+            else { vcn = ink_enum_value_cname(g, os, ps.name); };
+            u32 vi = sym_add(g, SymKind::Variant, ps.name, emptyv(), vcn, emptyv(), os->scope, og, node);
+            Sym* vs = sym_at(g, vi);
+            ast::AstNode* vn = ast::ast_get(*g->unit, node);
+            if vs != null && vn != null && vn->payload > 0 {
+                vs->flags.has_explicit_value = true;
+                vs->val = vn->payload - 1;
+            };
+            g->prog_to_sym[i] = vi;
+            continue;
+        };
+        if ps.kind == process::ProcKind::PKField {
+            if ps.owner == 0 || usize(ps.owner) > prog.len { continue; };
+            u32 og = g->prog_to_sym[usize(ps.owner - 1)];
+            Sym* os = sym_at(g, og);
+            if os == null { continue; };
+            u32 fi = sym_add(g, SymKind::Field, ps.name, emptyv(), emptyv(), ps.type_text, os->scope, og, node);
+            g->prog_to_sym[i] = fi;
+            continue;
+        };
+        if ps.kind == process::ProcKind::PKFunction {
+            if ps.owner == 0 {
+                libAether::v0::str::StrView cn = emptyv();
+                if ps.flags.is_extern_c {
+                    // `extern("C")` definition: the C symbol is the exact X++ name.
+                    cn = ps.name;
+                } else if fn_node_has_body(g, node) {
+                    cn = ink_fn_cname(g, ps.qname, emptyv(), emptyv(), false, node, ae_module_of(ps.qname));
+                    cn = ink_unique_cname(g, SymKind::Fn, cn);
+                } else {
+                    cn = ps.name;
+                };
+                u32 fi = sym_add(g, SymKind::Fn, ps.name, ps.qname, cn, ps.type_text, ae_module_of(ps.qname), 0, node);
+                if has_type_param_child(g, node) { sym_at(g, fi)->flags.is_template = true; };
+                if ps.flags.is_comptime && !ps.flags.is_lax { sym_at(g, fi)->flags.is_comptime = true; };
+                g->prog_to_sym[i] = fi;
+                continue;
+            };
+            if usize(ps.owner) > prog.len { continue; };
+            process::ProcSym ow = prog.syms[usize(ps.owner - 1)];
+            u32 og = g->prog_to_sym[usize(ps.owner - 1)];
+            Sym* os = sym_at(g, og);
+            if os == null { continue; };
+            if ow.kind == process::ProcKind::PKExtension {
+                u32 f = sym_add(g, SymKind::ExtFn, ps.name, emptyv(), emptyv(), ps.type_text, ae_module_of(ow.qname), og, node);
+                Sym* fs = sym_at(g, f);
+                if fs != null {
+                    fs->flags.section = ps.section;
+                    if has_type_param_child(g, node) { fs->flags.is_template = true; };
+                };
+                g->prog_to_sym[i] = f;
+                continue;
+            };
+            libAether::v0::str::StrView oq = ink_owner_qual(g, os);
+            libAether::v0::str::StrView mname = ps.name;
+            let flag_ctor = false;
+            let flag_dtor = false;
+            let flag_variant = false;
+            if ps.section == process::ProcSection::PSCtor { mname = sv("C1"); flag_ctor = true; }
+            else if ps.section == process::ProcSection::PSDtor { mname = sv("D1"); flag_dtor = true; }
+            else if os->kind == SymKind::Variant { flag_variant = true; };
+            libAether::v0::str::StrView mpath = qual_join(g, oq, mname);
+            libAether::v0::str::StrView mcn = ink_fn_cname(g, mpath, emptyv(), emptyv(), false, node, os->scope);
+            mcn = ink_unique_cname(g, SymKind::Method, mcn);
+            u32 mi = sym_add(g, SymKind::Method, ps.name, emptyv(), mcn, ps.type_text, os->scope, og, node);
+            Sym* ms = sym_at(g, mi);
+            if ms != null {
+                if flag_ctor { ms->flags.is_ctor = true; };
+                if flag_dtor { ms->flags.is_dtor = true; };
+                if flag_variant { ms->flags.is_variant_method = true; };
+            };
+            if has_type_param_child(g, node) { sym_at(g, mi)->flags.is_template = true; };
+            g->prog_to_sym[i] = mi;
+            continue;
+        };
+        if ps.kind == process::ProcKind::PKExternFn {
+            u32 fi = sym_add(g, SymKind::ExternT, ps.name, ps.qname, ps.name, ps.type_text, ae_module_of(ps.qname), 0, node);
+            g->prog_to_sym[i] = fi;
+            continue;
+        };
+        if ps.kind == process::ProcKind::PKGlobal {
+            libAether::v0::str::StrView cn = mangle(g, ps.qname);
+            u32 gi = sym_add(g, SymKind::GlobalV, ps.name, ps.qname, cn, ps.type_text, ae_module_of(ps.qname), 0, node);
+            g->prog_to_sym[i] = gi;
+            continue;
+        };
+        if ps.kind == process::ProcKind::PKExtension {
+            libAether::v0::str::StrView cn = mangle(g, ps.qname);
+            u32 ei = sym_add(g, SymKind::ExtT, ps.name, ps.qname, cn, emptyv(), ae_module_of(ps.qname), 0, node);
+            g->prog_to_sym[i] = ei;
+            continue;
+        };
+        if ps.kind == process::ProcKind::PKExtend {
+            ast::AstNode* xn = ast::ast_get(*g->unit, node);
+            libAether::v0::str::StrView tgt = ps.name;
+            if xn != null { tgt = xn->text; };
+            sym_add(g, SymKind::ExtendB, tgt, emptyv(), emptyv(), emptyv(), process::extend_scope(ps.qname), 0, node);
+            continue;
+        };
+        if ps.kind == process::ProcKind::PKTypeAlias {
+            u32 ai = sym_add(g, SymKind::AliasT, ps.name, ps.qname, emptyv(), ps.type_text, ae_module_of(ps.qname), 0, node);
+            if ai != 0 && ps.flags.is_pub { sym_at(g, ai)->flags.is_pub = true; };
+            g->prog_to_sym[i] = ai;
+            continue;
+        };
+    };
+};
+
+// ---------------------------------------------------------------- lookup
+
+u64 find_cache_hash(libAether::v0::str::StrView path, libAether::v0::str::StrView scope, u32 mask) {
+    u64 h = u64(1469598103934665603);
+    h = h ^ u64(path.length);
+    h = h * u64(1099511628211);
+    if path.length > 0 {
+        h = h ^ u64(u8(path.data[0]));
+        h = h * u64(1099511628211);
+        h = h ^ u64(u8(path.data[path.length - 1]));
+        h = h * u64(1099511628211);
+        h = h ^ u64(u8(path.data[path.length / 2]));
+        h = h * u64(1099511628211);
+    };
+    h = h ^ u64(scope.length);
+    h = h * u64(1099511628211);
+    if scope.length > 0 {
+        h = h ^ u64(u8(scope.data[0]));
+        h = h * u64(1099511628211);
+        h = h ^ u64(u8(scope.data[scope.length - 1]));
+        h = h * u64(1099511628211);
+        h = h ^ u64(u8(scope.data[scope.length / 2]));
+        h = h * u64(1099511628211);
+    };
+    h = h ^ u64(mask);
+    h = h * u64(1099511628211);
+    return h;
+};
+
+libAether::v0::str::StrView find_cache_dup(Generator* g, libAether::v0::str::StrView v) {
+    text::TextBuf b;
+    text::tb_init(b);
+    text::tb_view_add(*g->arena, b, v);
+    return text::tb_view(b);
+};
+
+bool find_cache_get(Generator* g, libAether::v0::str::StrView path, libAether::v0::str::StrView scope, u32 mask, u32& out) {
+    if g->join_cache == null || g->join_cache_cap == 0 { return false; };
+    usize bi = usize(find_cache_hash(path, scope, mask) & u64(g->join_cache_cap - 1));
+    usize probes = 0;
+    while probes < 12 {
+        JoinCacheEntry* e = &g->join_cache[bi];
+        if e->used == 0 || e->epoch != g->join_epoch { return false; };
+        if e->mask == mask && libAether::v0::str::eq(e->path, path) && libAether::v0::str::eq(e->scope, scope) {
+            out = e->result;
+            return true;
+        };
+        bi = (bi + 1) & (g->join_cache_cap - 1);
+        probes = probes + 1;
+    };
+    return false;
+};
+
+void find_cache_put(Generator* g, libAether::v0::str::StrView path, libAether::v0::str::StrView scope, u32 mask, u32 result) {
+    if g->join_cache == null {
+        g->join_cache_cap = 16384;
+        g->join_cache = libAether::v0::alloc::arena_alloc_type<JoinCacheEntry>(*g->arena, g->join_cache_cap);
+        if g->join_cache == null { g->join_cache_cap = 0; return; };
+    };
+    usize bi = usize(find_cache_hash(path, scope, mask) & u64(g->join_cache_cap - 1));
+    usize probes = 0;
+    while probes < 12 {
+        JoinCacheEntry* e = &g->join_cache[bi];
+        if e->used == 0 || e->epoch != g->join_epoch {
+            e->path = find_cache_dup(g, path);
+            e->scope = find_cache_dup(g, scope);
+            e->mask = mask;
+            e->result = result;
+            e->epoch = g->join_epoch;
+            e->used = 1;
+            return;
+        };
+        if e->mask == mask && libAether::v0::str::eq(e->path, path) && libAether::v0::str::eq(e->scope, scope) {
+            e->result = result;
+            return;
+        };
+        bi = (bi + 1) & (g->join_cache_cap - 1);
+        probes = probes + 1;
+    };
+};
+
+// Looks a name up in the shared Program symbol table (process.xpp), scope
+// candidates innermost-first, then maps the Program symbol to the generator
+// symbol built for it by collect_from_program.
+u32 find_qualified(Generator* g, libAether::v0::str::StrView path, libAether::v0::str::StrView scope, u32 mask) {
+    u32 cached = 0;
+    if find_cache_get(g, path, scope, mask, cached) { return cached; };
+    libAether::v0::str::StrView cs = scope;
+    u32 res = 0;
+    let done = false;
+    while !done {
+        if g->prog != null && g->prog_to_sym != null {
+            i32 pi = process::find_exact_join(*g->prog, cs, path);
+            if pi != 0 {
+                u32 gi = g->prog_to_sym[usize(pi - 1)];
+                if gi != 0 && (kind_mask(g->syms[gi - 1].kind) & mask) != 0 { res = gi; done = true; break; };
+            };
+        };
+        if cs.length == 0 { break; };
+        i32 last = -1;
+        for (usize k = 0; k + 1 < cs.length; k = k + 1) {
+            if u8(cs.data[k]) == 58 && u8(cs.data[k + 1]) == 58 { last = i32(k); };
+        };
+        if last < 0 {
+            cs = emptyv();
+        } else {
+            cs = libAether::v0::str::slice(cs, 0, usize(last));
+        };
+    };
+    find_cache_put(g, path, scope, mask, res);
+    return res;
+};
+
+u32 find_type(Generator* g, libAether::v0::str::StrView path, libAether::v0::str::StrView scope) {
+    return find_qualified(g, path, scope, mask_type());
+};
+
+// Fallback lookup across all type symbols. Used for user types in the return
+// type of a generic library method (for example `Thread<F>::wait()` where the
+// method scope is the library module, not the user module).
+u32 find_type_global(Generator* g, libAether::v0::str::StrView path, bool allow_template) {
+    if g->idx_tables != null && !g->idx_disabled {
+        idx_sync(g);
+        if !g->idx_disabled {
+            u32 best = 0;
+            u32 en1 = idx_bucket_head(g, u8(SymIndexKind::NameIdx), 0, path);
+            while en1 != 0 {
+                SymIndexEntry ent = g->idx_entries[usize(en1 - 1)];
+                if ent.key_owner == 0 && libAether::v0::str::eq(ent.key, path) {
+                    Sym* s = &g->syms[usize(ent.sym - 1)];
+                    if (kind_mask(s->kind) & mask_type()) != 0 && (allow_template || !has_template_flag(s->flags)) && libAether::v0::str::eq(s->name, path) {
+                        if best == 0 || ent.sym < best { best = ent.sym; };
+                    };
+                };
+                en1 = ent.next;
+            };
+            u32 en2 = idx_bucket_head(g, u8(SymIndexKind::QualIdx), 0, path);
+            while en2 != 0 {
+                SymIndexEntry ent = g->idx_entries[usize(en2 - 1)];
+                if ent.key_owner == 0 && libAether::v0::str::eq(ent.key, path) {
+                    Sym* s = &g->syms[usize(ent.sym - 1)];
+                    if (kind_mask(s->kind) & mask_type()) != 0 && (allow_template || !has_template_flag(s->flags)) && libAether::v0::str::eq(s->qual, path) {
+                        if best == 0 || ent.sym < best { best = ent.sym; };
+                    };
+                };
+                en2 = ent.next;
+            };
+            return best;
+        };
+    };
+    for (usize i = 0; i < g->sym_len; i = i + 1) {
+        Sym* s = &g->syms[i];
+        if ((kind_mask(s->kind) & mask_type()) == 0) { continue; };
+        if !allow_template && has_template_flag(s->flags) { continue; };
+        if libAether::v0::str::eq(s->name, path) || libAether::v0::str::eq(s->qual, path) { return u32(i + 1); };
+    };
+    return 0;
+};
+
+u32 find_method(Generator* g, u32 struct_idx, libAether::v0::str::StrView name) {
+    if struct_idx == 0 { return 0; };
+    if g->idx_tables != null && !g->idx_disabled {
+        idx_sync(g);
+        if !g->idx_disabled { return idx_owned_first(g, struct_idx, name, SymKind::Method, true); };
+    };
+    for (usize i = 0; i < g->sym_len; i = i + 1) {
+        Sym* s = &g->syms[i];
+        if s->kind == SymKind::Method && s->owner == struct_idx {
+            if is_special_method(s->flags) { continue; };
+            if libAether::v0::str::eq(s->name, name) { return u32(i + 1); };
+        };
+    };
+    return 0;
+};
+
+// Method owned by one of an enum's variants.
+u32 find_enum_method(Generator* g, u32 enum_idx, libAether::v0::str::StrView name) {
+    if enum_idx == 0 { return 0; };
+    if g->idx_tables != null && !g->idx_disabled {
+        idx_sync(g);
+        if !g->idx_disabled {
+            u32 best = 0;
+            u32 e = idx_bucket_head(g, u8(SymIndexKind::OwnedIdx), enum_idx, name);
+            while e != 0 {
+                SymIndexEntry en = g->idx_entries[usize(e - 1)];
+                if en.key_owner == enum_idx && libAether::v0::str::eq(en.key, name) {
+                    Sym* s = &g->syms[usize(en.sym - 1)];
+                    if s->kind == SymKind::Method && !is_special_method(s->flags) {
+                        bool belongs = (s->owner == enum_idx);
+                        if s->flags.is_variant_method {
+                            Sym* vs = sym_at(g, s->owner);
+                            if vs != null && vs->kind == SymKind::Variant && vs->owner == enum_idx { belongs = true; };
+                        };
+                        if belongs { if best == 0 || en.sym < best { best = en.sym; }; };
+                    };
+                };
+                e = en.next;
+            };
+            return best;
+        };
+    };
+    for (usize i = 0; i < g->sym_len; i = i + 1) {
+        Sym* s = &g->syms[i];
+        if s->kind == SymKind::Method && !is_special_method(s->flags) {
+            bool belongs = (s->owner == enum_idx);
+            if s->flags.is_variant_method {
+                Sym* vs = sym_at(g, s->owner);
+                if vs != null && vs->kind == SymKind::Variant && vs->owner == enum_idx { belongs = true; };
+            };
+            if belongs && libAether::v0::str::eq(s->name, name) { return u32(i + 1); };
+        };
+    };
+    return 0;
+};
+
+u32 find_field(Generator* g, u32 struct_idx, libAether::v0::str::StrView name) {
+    if struct_idx == 0 { return 0; };
+    if g->idx_tables != null && !g->idx_disabled {
+        idx_sync(g);
+        if !g->idx_disabled { return idx_owned_first(g, struct_idx, name, SymKind::Field, false); };
+    };
+    for (usize i = 0; i < g->sym_len; i = i + 1) {
+        Sym* s = &g->syms[i];
+        if s->kind == SymKind::Field && s->owner == struct_idx {
+            if libAether::v0::str::eq(s->name, name) { return u32(i + 1); };
+        };
+    };
+    return 0;
+};
+
+// Field of an enum struct: the field belongs to one of its variants.
+u32 find_es_field(Generator* g, u32 es_idx, libAether::v0::str::StrView name) {
+    if es_idx == 0 { return 0; };
+    if g->idx_tables != null && !g->idx_disabled {
+        idx_sync(g);
+        if !g->idx_disabled {
+            u32 best = 0;
+            u32 e = idx_bucket_head(g, u8(SymIndexKind::OwnedIdx), es_idx, name);
+            while e != 0 {
+                SymIndexEntry en = g->idx_entries[usize(e - 1)];
+                if en.key_owner == es_idx && libAether::v0::str::eq(en.key, name) {
+                    Sym* s = &g->syms[usize(en.sym - 1)];
+                    if s->kind == SymKind::Field {
+                        bool belongs = (s->owner == es_idx);
+                        if !belongs {
+                            Sym* v = sym_at(g, s->owner);
+                            if v != null && v->kind == SymKind::Variant && v->owner == es_idx { belongs = true; };
+                        };
+                        if belongs { if best == 0 || en.sym < best { best = en.sym; } };
+                    };
+                };
+                e = en.next;
+            };
+            return best;
+        };
+    };
+    for (usize i = 0; i < g->sym_len; i = i + 1) {
+        Sym* s = &g->syms[i];
+        if s->kind == SymKind::Field {
+            bool belongs = (s->owner == es_idx);
+            if !belongs {
+                Sym* v = sym_at(g, s->owner);
+                if v != null && v->kind == SymKind::Variant && v->owner == es_idx { belongs = true; };
+            };
+            if belongs && libAether::v0::str::eq(s->name, name) { return u32(i + 1); };
+        };
+    };
+    return 0;
+};
+
+u32 find_variant(Generator* g, u32 enum_idx, libAether::v0::str::StrView name) {
+    if enum_idx == 0 { return 0; };
+    if g->idx_tables != null && !g->idx_disabled {
+        idx_sync(g);
+        if !g->idx_disabled { return idx_owned_first(g, enum_idx, name, SymKind::Variant, false); };
+    };
+    for (usize i = 0; i < g->sym_len; i = i + 1) {
+        Sym* s = &g->syms[i];
+        if s->kind == SymKind::Variant && s->owner == enum_idx {
+            if libAether::v0::str::eq(s->name, name) { return u32(i + 1); };
+        };
+    };
+    return 0;
+};
+
+// ---------------------------------------------------------------- extensions
+
+// Injects the provide/define methods of an extension as methods of the target
+// struct; require methods must already exist on the target (else E5001).
+bool method_cname_used(Generator* g, libAether::v0::str::StrView cn) {
+    return ink_cname_used(g, SymKind::Method, cn);
+};
+
+void inject_extension(Generator* g, u32 target, u32 ext_idx, u32 node) {
+    usize count = g->sym_len;
+    for (usize i = 0; i < count; i = i + 1) {
+        if g->syms[i].kind != SymKind::ExtFn { continue; };
+        if g->syms[i].owner != ext_idx { continue; };
+        libAether::v0::str::StrView fname = g->syms[i].name;
+        libAether::v0::str::StrView fty = g->syms[i].ty;
+        libAether::v0::str::StrView fscope = g->syms[i].scope;
+        u32 fnode = g->syms[i].node;
+        process::ProcSection section = g->syms[i].flags.section;
+        let is_templ = has_template_flag(g->syms[i].flags);
+        let existing_node = false;
+        let existing_same_sig = false;
+        u32 my_params = fn_param_total(g, fnode);
+        for (usize j = 0; j < g->sym_len; j = j + 1) {
+            Sym* s = &g->syms[j];
+            if s->kind == SymKind::Method && s->owner == target && !is_special_method(s->flags) && libAether::v0::str::eq(s->name, fname) {
+                if s->node == fnode { existing_node = true; };
+                if fn_param_total(g, s->node) == my_params { existing_same_sig = true; };
+            };
+            if s->kind == SymKind::Method && s->owner == target && is_special_method(s->flags) && libAether::v0::str::eq(s->name, fname) {
+                if fn_param_total(g, s->node) == my_params { existing_same_sig = true; };
+            };
+        };
+        // Re-applying the same extension (same declaration node) is a no-op.
+        if existing_node { continue; };
+        if existing_same_sig {
+            if section == process::ProcSection::PSDefine { aerr(g, fnode, "defined extension method collides with a method on the target type"); };
+            continue;
+        };
+        if section == process::ProcSection::PSRequire {
+            aerr(g, fnode, "required extension method is missing on the target type");
+            continue;
+        };
+        libAether::v0::str::StrView tq = sym_at(g, target)->qual;
+        libAether::v0::str::StrView mpath = qual_join(g, tq, fname);
+        libAether::v0::str::StrView mcn = ink_fn_cname(g, mpath, emptyv(), emptyv(), false, fnode, fscope);
+        mcn = ink_unique_cname(g, SymKind::Method, mcn);
+        u32 mi = sym_add(g, SymKind::Method, fname, emptyv(), mcn, fty, fscope, target, fnode);
+        if is_templ { sym_at(g, mi)->flags.is_template = true; };
+    };
+};
+
+bool is_apex_axiom_ext(libAether::v0::str::StrView q) {
+    if eqc(q, "apex::Axiom") { return true; };
+    libAether::v0::str::StrView tail = sv("::apex::Axiom");
+    if q.length <= tail.length { return false; };
+    usize off = q.length - tail.length;
+    return libAether::v0::str::eq(libAether::v0::str::slice(q, off, q.length), tail);
+};
+
+void record_axiom_target(Generator* g, u32 target) {
+    usize i = 0;
+    while i < g->axiom_len {
+        if g->axiom_targets[i] == target { return; };
+        i = i + 1;
+    };
+    if g->axiom_len == g->axiom_cap {
+        usize next = g->axiom_cap;
+        if next == 0 { next = 8; };
+        while next <= g->axiom_len { next = next * 2; };
+        u32* fresh = libAether::v0::alloc::arena_alloc_type<u32>(*g->arena, next);
+        if fresh == null { return; };
+        usize k = 0;
+        while k < g->axiom_len {
+            fresh[k] = g->axiom_targets[k];
+            k = k + 1;
+        };
+        g->axiom_targets = fresh;
+        g->axiom_cap = next;
+    };
+    g->axiom_targets[g->axiom_len] = target;
+    g->axiom_len = g->axiom_len + 1;
+};
+
+void process_extensions(Generator* g) {
+    usize base_len = g->sym_len;
+    for (usize i = 0; i < base_len; i = i + 1) {
+        if g->syms[i].kind != SymKind::ExtendB { continue; };
+        libAether::v0::str::StrView tname = g->syms[i].name;
+        libAether::v0::str::StrView escope = g->syms[i].scope;
+        u32 enode = g->syms[i].node;
+        u32 target = find_type(g, trimv(tname), escope);
+        if target == 0 { aerr(g, enode, "extend target type is unknown in AetherC"); continue; };
+        ast::AstNode* en = ast::ast_get(*g->unit, enode);
+        if en == null { continue; };
+        u32 ch = en->first_child;
+        while ch != 0 {
+            ast::AstNode* c = ast::ast_get(*g->unit, ch);
+            if c == null { break; };
+            u32 next = c->next_sibling;
+            if c->kind == ast::NodeKind::Ident || c->kind == ast::NodeKind::Path {
+                u32 ei = find_qualified(g, c->text, escope, mask_ext());
+                if ei == 0 { aerr(g, ch, "unknown extension in extend"); }
+                else if !has_template_flag(g->syms[target - 1].flags) {
+                    inject_extension(g, target, ei, enode);
+                    Sym* exs = sym_at(g, ei);
+                    if exs != null && is_apex_axiom_ext(exs->qual) {
+                        record_axiom_target(g, target);
+                    };
+                };
+            };
+            ch = next;
+        };
+    };
+};
+
+// ---------------------------------------------------------------- declarations emission
+
+void emit_includes(Generator* g, u32 id) {
+    ast::AstNode* n = null;
+    if (id != 0 && usize(id) <= g->unit->len) { n = &g->unit->nodes[usize(id - 1)]; };
+    if n == null { return; };
+    if n->kind == ast::NodeKind::Attribute && eqc(n->text, "c_include") {
+        u32 ch = n->first_child;
+        while ch != 0 {
+            ast::AstNode* s = null;
+            if (ch != 0 && usize(ch) <= g->unit->len) { s = &g->unit->nodes[usize(ch - 1)]; };
+            if s == null { break; };
+            if s->kind == ast::NodeKind::StringLit {
+                libAether::v0::str::StrView name = s->text2;
+                let quote = false;
+                if name.length >= 2 && u8(name.data[0]) == 46 && (u8(name.data[1]) == 47 || u8(name.data[1]) == 46) { quote = true; };
+                if quote {
+                    c8* srcp = source::sm_path(*g->sm, n->span.file);
+                    libAether::v0::str::StrView asrc = abs_path(g, sv(srcp));
+                    libAether::v0::str::StrView rp = resolve_include(g, asrc, name);
+                    libAether::v0::str::StrView bn = path_base(name);
+                    libAether::v0::str::StrView rp2 = resolve_include(g, asrc, bn);
+                    // Prefer the path resolved next to the source file, then the
+                    // basename next to the source file, then the raw path (which
+                    // gcc resolves relative to the generated C file).
+                    oc(g, "#if defined(__has_include)\n");
+                    oc(g, "# if __has_include(\"");
+                    ov(g, rp);
+                    oc(g, "\")\n#  include \"");
+                    ov(g, rp);
+                    oc(g, "\"\n# elif __has_include(\"");
+                    ov(g, rp2);
+                    oc(g, "\")\n#  include \"");
+                    ov(g, rp2);
+                    oc(g, "\"\n# else\n#  include \"");
+                    ov(g, name);
+                    oc(g, "\"\n# endif\n#else\n# include \"");
+                    ov(g, name);
+                    oc(g, "\"\n#endif\n");
+                } else {
+                    oc(g, "#include <");
+                    ov(g, name);
+                    oc(g, ">\n");
+                };
+            };
+            ch = s->next_sibling;
+        };
+    };
+    u32 ch = n->first_child;
+    while ch != 0 {
+        ast::AstNode* c = null;
+        if (ch != 0 && usize(ch) <= g->unit->len) { c = &g->unit->nodes[usize(ch - 1)]; };
+        if c == null { break; };
+        u32 next = c->next_sibling;
+        emit_includes(g, ch);
+        ch = next;
+    };
+};
+
+void emit_type_typedefs(Generator* g) {
+    for (usize i = 0; i < g->sym_len; i = i + 1) {
+        Sym scopy = g->syms[i];
+        Sym* s = &scopy;
+        if has_template_flag(s->flags) { continue; };
+        if s->kind == SymKind::StructT {
+            oc(g, "typedef struct ");
+            ov(g, s->cname);
+            oc(g, " ");
+            ov(g, s->cname);
+            oc(g, ";\n");
+        } else if s->kind == SymKind::EnumStructT {
+            oc(g, "typedef struct ");
+            ov(g, s->cname);
+            oc(g, " ");
+            ov(g, s->cname);
+            oc(g, ";\n");
+            libAether::v0::str::StrView ttag = ink_enum_tag_type_cname(g, s);
+            oc(g, "typedef enum ");
+            ov(g, ttag);
+            oc(g, " ");
+            ov(g, ttag);
+            oc(g, ";\n");
+        } else if s->kind == SymKind::EnumT {
+            oc(g, "typedef enum ");
+            ov(g, s->cname);
+            oc(g, " ");
+            ov(g, s->cname);
+            oc(g, ";\n");
+        };
+    };
+};
+
+bool field_name_taken(Generator* g, u32 es_idx, u32 variant_idx, libAether::v0::str::StrView fname) {
+    let _ = es_idx;
+    for (usize i = 0; i < g->sym_len; i = i + 1) {
+        Sym* s = &g->syms[i];
+        if s->kind == SymKind::Field {
+            if s->owner == variant_idx {
+                if libAether::v0::str::eq(s->name, fname) { return true; };
+            };
+        };
+    };
+    return false;
+};
+
+void emit_type_defs(Generator* g) {
+    // Emit structs in dependency order: a struct is written only after every
+    // struct named by its fields (nested generic types).
+    // flags.is_type_emitted marks a type already written.
+    for (usize ci = 0; ci < g->sym_len; ci = ci + 1) { g->syms[ci].flags.is_type_emitted = false; };
+    while true {
+    let progress = false;
+    for (usize i = 0; i < g->sym_len; i = i + 1) {
+        Sym scopy = g->syms[i];
+        Sym* s = &scopy;
+        if has_template_flag(s->flags) { continue; };
+        if s->flags.is_type_emitted { continue; };
+        u32 idx = u32(i + 1);
+        if s->kind == SymKind::StructT || s->kind == SymKind::EnumStructT {
+            let ready = true;
+            for (usize k = 0; k < g->sym_len; k = k + 1) {
+                Sym* f = &g->syms[k];
+                if f->kind != SymKind::Field { continue; };
+                let belongs = false;
+                if f->owner == idx { belongs = true; }
+                else {
+                    Sym* ow = sym_at(g, f->owner);
+                    if ow != null && ow->kind == SymKind::Variant && ow->owner == idx { belongs = true; };
+                };
+                if !belongs { continue; };
+                u32 dep = resolve_type_text(g, f->ty, f->scope, f->node);
+                if dep == 0 || dep == idx { continue; };
+                Sym* ds = sym_at(g, dep);
+                if ds != null && (ds->kind == SymKind::StructT || ds->kind == SymKind::EnumStructT) {
+                    if has_template_flag(ds->flags) { continue; };
+                    if !g->syms[usize(dep - 1)].flags.is_type_emitted { ready = false; };
+                };
+            };
+            if !ready { continue; };
+        };
+        if s->kind == SymKind::StructT {
+            oc(g, "struct ");
+            ov(g, s->cname);
+            oc(g, " {\n");
+            for (usize k = 0; k < g->sym_len; k = k + 1) {
+                Sym* f = &g->syms[k];
+                if f->kind == SymKind::Field && f->owner == idx {
+                    oc(g, "  ");
+                    ov(g, ctype_of(g, f->ty, f->scope, f->node));
+                    oc(g, " ");
+                    ov(g, f->name);
+                    oc(g, ";\n");
+                };
+            };
+            oc(g, "};\n");
+        } else if s->kind == SymKind::EnumT {
+            oc(g, "enum ");
+            ov(g, s->cname);
+            oc(g, " {\n");
+            u64 next = 0;
+            for (usize k = 0; k < g->sym_len; k = k + 1) {
+                Sym* v = &g->syms[k];
+                if v->kind == SymKind::Variant && v->owner == idx {
+                    u64 val = next;
+                    if v->flags.has_explicit_value { val = v->val; };
+                    oc(g, "  ");
+                    ov(g, ink_enum_value_cname(g, s, v->name));
+                    oc(g, " = ");
+                    ou(g, val);
+                    oc(g, ",\n");
+                    next = val + 1;
+                };
+            };
+            oc(g, "};\n");
+        } else if s->kind == SymKind::EnumStructT {
+            // tag enum
+            libAether::v0::str::StrView ttag = ink_enum_tag_type_cname(g, s);
+            oc(g, "enum ");
+            ov(g, ttag);
+            oc(g, " {\n");
+            u64 ti = 0;
+            for (usize k = 0; k < g->sym_len; k = k + 1) {
+                Sym* v = &g->syms[k];
+                if v->kind == SymKind::Variant && v->owner == idx {
+                    oc(g, "  ");
+                    ov(g, ink_enum_tag_value_cname(g, s, v->name));
+                    oc(g, " = ");
+                    ou(g, ti);
+                    oc(g, ",\n");
+                    ti = ti + 1;
+                };
+            };
+            if ti == 0 {
+                oc(g, "  CATPP_EMPTY_ENUM_TAG = 0,\n");
+            };
+            oc(g, "};\n");
+            oc(g, "struct ");
+            ov(g, s->cname);
+            oc(g, " {\n  ");
+            ov(g, ttag);
+            oc(g, " tag;\n");
+            if ti == 0 { oc(g, "  char _empty;\n"); };
+            // Shared fields of an enum class/struct.
+            for (usize k = 0; k < g->sym_len; k = k + 1) {
+                Sym* f = &g->syms[k];
+                if f->kind == SymKind::Field && f->owner == idx {
+                    oc(g, "  ");
+                    ov(g, ctype_of(g, f->ty, f->scope, f->node));
+                    oc(g, " ");
+                    ov(g, f->name);
+                    oc(g, ";\n");
+                };
+            };
+            // fields of all variants, in variant order; duplicate names are skipped
+            for (usize k = 0; k < g->sym_len; k = k + 1) {
+                Sym* v = &g->syms[k];
+                if v->kind == SymKind::Variant && v->owner == idx {
+                    u32 vid = u32(k + 1);
+                    for (usize fi = 0; fi < g->sym_len; fi = fi + 1) {
+                        Sym* f = &g->syms[fi];
+                        if f->kind == SymKind::Field && f->owner == vid {
+                            let dup = false;
+                            for (usize pi = 0; pi < g->sym_len; pi = pi + 1) {
+                                Sym* p = &g->syms[pi];
+                                if p->kind == SymKind::Field && p->owner != vid && usize(pi) < fi {
+                                    Sym* pv = sym_at(g, p->owner);
+                                    if pv != null && pv->kind == SymKind::Variant && pv->owner == idx {
+                                        if libAether::v0::str::eq(p->name, f->name) { dup = true; };
+                                    };
+                                };
+                            };
+                            if dup {
+                                aerr(g, f->node, "duplicate field name across enum struct variants");
+                            } else {
+                                oc(g, "  ");
+                                ov(g, ctype_of(g, f->ty, f->scope, f->node));
+                                oc(g, " ");
+                                ov(g, f->name);
+                                oc(g, ";\n");
+                            };
+                        };
+                    };
+                };
+            };
+            oc(g, "};\n");
+        } else {
+            continue;
+        };
+        sym_at(g, idx)->flags.is_type_emitted = true;
+        progress = true;
+    };
+    if !progress { break; };
+    };
+};
+
+void emit_globals(Generator* g) {
+    for (usize i = 0; i < g->sym_len; i = i + 1) {
+        Sym* s = &g->syms[i];
+        if s->kind == SymKind::GlobalV {
+            if g->split { oc(g, "extern "); };
+            ov(g, ctype_of(g, s->ty, s->scope, s->node));
+            oc(g, " ");
+            ov(g, s->cname);
+            oc(g, ";\n");
+        };
+    };
+};
+
+void emit_extern_protos(Generator* g) {
+    for (usize i = 0; i < g->sym_len; i = i + 1) {
+        Sym* s = &g->syms[i];
+        if s->kind != SymKind::ExternT { continue; };
+        // Only emit prototypes for the async module's OS declarations. Other
+        // extern("C") declarations may match system headers already included.
+        if !text::sv_starts_with_cstr(trimv(s->scope), "libAether::async") { continue; };
+        ast::AstNode* fn = ast::ast_get(*g->unit, s->node);
+        if fn == null { continue; };
+        ov(g, ctype_of(g, s->ty, s->scope, s->node));
+        oc(g, " ");
+        ov(g, s->cname);
+        oc(g, "(");
+        let first = true;
+        u32 ch = fn->first_child;
+        while ch != 0 {
+            ast::AstNode* c = ast::ast_get(*g->unit, ch);
+            if c == null { break; };
+            if c->kind == ast::NodeKind::Param {
+                if !first { oc(g, ", "); };
+                first = false;
+                if is_param_ellipsis(c->text2) {
+                    oc(g, "...");
+                } else {
+                    ov(g, ctype_of(g, c->text2, s->scope, ch));
+                    if c->text.length > 0 {
+                        oc(g, " ");
+                        ov(g, c->text);
+                    };
+                };
+            };
+            ch = c->next_sibling;
+        };
+        oc(g, ");\n");
+    };
+};
+
+// Function or method C signature. `with_names` adds parameter names (for
+// definitions). The method receiver is the first parameter.
+void emit_fn_signature(Generator* g, Sym* s, libAether::v0::str::StrView cname, bool with_names) {
+    ast::AstNode* fn = ast::ast_get(*g->unit, s->node);
+    if fn == null { return; };
+    ov(g, ctype_of(g, s->ty, s->scope, s->node));
+    oc(g, " ");
+    ov(g, cname);
+    oc(g, "(");
+    let first = true;
+    if s->kind == SymKind::Method {
+        Sym* os = sym_at(g, recv_of(g, s));
+        if os != null {
+            ov(g, os->cname);
+            oc(g, "*");
+            if with_names { oc(g, " self"); };
+            first = false;
+        };
+    };
+    u32 ch = fn->first_child;
+    while ch != 0 {
+        ast::AstNode* c = ast::ast_get(*g->unit, ch);
+        if c == null { break; };
+        if c->kind == ast::NodeKind::Param {
+            libAether::v0::str::StrView pt = trimv(c->text2);
+            if !eqc(pt, "...") {
+                if !first { oc(g, ", "); };
+                first = false;
+                ov(g, ctype_of(g, c->text2, s->scope, ch));
+                if c->text.length > 0 {
+                    oc(g, " ");
+                    ov(g, c->text);
+                };
+            };
+        };
+        ch = c->next_sibling;
+    };
+    oc(g, ")");
+};
+
+// True when `text` is `name` or ends with `::name`.
+bool last_seg_is(libAether::v0::str::StrView text, libAether::v0::str::StrView name) {
+    if libAether::v0::str::eq(text, name) { return true; };
+    if text.length <= name.length + 2 { return false; };
+    usize off = text.length - name.length - 2;
+    if u8(text.data[off]) != 58 || u8(text.data[off + 1]) != 58 { return false; };
+    return libAether::v0::str::eq(libAether::v0::str::slice(text, off + 2, text.length), name);
+};
+
+// Scans AST nodes added since the last call and records the operand text of
+// every `&name` unary expression. Monomorphization only appends nodes, so the
+// scan continues from `addr_scanned` and stays exact.
+void fn_addr_scan(Generator* g) {
+    if g->unit == null { return; };
+    usize i = g->addr_scanned + 1;
+    while i <= g->unit->len {
+        ast::AstNode* n = null;
+        if (u32(i) != 0 && usize(u32(i)) <= g->unit->len) { n = &g->unit->nodes[usize(u32(i) - 1)]; };
+        i = i + 1;
+        if n == null || n->kind != ast::NodeKind::Unary { continue; };
+        if !eqc(trimv(n->text), "&") { continue; };
+        ast::AstNode* c = null;
+        if (n->first_child != 0 && usize(n->first_child) <= g->unit->len) { c = &g->unit->nodes[usize(n->first_child - 1)]; };
+        if c == null { continue; };
+        if c->kind != ast::NodeKind::Ident && c->kind != ast::NodeKind::Path { continue; };
+        libAether::v0::str::StrView* p = g->addr_names;
+        usize l = g->addr_len;
+        usize cap = g->addr_cap;
+        if !libAether::v0::vec::append<libAether::v0::str::StrView>(*g->arena, &p, l, cap, c->text, 8) { g->addr_failed = true; return; };
+        g->addr_names = p;
+        g->addr_len = l;
+        g->addr_cap = cap;
+    };
+    g->addr_scanned = g->unit->len;
+};
+
+// A comptime function is normally folded and not emitted, but its address can
+// be taken at runtime (`&twice`) : then it must exist as a C function.
+bool fn_addr_taken(Generator* g, Sym* s) {
+    if g->unit == null || s->name.length == 0 { return false; };
+    fn_addr_scan(g);
+    if !g->addr_failed {
+        usize k = 0;
+        while k < g->addr_len {
+            if last_seg_is(g->addr_names[k], s->name) { return true; };
+            k = k + 1;
+        };
+        return false;
+    };
+    for (usize i = 1; i <= g->unit->len; i = i + 1) {
+        ast::AstNode* n = ast::ast_get(*g->unit, u32(i));
+        if n == null || n->kind != ast::NodeKind::Unary { continue; };
+        if !eqc(trimv(n->text), "&") { continue; };
+        ast::AstNode* c = ast::ast_get(*g->unit, n->first_child);
+        if c == null { continue; };
+        if c->kind != ast::NodeKind::Ident && c->kind != ast::NodeKind::Path { continue; };
+        if last_seg_is(c->text, s->name) { return true; };
+    };
+    return false;
+};
+
+bool skip_template_member(Generator* g, Sym* s) {
+    if has_template_flag(s->flags) { return true; };
+    if s->kind == SymKind::Fn && has_comptime_flag(s->flags) {
+        if !fn_addr_taken(g, s) { return true; };
+    };
+    if s->kind == SymKind::Method && s->owner != 0 && usize(s->owner) <= g->sym_len {
+        if has_template_flag(g->syms[s->owner - 1].flags) { return true; };
+    };
+    return false;
+};
+
+void emit_fn_protos(Generator* g) {
+    for (usize i = 0; i < g->sym_len; i = i + 1) {
+        Sym scopy = g->syms[i];
+        if scopy.kind != SymKind::Fn && scopy.kind != SymKind::Method { continue; };
+        if skip_template_member(g, &scopy) { continue; };
+        ast::AstNode* fn = ast::ast_get(*g->unit, scopy.node);
+        if fn == null { continue; };
+        emit_fn_signature(g, &scopy, scopy.cname, false);
+        oc(g, ";\n");
+    };
+    for (usize i = 0; i < g->sym_len; i = i + 1) {
+        Sym* s = &g->syms[i];
+        if s->kind != SymKind::EnumStructT { continue; };
+        libAether::v0::str::StrView dn = type_dtor_cname(g, u32(i + 1));
+        if dn.length == 0 { continue; };
+        oc(g, "void ");
+        ov(g, dn);
+        oc(g, "(");
+        ov(g, s->cname);
+        oc(g, "* self);\n");
+    };
+};
+
+void emit_global_init_one(Generator* g, Env* e, Sym* s) {
+    ast::AstNode* gn = ast::ast_get(*g->unit, s->node);
+    if gn == null { return; };
+    if ast::folded_has_value(gn->folded) {
+        // Comptime global: the comptime pass stored the value in the node.
+        oi(g, 1);
+        ov(g, s->cname);
+        oc(g, " = ");
+        if ast::folded_is_int(gn->folded) { emit_int_lit(g, ast::folded_get_int(gn->folded)); }
+        else if ast::folded_is_float(gn->folded) { emit_float_lit(g, ast::folded_get_float(gn->folded)); }
+        else { emit_c_string(g, ast::folded_get_str(gn->folded)); };
+        oc(g, ";\n");
+    } else if gn->first_child != 0 {
+        e->scope = s->scope;
+        oi(g, 1);
+        ov(g, s->cname);
+        oc(g, " = ");
+        emit_expr(g, e, gn->first_child);
+        oc(g, ";\n");
+    };
+};
+
+void emit_global_init_fn(Generator* g) {
+    oc(g, "static void __catpp_init_globals(void) {\n");
+    Env e;
+    env_init(g, &e, emptyv(), 0);
+    u32* order = null;
+    usize norder = 0;
+    if g->prog != null && g->prog_to_sym != null && g->arena != null {
+        u32* nodes = libAether::v0::alloc::arena_alloc_type<u32>(*g->arena, g->prog->len + 1);
+        order = libAether::v0::alloc::arena_alloc_type<u32>(*g->arena, g->prog->len + 1);
+        if nodes != null && order != null {
+            for (usize i = 0; i < g->prog->len; i = i + 1) {
+                nodes[i] = 0;
+                u32 si = g->prog_to_sym[i];
+                if si != 0 {
+                    Sym* ps = sym_at(g, si);
+                    if ps != null { nodes[i] = ps->node; };
+                };
+            };
+            norder = process::global_init_order(*g->prog, *g->unit, nodes, *g->arena, order, g->prog->len + 1);
+        };
+    };
+    if norder > 0 {
+        for (usize k = 0; k < norder; k = k + 1) {
+            u32 pi = order[k];
+            if pi == 0 || usize(pi - 1) >= g->prog->len { continue; };
+            u32 gi = g->prog_to_sym[usize(pi - 1)];
+            if gi == 0 { continue; };
+            Sym* s = sym_at(g, gi);
+            if s != null && s->kind == SymKind::GlobalV { emit_global_init_one(g, &e, s); };
+        };
+    } else {
+        for (usize i = 0; i < g->sym_len; i = i + 1) {
+            Sym* s = &g->syms[i];
+            if s->kind != SymKind::GlobalV { continue; };
+            emit_global_init_one(g, &e, s);
+        };
+    };
+    oc(g, "}\n");
+};
+
+void emit_fn_def(Generator* g, Sym* s, libAether::v0::str::StrView cname, bool is_method) {
+    ast::AstNode* fn = ast::ast_get(*g->unit, s->node);
+    if fn == null { return; };
+    u32 body = 0;
+    u32 ch = fn->first_child;
+    while ch != 0 {
+        ast::AstNode* c = ast::ast_get(*g->unit, ch);
+        if c == null { break; };
+        if c->kind == ast::NodeKind::Block { body = ch; };
+        ch = c->next_sibling;
+    };
+    if body == 0 { return; };
+    g->cur_fn_name = s->name;
+    Env e;
+    u32 cs = 0;
+    if is_method { cs = s->owner; };
+    env_init(g, &e, s->scope, cs);
+    e.cur_ret = s->ty;
+    e.cur_ret_c = ctype_of(g, s->ty, s->scope, s->node);
+    emit_fn_signature(g, s, cname, true);
+    oc(g, " {\n");
+    if g->uses_threads && !text::sv_starts_with_cstr(e.scope, "libAether::async") { oc(g, "  _ZN9libAether5async23async_thread_checkpointEv();\n"); };
+    // push parameter locals
+    u32 pch = fn->first_child;
+    while pch != 0 {
+        ast::AstNode* c = ast::ast_get(*g->unit, pch);
+        if c == null { break; };
+        if c->kind == ast::NodeKind::Param {
+            if !is_param_ellipsis(c->text2) && c->text.length > 0 {
+                libAether::v0::str::StrView cty = ctype_of(g, c->text2, s->scope, pch);
+                Local loc;
+                loc.name = c->text;
+                loc.cname = emptyv();
+                loc.ctype = cty;
+                loc.is_ref = type_is_ref(g, c->text2);
+                loc.is_ptr = ends_star(cty);
+                loc.is_arr = text::sv_starts_with_cstr(cty, "__catpp_arr_");
+                loc.is_safe = ae_type_safe(c->text2);
+                loc.type_sym = type_sym_of_text(g, c->text2, s->scope);
+                env_push(g, &e, loc);
+            };
+        };
+        pch = c->next_sibling;
+    };
+    env_scope_push(g, &e);
+    // Constructor member initializers `: field(value), ...`.
+    u32 ich = fn->first_child;
+    while ich != 0 {
+        ast::AstNode* c = ast::ast_get(*g->unit, ich);
+        if c == null { break; };
+        if c->kind == ast::NodeKind::FieldInit && c->first_child != 0 {
+            oi(g, 1);
+            oc(g, "self->");
+            ov(g, c->text);
+            oc(g, " = ");
+            u32 fld = find_field(g, s->owner, c->text);
+            if fld != 0 && type_is_ref(g, sym_at(g, fld)->ty) {
+                emit_ref_arg(g, &e, c->first_child);
+            } else {
+                emit_expr(g, &e, c->first_child);
+            };
+            oc(g, ";\n");
+        };
+        ich = c->next_sibling;
+    };
+    g->contract_fn_node = s->node;
+    g->contract_res_active = false;
+    ae_emit_contract_starts(g, &e, s->node, 1);
+    emit_block_stmts(g, &e, body, 1);
+    if eqc(trimv(e.cur_ret_c), "void") { ae_emit_contract_ends(g, &e, s->node, 1); };
+    g->contract_fn_node = 0;
+    g->contract_res_active = false;
+    env_scope_pop_emit(g, &e, 1);
+    oc(g, "}\n");
+    oc(g, "\n");
+};
+
+void emit_main_wrapper(Generator* g) {
+    u32 main_idx = 0;
+    libAether::v0::str::StrView main_qual = qual_join(g, g->root_name, sv("main"));
+    for (usize i = 0; i < g->sym_len; i = i + 1) {
+        Sym* s = &g->syms[i];
+        if s->kind == SymKind::Fn && libAether::v0::str::eq(s->qual, main_qual) { main_idx = u32(i + 1); break; };
+    };
+    if main_idx == 0 {
+        for (usize i = 0; i < g->sym_len; i = i + 1) {
+            Sym* s = &g->syms[i];
+            if s->kind == SymKind::Fn && eqc(s->name, "main") { main_idx = u32(i + 1); break; };
+        };
+    };
+    if main_idx == 0 {
+        let has_root_fn = false;
+        for (usize i = 0; i < g->sym_len; i = i + 1) {
+            Sym* rs = &g->syms[i];
+            if rs->kind == SymKind::Fn && rs->owner == 0 { has_root_fn = true; break; };
+        };
+        if has_root_fn {
+            u32 mn = 0;
+            if g->unit != null && g->unit->len > 1 { mn = 1; };
+            aerr(g, mn, "no `main` function");
+        };
+        return;
+    };
+    Sym* ms = sym_at(g, main_idx);
+    ast::AstNode* fn = ast::ast_get(*g->unit, ms->node);
+    if fn == null { return; };
+    u32 np = 0;
+    u32 ch = fn->first_child;
+    while ch != 0 {
+        ast::AstNode* c = ast::ast_get(*g->unit, ch);
+        if c == null { break; };
+        if c->kind == ast::NodeKind::Param { np = np + 1; };
+        ch = c->next_sibling;
+    };
+    libAether::v0::str::StrView rc = ctype_of(g, ms->ty, ms->scope, ms->node);
+    ast::AstNode* first_param = null;
+    ch = fn->first_child;
+    while ch != 0 {
+        ast::AstNode* c = ast::ast_get(*g->unit, ch);
+        if c == null { break; };
+        if c->kind == ast::NodeKind::Param { first_param = c; break; };
+        ch = c->next_sibling;
+    };
+    let str_args = false;
+    if np == 1 && first_param != null && g->prog != null {
+        str_args = process::main_param_is_str_array(*g->prog, *g->arena, first_param->text2);
+        if str_args { ctype_of(g, first_param->text2, ms->scope, ch); ctype_of(g, sv("str"), ms->scope, ch); };
+    };
+    oc(g, "int main(int argc, char** argv) {\n");
+    oc(g, "  __catpp_init_globals();\n");
+    let call_args = emptyv();
+    if np == 0 {
+        call_args = emptyv();
+    } else if np == 2 {
+        call_args = sv("argc, argv");
+    } else if np == 1 && str_args {
+        libAether::v0::str::StrView outer_c = ctype_of(g, first_param->text2, ms->scope, ch);
+        libAether::v0::str::StrView str_c = ctype_of(g, sv("str"), ms->scope, ch);
+        oc(g, "  size_t __catpp_argn = (argc > 0) ? (size_t)argc : 0;\n");
+        oc(g, "  ");
+        ov(g, str_c);
+        oc(g, "* __catpp_args = (");
+        ov(g, str_c);
+        oc(g, "*)malloc(sizeof(");
+        ov(g, str_c);
+        oc(g, ") * (__catpp_argn > 0 ? __catpp_argn : 1));\n");
+        oc(g, "  for (int __catpp_ai = 0; __catpp_ai < argc; ++__catpp_ai) {\n");
+        oc(g, "    __catpp_args[__catpp_ai].data = argv[__catpp_ai];\n");
+        oc(g, "    __catpp_args[__catpp_ai].length = argv[__catpp_ai] ? strlen(argv[__catpp_ai]) : 0;\n");
+        oc(g, "  }\n");
+        oc(g, "  ");
+        ov(g, outer_c);
+        oc(g, " __catpp_view = { .data = __catpp_args, .length = __catpp_argn };\n");
+        call_args = sv("__catpp_view");
+    } else {
+        aerr(g, ms->node, "AetherC entry `main` must take no parameters, (i32 argc, c8** argv), or (str[] args)");
+        call_args = emptyv();
+    };
+    oc(g, "  ");
+    if eqc(trimv(rc), "void") {
+        ov(g, ms->cname);
+        oc(g, "(");
+        ov(g, call_args);
+        oc(g, ");\n  return 0;\n}\n");
+    } else {
+        oc(g, "return (int)");
+        ov(g, ms->cname);
+        oc(g, "(");
+        ov(g, call_args);
+        oc(g, ");\n}\n");
+    };
+};
+
+
+};

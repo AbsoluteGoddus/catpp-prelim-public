@@ -1,0 +1,278 @@
+// libAether v0 allocation module, arena and retrying allocator.
+pub module libAether {
+    @static_root: true;
+
+    // Retry count for RetryingAllocator.alloc_retry (libAether::ALLOC_RETRY_ATTEMPTS).
+    // Kept at the file root (implicit module libAether): rXPP comptime globals do not
+    // evaluate inside a nested module body yet.
+    u32 ALLOC_RETRY_ATTEMPTS = 3;
+
+    pub module v0 {
+        pub module alloc {
+        pub enum struct AllocatorError {
+            OutOfMemory { };
+        };
+
+        pub enum struct Result<T: type, E: type> {
+            Success { T val; };
+            Error { E err; };
+        };
+
+        // Typed pointer result. rXPP cannot parse `Result<T*, E>` or a generic
+        // extension method on a non-generic target yet, so typed helpers are module
+        // functions returning PtrResult<T, AllocatorError> (deviation from the draft
+        // in 03-allocators.md, which put them in Allocator.define).
+        pub enum struct PtrResult<T: type, E: type> {
+            Success { T* val; };
+            Error { E err; };
+        };
+
+        // C helpers used by the Arena itself (allowed: the Arena is the one place
+        // that talks to the C heap).
+        pub extern("C") {
+            u8* catpp_alloc_zero(usize size, usize align);
+            u8* catpp_resize(u8* old_ptr, usize old_size, usize new_size, usize align);
+            void catpp_free(void* ptr);
+            void* memcpy(void* dst, void* src, usize n);
+        };
+
+        pub extension Allocator {
+            require: {
+                // One attempt. Returns zeroed memory with the given size and align.
+                Result<u8*, AllocatorError> alloc(usize size, usize align);
+                bool resize(u8* old_ptr, usize old_size, usize new_size, usize align);
+                void free(u8* ptr, usize size, usize align);
+            };
+            provide: {
+                // Default: free each allocation. Arena overrides it (all at once).
+                void reset() { };
+            };
+            define: { };
+        };
+
+        pub extension RetryingAllocator {
+            require: {
+                // The methods of the Allocator contract.
+                Result<u8*, AllocatorError> alloc(usize size, usize align);
+                bool resize(u8* old_ptr, usize old_size, usize new_size, usize align);
+                void free(u8* ptr, usize size, usize align);
+            };
+            provide: {
+                // Up to ALLOC_RETRY_ATTEMPTS calls to alloc before Error.
+                Result<u8*, AllocatorError> alloc_retry(usize size, usize align) {
+                    using this;
+                    for (u32 attempt = 0; attempt < ALLOC_RETRY_ATTEMPTS; attempt = attempt + 1) {
+                        Result<u8*, AllocatorError> r = alloc(size, align);
+                        switch (r) {
+                            Result<u8*, AllocatorError>::Success: { return r; };
+                            Result<u8*, AllocatorError>::Error: { };
+                        };
+                    };
+                    return Result<u8*, AllocatorError>::Error { .err = AllocatorError::OutOfMemory };
+                };
+            };
+            define: { };
+        };
+
+        // One arena block: header plus a data buffer that reset() frees.
+        pub struct ArenaBlock {
+            public:
+            u8* data;
+            usize size;
+            ArenaBlock* next;
+        };
+
+        pub struct Arena {
+            u8* current;
+            usize used;
+            usize capacity;
+            ArenaBlock* blocks;
+            usize next_block_size;
+
+            public:
+            Result<u8*, AllocatorError> alloc(usize size, usize align) {
+                using this;
+                if align == 0 { align = 1; };
+                usize pad = used % align;
+                if pad != 0 { pad = align - pad; };
+                if this->current == null || used + pad + size > capacity {
+                    // First block 64 KiB; each next block 2x the last; a request
+                    // larger than the block capacity gets one exact-size block.
+                    usize block_size = this->next_block_size;
+                    if block_size == 0 { block_size = 65536; };
+                    usize need = size + align;
+                    if need > block_size { block_size = need; } else { if block_size < 1048576 { this->next_block_size = block_size * 2; }; };
+                    ArenaBlock* b = (ArenaBlock*)catpp_alloc_zero(sizeof(ArenaBlock), alignof(ArenaBlock));
+                    if b == null {
+                        return Result<u8*, AllocatorError>::Error { .err = AllocatorError::OutOfMemory };
+                    };
+                    u8* mem = catpp_alloc_zero(block_size, align);
+                    if mem == null {
+                        catpp_free((void*)b);
+                        return Result<u8*, AllocatorError>::Error { .err = AllocatorError::OutOfMemory };
+                    };
+                    b->data = mem;
+                    b->size = block_size;
+                    b->next = this->blocks;
+                    this->blocks = b;
+                    this->current = mem;
+                    this->capacity = block_size;
+                    this->used = 0;
+                };
+                usize pad2 = used % align;
+                if pad2 != 0 { pad2 = align - pad2; };
+                if used + pad2 + size > capacity {
+                    return Result<u8*, AllocatorError>::Error { .err = AllocatorError::OutOfMemory };
+                };
+                u8* p = current + used + pad2;
+                this->used = used + pad2 + size;
+                return Result<u8*, AllocatorError>::Success { .val = p };
+            };
+
+            // Arena never frees single objects. Growing allocates a new block in
+            // the arena and copies; shrinking is a no-op.
+            bool resize(u8* old_ptr, usize old_size, usize new_size, usize align) {
+                using this;
+                if new_size <= old_size { return true; };
+                Result<u8*, AllocatorError> r = alloc(new_size, align);
+                switch (r) {
+                    Result<u8*, AllocatorError>::Success: {
+                        if old_ptr != null && old_size > 0 {
+                            memcpy((void*)r.val, (void*)old_ptr, old_size);
+                        };
+                        return true;
+                    };
+                    Result<u8*, AllocatorError>::Error: { return false; };
+                };
+                return false;
+            };
+
+            void free(u8* ptr, usize size, usize align) { };
+
+            // Frees all blocks and returns to the start state. Overrides the
+            // provided default reset() of Allocator.
+            void reset() {
+                using this;
+                ArenaBlock* b = this->blocks;
+                while (b != null) {
+                    ArenaBlock* next = b->next;
+                    catpp_free((void*)b->data);
+                    catpp_free((void*)b);
+                    b = next;
+                };
+                this->blocks = null;
+                this->current = null;
+                this->used = 0;
+                this->capacity = 0;
+                this->next_block_size = 0;
+            };
+        };
+
+        // Zeroed Arena value; ready for use.
+        pub Arena arena_new() {
+            return Arena {
+                .current = null,
+                .used = 0,
+                .capacity = 0,
+                .blocks = null,
+                .next_block_size = 0
+            };
+        };
+
+        // Typed helper on the Allocator contract: one allocation, sizeof/alignof.
+        pub PtrResult<T, AllocatorError> alloc_type<T: type, A: type>(A& a, usize count) {
+            Result<u8*, AllocatorError> r = a.alloc(sizeof(T) * count, alignof(T));
+            switch (r) {
+                Result<u8*, AllocatorError>::Success: {
+                    return PtrResult<T, AllocatorError>::Success { .val = (T*)r.val };
+                };
+                Result<u8*, AllocatorError>::Error: {
+                    return PtrResult<T, AllocatorError>::Error { .err = r.err };
+                };
+            };
+            return PtrResult<T, AllocatorError>::Error { .err = AllocatorError::OutOfMemory };
+        };
+
+        // Typed helper on the RetryingAllocator contract: retries, then sizeof/alignof.
+        pub PtrResult<T, AllocatorError> alloc_type_retry<T: type, A: type>(A& a, usize count) {
+            Result<u8*, AllocatorError> r = a.alloc_retry(sizeof(T) * count, alignof(T));
+            switch (r) {
+                Result<u8*, AllocatorError>::Success: {
+                    return PtrResult<T, AllocatorError>::Success { .val = (T*)r.val };
+                };
+                Result<u8*, AllocatorError>::Error: {
+                    return PtrResult<T, AllocatorError>::Error { .err = r.err };
+                };
+            };
+            return PtrResult<T, AllocatorError>::Error { .err = AllocatorError::OutOfMemory };
+        };
+
+        // Convenience helpers (kept non-generic where possible: rXPP currently
+        // cannot pass a qualified user type as a generic type argument, so callers
+        // in other modules use these instead of naming Result<.., AllocatorError>).
+        pub bool alloc_result_ok(Result<u8*, AllocatorError> r) {
+            switch (r) {
+                Result<u8*, AllocatorError>::Success: { return true; };
+                Result<u8*, AllocatorError>::Error: { return false; };
+            };
+            return false;
+        };
+
+        pub u8* alloc_result_ptr(Result<u8*, AllocatorError> r) {
+            switch (r) {
+                Result<u8*, AllocatorError>::Success: { return r.val; };
+                Result<u8*, AllocatorError>::Error: { return null; };
+            };
+            return null;
+        };
+
+        pub bool ptr_result_ok<T: type>(PtrResult<T, AllocatorError> r) {
+            switch (r) {
+                PtrResult<T, AllocatorError>::Success: { return true; };
+                PtrResult<T, AllocatorError>::Error: { return false; };
+            };
+            return false;
+        };
+
+        pub T* ptr_result_val<T: type>(PtrResult<T, AllocatorError> r) {
+            switch (r) {
+                PtrResult<T, AllocatorError>::Success: { return r.val; };
+                PtrResult<T, AllocatorError>::Error: { return null; };
+            };
+            return null;
+        };
+
+        // Arena shortcuts (typed, and raw byte allocation returning null on failure).
+        pub T* arena_alloc_type<T: type>(Arena& a, usize count) {
+            PtrResult<T, AllocatorError> r = alloc_type<T, Arena>(a, count);
+            return ptr_result_val<T>(r);
+        };
+
+        pub T* arena_alloc_type_retry<T: type>(Arena& a, usize count) {
+            PtrResult<T, AllocatorError> r = alloc_type_retry<T, Arena>(a, count);
+            return ptr_result_val<T>(r);
+        };
+
+        // Typed allocation for an array of pointers (generic type arguments
+        // cannot spell `T*` directly).
+        pub T** arena_alloc_ptr_array<T: type>(Arena& a, usize count) {
+            u8* raw = arena_alloc_bytes(a, sizeof(T*) * count, alignof(T*));
+            if raw == null { return null; };
+            return (T**)raw;
+        };
+
+        pub u8* arena_alloc_bytes(Arena& a, usize size, usize align) {
+            Result<u8*, AllocatorError> r = a.alloc(size, align);
+            return alloc_result_ptr(r);
+        };
+
+        pub u8* arena_alloc_retry_bytes(Arena& a, usize size, usize align) {
+            Result<u8*, AllocatorError> r = a.alloc_retry(size, align);
+            return alloc_result_ptr(r);
+        };
+
+        extend Arena by Allocator, RetryingAllocator;
+        };
+
+    };
+};

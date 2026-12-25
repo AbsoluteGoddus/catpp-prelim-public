@@ -1,0 +1,174 @@
+// Catpp v0 embedding API self-test. Run from the repository root:
+//   ./build/catpp.exe code/v0/api_selftest.xpp -g AetherC --run
+
+@static_include: [
+    "../../include/libAether/v0.xpp",
+    "../../include/apex.xpp",
+    "shared/text.xpp",
+    "shared/cachehash.xpp",
+    "shared/source.xpp",
+    "shared/diag.xpp",
+    "shared/token.xpp",
+    "shared/lexer.xpp",
+    "shared/ast.xpp",
+    "shared/apex_host.xpp",
+    "shared/typetext.xpp",
+    "shared/parser/core.xpp", "shared/parser/types.xpp", "shared/parser/items.xpp", "shared/parser/traits.xpp", "shared/parser/stmts.xpp", "shared/parser/exprs.xpp",
+    "compiler/process/program.xpp", "compiler/process/collect.xpp", "compiler/process/mono.xpp", "compiler/process/comptime.xpp", "compiler/process/operators.xpp", "compiler/process/prover.xpp", "compiler/process/globals.xpp",
+    "generators/aetherc/generator.xpp", "generators/aetherc/symbols.xpp", "generators/aetherc/decls.xpp", "generators/aetherc/types.xpp", "generators/aetherc/exprs.xpp", "generators/aetherc/overloads.xpp", "generators/aetherc/stmts.xpp", "generators/aetherc/apex_bridge.xpp", "generators/aetherc/driver.xpp",
+    "interpreter/interp/runtime.xpp", "interpreter/interp/objects.xpp", "interpreter/interp/var.xpp", "interpreter/interp/apex.xpp", "interpreter/interp/eval.xpp", "interpreter/interp/calls.xpp", "interpreter/interp/exec.xpp", "interpreter/interp/comptime.xpp", "interpreter/interp/driver.xpp",
+    "api/api/types.xpp", "api/api/cache.xpp", "api/api/environment.xpp"
+];
+
+pub module api_selftest {
+    @static_root: true;
+
+i32 failures = 0;
+i32 overflow_cb_count = 0;
+
+void on_overflow(c8* fn, c8* reason) {
+    overflow_cb_count = overflow_cb_count + 1;
+};
+
+void check(bool cond, c8* name) {
+    if !cond {
+        libAether::v0::print::print("FAIL %s\n", name);
+        failures = failures + 1;
+    };
+};
+
+bool sv_has(libAether::v0::str::StrView hay, c8* needle) {
+    libAether::v0::str::StrView n = libAether::v0::str::from_cstr(needle);
+    if n.length == 0 { return true; };
+    if n.length > hay.length { return false; };
+    for (usize i = 0; i + n.length <= hay.length; i = i + 1) {
+        let ok = true;
+        for (usize k = 0; k < n.length; k = k + 1) {
+            if hay.data[i + k] != n.data[k] { ok = false; break; };
+        };
+        if ok { return true; };
+    };
+    return false;
+};
+
+i32 main(i32 argc, c8** argv) {
+    c8* src = "extern(\"C\") { i32 print(c8* fmt, ...); };\nu32 add(u32 a, u32 b) { return a + b; };\npub i32 main() { print(\"sum=%d\\n\", add(2, 3)); return 0; };\n";
+
+    // Safe Environment: captures output, blocks file reads, needs capabilities.
+    catpp::Environment safe;
+    safe.allow_extern_c = true;
+    safe.make_symbol_available<memo::add>();
+    catpp::Program p;
+    let loaded = safe.load_source(libAether::v0::str::from_cstr(src), "memo.xpp", p);
+    check(loaded, "load_source");
+    catpp::Analysis an;
+    check(safe.analyze(p, an), "analyze");
+    catpp::CheckResult cr;
+    safe.check(p, cr);
+    check(!cr.has_error, "check no error");
+    catpp::Prepared pr;
+    check(safe.run_comptime(an, pr), "run_comptime");
+    catpp::RunResult rr;
+    safe.run(pr, catpp::args_none(), rr);
+    check(rr.ok, "run ok");
+    check(rr.code == 0, "run code");
+    check(sv_has(rr.output, "sum=5"), "captured output");
+
+    // Emit C and check it has the function.
+    catpp::EmitResult er;
+    safe.emit_c(pr, libAether::v0::str::from_cstr("AetherC"), er);
+    check(er.ok, "emit ok");
+    check(sv_has(er.c, "add"), "emit has add");
+
+    // Session: persistent exec, eval, and values in/out.
+    catpp::Session sess;
+    check(safe.session(pr, sess), "session ready");
+    catpp::Bindings b;
+    safe.bindings_new(b);
+    safe.bindings_add(b, "k", catpp::value_int(7));
+    check(safe.session_apply(sess, b), "apply bindings");
+    catpp::EvalResult ev;
+    safe.eval(sess, "k * 6", ev);
+    check(ev.ok && ev.val.i == 42, "eval bound value");
+    safe.exec(sess, "print(\"hello\\n\");", ev);
+    check(ev.ok && sv_has(ev.output, "hello"), "exec captures output");
+    safe.exec(sess, "k = k + 1;", ev);
+    safe.eval(sess, "add(k, 2)", ev);
+    check(ev.ok && ev.val.i == 10, "exec state persists");
+
+    // Default deny: a fresh Environment allows no program symbols.
+    catpp::Environment deny;
+    deny.allow_extern_c = true;
+    catpp::Program pd;
+    catpp::Analysis ad;
+    catpp::Prepared prd;
+    catpp::RunResult rd;
+    deny.load_source(libAether::v0::str::from_cstr(src), "memo.xpp", pd);
+    deny.analyze(pd, ad);
+    deny.run_comptime(ad, prd);
+    deny.run(prd, catpp::args_none(), rd);
+    check(!rd.ok, "default deny blocks call");
+    catpp::CheckResult cd;
+    deny.check(pd, cd);
+    check(sv_has(deny.render_diags(rd.diags, pd.sm, false), "make_symbol_available"), "default deny diag names pattern");
+
+    // Safe Env blocks file read.
+    catpp::Program p2;
+    check(!safe.load("code/v0/main.xpp", p2), "safe blocks read");
+    check(p2.main_read_failed, "read failed flag");
+
+    // Safe Env blocks apex_file at comptime.
+    c8* fsrc = "comptime c8* Txt = apex_file(\"x.apex\");\ncomptime u32 N = 1;\npub i32 main() { return 0; };\n";
+    catpp::Program pf;
+    safe.load_source(libAether::v0::str::from_cstr(fsrc), "f.xpp", pf);
+    catpp::Analysis af;
+    safe.analyze(pf, af);
+    catpp::Prepared prf;
+    safe.run_comptime(af, prf);
+    check(safe.has_error(pf.diags), "safe blocks apex_file");
+
+    // Source diag is a value, not a crash.
+    catpp::Program bad;
+    safe.load_source(libAether::v0::str::from_cstr("u32 f( { return 1; };"), "bad.xpp", bad);
+    catpp::Analysis ab;
+    let okb = safe.analyze(bad, ab);
+    check(!okb, "bad source analyze fails");
+
+    // Step limit stops an infinite loop.
+    catpp::Environment lim;
+    lim.limits.max_steps = 2000u64;
+    c8* loop = "pub i32 main() { u32 i = 0; while true { i = i + 1; }; return 0; };\n";
+    catpp::Program pl;
+    lim.load_source(libAether::v0::str::from_cstr(loop), "loop.xpp", pl);
+    catpp::Analysis al;
+    lim.analyze(pl, al);
+    catpp::Prepared prl;
+    lim.run_comptime(al, prl);
+    catpp::RunResult rl;
+    lim.run(prl, catpp::args_none(), rl);
+    check(!rl.ok, "step limit stops loop");
+    check(sv_has(lim.render_diags(rl.diags, prl.prog->sm, false), "step limit"), "step limit message");
+
+    // Safe overflow trap calls the Environment callback, then fails the run.
+    catpp::Environment cb_env;
+    cb_env.set_overflow_callback(&on_overflow);
+    c8* osrc = "pub i32 main() { safe { u32 a = 4294967295u32; u32 b = a + 1u32; return i32(b); }; return 0; };\n";
+    catpp::Program po;
+    cb_env.load_source(libAether::v0::str::from_cstr(osrc), "ov.xpp", po);
+    catpp::Analysis ao;
+    cb_env.analyze(po, ao);
+    catpp::Prepared pro;
+    cb_env.run_comptime(ao, pro);
+    catpp::RunResult ro;
+    cb_env.run(pro, catpp::args_none(), ro);
+    check(!ro.ok, "safe overflow trap fails run");
+    check(overflow_cb_count == 1, "safe overflow callback called");
+
+    if failures == 0 {
+        libAether::v0::print::print("api_selftest: all checks passed\n");
+        return 0;
+    };
+    libAether::v0::print::print("api_selftest: %d failed\n", failures);
+    return 1;
+};
+};

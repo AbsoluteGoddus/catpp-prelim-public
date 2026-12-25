@@ -1,0 +1,1108 @@
+// APEX parser: source and pattern fragment parser.
+pub module libAether {
+    @static_root: true;
+
+    pub module v0 {
+        pub module apex {
+            // ---------------------------------------------------------------- parser
+            pub bool apex_ws(u8 c) {
+                return c == 32 || c == 9 || c == 10 || c == 13;
+            };
+
+            pub bool apex_ident_start(u8 c) {
+                if c == 59 { return true; };
+                return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+            };
+
+            pub bool apex_ident_cont(u8 c) {
+                if apex_ident_start(c) { return true; };
+                if c == 59 { return true; };
+                return c >= 48 && c <= 57;
+            };
+
+            pub bool apex_digit(u8 c) {
+                return c >= 48 && c <= 57;
+            };
+
+            pub libAether::v0::str::StrView apex_trim(libAether::v0::str::StrView v) {
+                usize s = 0;
+                usize e = v.length;
+                while s < e && apex_ws(u8(v.data[s])) { s = s + 1; };
+                while e > s && apex_ws(u8(v.data[e - 1])) { e = e - 1; };
+                return libAether::v0::str::slice(v, s, e);
+            };
+
+            pub struct Parse {
+                public:
+                libAether::v0::str::StrView src;
+                usize pos;
+                bool failed;
+                u32 code;
+                libAether::v0::str::StrView msg;
+                usize err_start;
+                usize err_end;
+            };
+
+            pub void parse_init(Parse& p, libAether::v0::str::StrView src) {
+                p.src = src;
+                p.pos = 0;
+                p.failed = false;
+                p.code = 0;
+                p.msg = libAether::v0::str::StrView { .data = null, .length = 0 };
+                p.err_start = 0;
+                p.err_end = 0;
+            };
+
+            pub void parse_fail(Parse& p, u32 code, c8* msg, usize start, usize end) {
+                if p.failed { return; };
+                p.failed = true;
+                p.code = code;
+                p.msg = libAether::v0::str::from_cstr(msg);
+                p.err_start = start;
+                p.err_end = end;
+            };
+
+            pub u8 parse_cur(Parse& p) {
+                if p.pos >= p.src.length { return 0; };
+                return u8(p.src.data[p.pos]);
+            };
+
+            pub u8 parse_at(Parse& p, usize off) {
+                if off >= p.src.length { return 0; };
+                return u8(p.src.data[off]);
+            };
+
+            pub void parse_skip_ws(Parse& p) {
+                while p.pos < p.src.length {
+                    u8 c = u8(p.src.data[p.pos]);
+                    if apex_ws(c) {
+                        p.pos = p.pos + 1;
+                    } else if c == 47 && parse_at(p, p.pos + 1) == 47 {
+                        while p.pos < p.src.length && u8(p.src.data[p.pos]) != 10 { p.pos = p.pos + 1; };
+                    } else {
+                        break;
+                    };
+                };
+            };
+
+            pub bool parse_has(Parse& p, c8* text) {
+                libAether::v0::str::StrView t = libAether::v0::str::from_cstr(text);
+                if p.pos + t.length > p.src.length { return false; };
+                usize i = 0;
+                while i < t.length {
+                    if u8(p.src.data[p.pos + i]) != u8(t.data[i]) { return false; };
+                    i = i + 1;
+                };
+                return true;
+            };
+
+            pub libAether::v0::str::StrView parse_ident(Parse& p) {
+                usize s = p.pos;
+                if p.pos >= p.src.length || !apex_ident_start(u8(p.src.data[p.pos])) {
+                    return libAether::v0::str::StrView { .data = null, .length = 0 };
+                };
+                while p.pos < p.src.length && apex_ident_cont(u8(p.src.data[p.pos])) { p.pos = p.pos + 1; };
+                return libAether::v0::str::slice(p.src, s, p.pos);
+            };
+
+            pub bool parse_number(Parse& p, u64& out) {
+                if p.pos >= p.src.length || !apex_digit(u8(p.src.data[p.pos])) { return false; };
+                u64 v = 0;
+                while p.pos < p.src.length && apex_digit(u8(p.src.data[p.pos])) {
+                    v = v * 10 + u64(u8(p.src.data[p.pos]) - 48);
+                    p.pos = p.pos + 1;
+                };
+                out = v;
+                return true;
+            };
+
+            pub bool parse_expect_char(Parse& p, u8 c, c8* what) {
+                parse_skip_ws(p);
+                if parse_cur(p) != c {
+                    parse_fail(p, ApexCode::Syntax, what, p.pos, p.pos + 1);
+                    return false;
+                };
+                p.pos = p.pos + 1;
+                return true;
+            };
+
+            pub bool parse_escape(Parse& p, u8& out) {
+                if p.pos >= p.src.length {
+                    parse_fail(p, ApexCode::Syntax, "unfinished escape in string literal", p.pos, p.pos + 1);
+                    return false;
+                };
+                u8 e = u8(p.src.data[p.pos]);
+                p.pos = p.pos + 1;
+                if e == 110 { out = 10; return true; };
+                if e == 116 { out = 9; return true; };
+                if e == 114 { out = 13; return true; };
+                if e == 48 { out = 0; return true; };
+                if e == 92 { out = 92; return true; };
+                if e == 39 { out = 39; return true; };
+                if e == 34 { out = 34; return true; };
+                out = e;
+                return true;
+            };
+
+            pub ApexNode* parse_literal(libAether::v0::alloc::Arena& a, Parse& p) {
+                usize start = p.pos;
+                p.pos = p.pos + 1;
+                Buf b;
+                buf_init(b);
+                let closed = false;
+                while p.pos < p.src.length {
+                    u8 c = u8(p.src.data[p.pos]);
+                    if c == 39 {
+                        p.pos = p.pos + 1;
+                        closed = true;
+                        break;
+                    };
+                    if c == 92 {
+                        p.pos = p.pos + 1;
+                        u8 dec = 0;
+                        if !parse_escape(p, dec) { return null; };
+                        buf_putc(a, b, dec);
+                    } else {
+                        buf_putc(a, b, c);
+                        p.pos = p.pos + 1;
+                    };
+                };
+                if !closed {
+                    parse_fail(p, ApexCode::Syntax, "unterminated string literal", start, p.pos);
+                    return null;
+                };
+                ApexNode* n = apex_node_new(a, ApexNodeKind::Literal, span_make(start, p.pos));
+                if n != null { n->text = buf_view(b); };
+                return n;
+            };
+
+            pub ApexNode* parse_sigil(libAether::v0::alloc::Arena& a, Parse& p) {
+                usize start = p.pos;
+                p.pos = p.pos + 1;
+                u8 sig = parse_cur(p);
+                if sig == 0 {
+                    parse_fail(p, ApexCode::Syntax, "unfinished sigil after `<`", start, p.pos);
+                    return null;
+                };
+                p.pos = p.pos + 1;
+                if sig == 33 {
+                    // named slot <!name> or <!name:type>
+                    libAether::v0::str::StrView name = parse_ident(p);
+                    if name.length == 0 {
+                        parse_fail(p, ApexCode::Syntax, "named slot needs a name", start, p.pos);
+                        return null;
+                    };
+                    parse_skip_ws(p);
+                    libAether::v0::str::StrView type = libAether::v0::str::StrView { .data = null, .length = 0 };
+                    let has_colon = false;
+                    let is_list = false;
+                    usize colon_pos = start;
+                    if parse_cur(p) == 58 {
+                        has_colon = true;
+                        colon_pos = p.pos;
+                        p.pos = p.pos + 1;
+                        parse_skip_ws(p);
+                        usize ts = p.pos;
+                        while p.pos < p.src.length {
+                            u8 c = u8(p.src.data[p.pos]);
+                            if c == 62 || c == 60 || apex_ws(c) { break; };
+                            p.pos = p.pos + 1;
+                        };
+                        type = libAether::v0::str::slice(p.src, ts, p.pos);
+                        if type.length >= 2 && u8(type.data[type.length - 1]) == 93 && u8(type.data[type.length - 2]) == 91 {
+                            is_list = true;
+                            type = libAether::v0::str::slice(type, 0, type.length - 2);
+                        };
+                        usize bi = 0;
+                        let bad_list = false;
+                        while bi < type.length {
+                            u8 bc = u8(type.data[bi]);
+                            if bc == 91 || bc == 93 { bad_list = true; };
+                            bi = bi + 1;
+                        };
+                        if bad_list {
+                            parse_fail(p, ApexCode::Syntax, "list slot type must end with `[]`", ts, p.pos);
+                            return null;
+                        };
+                        parse_skip_ws(p);
+                    };
+                    if has_colon && type.length == 0 {
+                        if parse_cur(p) == 60 {
+                            parse_fail(p, ApexCode::NestedSigil, "nested `<` inside a sigil is not allowed", p.pos, p.pos + 1);
+                            return null;
+                        };
+                        parse_fail(p, ApexCode::Syntax, "named slot type is missing after `:`", colon_pos, p.pos);
+                        return null;
+                    };
+                    if parse_cur(p) == 60 {
+                        parse_fail(p, ApexCode::NestedSigil, "nested `<` inside a sigil is not allowed", p.pos, p.pos + 1);
+                        return null;
+                    };
+                    if parse_cur(p) != 62 {
+                        parse_fail(p, ApexCode::Syntax, "expected `>` after named slot", p.pos, p.pos + 1);
+                        return null;
+                    };
+                    p.pos = p.pos + 1;
+                    ApexNode* n = apex_node_new(a, ApexNodeKind::Slot, span_make(start, p.pos));
+                    if n == null { return null; };
+                    n->text = name;
+                    n->text2 = type;
+                    n->is_backref = type.length == 0;
+                    n->is_list = is_list;
+                    return n;
+                };
+                if sig == 36 {
+                    // type reference <$name>
+                    parse_skip_ws(p);
+                    libAether::v0::str::StrView name = parse_ident(p);
+                    if name.length == 0 {
+                        parse_fail(p, ApexCode::Syntax, "type reference needs a name", start, p.pos);
+                        return null;
+                    };
+                    parse_skip_ws(p);
+                    if parse_cur(p) == 60 {
+                        parse_fail(p, ApexCode::NestedSigil, "nested `<` inside a sigil is not allowed", p.pos, p.pos + 1);
+                        return null;
+                    };
+                    if parse_cur(p) != 62 {
+                        parse_fail(p, ApexCode::Syntax, "expected `>` after type name", p.pos, p.pos + 1);
+                        return null;
+                    };
+                    p.pos = p.pos + 1;
+                    ApexNode* n = apex_node_new(a, ApexNodeKind::TypeRef, span_make(start, p.pos));
+                    if n != null { n->text = name; };
+                    return n;
+                };
+                if sig == 38 {
+                    // predicate <&name()> or <&name(x)>
+                    parse_skip_ws(p);
+                    libAether::v0::str::StrView fname = parse_ident(p);
+                    if fname.length == 0 {
+                        parse_fail(p, ApexCode::Syntax, "predicate needs a name", start, p.pos);
+                        return null;
+                    };
+                    parse_skip_ws(p);
+                    if parse_cur(p) == 60 {
+                        parse_fail(p, ApexCode::NestedSigil, "nested `<` inside a sigil is not allowed", p.pos, p.pos + 1);
+                        return null;
+                    };
+                    if parse_cur(p) != 40 {
+                        parse_fail(p, ApexCode::Syntax, "predicate needs `(` after its name", p.pos, p.pos + 1);
+                        return null;
+                    };
+                    p.pos = p.pos + 1;
+                    usize as = p.pos;
+                    while p.pos < p.src.length {
+                        u8 c = u8(p.src.data[p.pos]);
+                        if c == 41 || c == 60 || c == 62 { break; };
+                        p.pos = p.pos + 1;
+                    };
+                    if parse_cur(p) == 60 {
+                        parse_fail(p, ApexCode::NestedSigil, "nested `<` inside a sigil is not allowed", p.pos, p.pos + 1);
+                        return null;
+                    };
+                    if parse_cur(p) != 41 {
+                        parse_fail(p, ApexCode::Syntax, "expected `)` in predicate call", p.pos, p.pos + 1);
+                        return null;
+                    };
+                    libAether::v0::str::StrView arg = apex_trim(libAether::v0::str::slice(p.src, as, p.pos));
+                    p.pos = p.pos + 1;
+                    parse_skip_ws(p);
+                    if parse_cur(p) == 60 {
+                        parse_fail(p, ApexCode::NestedSigil, "nested `<` inside a sigil is not allowed", p.pos, p.pos + 1);
+                        return null;
+                    };
+                    if parse_cur(p) != 62 {
+                        parse_fail(p, ApexCode::Syntax, "expected `>` after predicate call", p.pos, p.pos + 1);
+                        return null;
+                    };
+                    p.pos = p.pos + 1;
+                    ApexNode* n = apex_node_new(a, ApexNodeKind::Pred, span_make(start, p.pos));
+                    if n == null { return null; };
+                    n->text = fname;
+                    n->text2 = arg;
+                    return n;
+                };
+                if sig == 63 {
+                    // forward reference <?name>
+                    parse_skip_ws(p);
+                    libAether::v0::str::StrView name = parse_ident(p);
+                    if name.length == 0 {
+                        parse_fail(p, ApexCode::Syntax, "forward reference needs a name", start, p.pos);
+                        return null;
+                    };
+                    parse_skip_ws(p);
+                    if parse_cur(p) == 60 {
+                        parse_fail(p, ApexCode::NestedSigil, "nested `<` inside a sigil is not allowed", p.pos, p.pos + 1);
+                        return null;
+                    };
+                    if parse_cur(p) != 62 {
+                        parse_fail(p, ApexCode::Syntax, "expected `>` after forward reference", p.pos, p.pos + 1);
+                        return null;
+                    };
+                    p.pos = p.pos + 1;
+                    ApexNode* n = apex_node_new(a, ApexNodeKind::Forward, span_make(start, p.pos));
+                    if n != null { n->text = name; };
+                    return n;
+                };
+                parse_fail(p, ApexCode::Syntax, "unknown sigil after `<`", start, start + 2);
+                return null;
+            };
+
+
+            pub bool raw_flush_literal(libAether::v0::alloc::Arena& a, Parse& p, ApexNode** parts, usize& nparts, Buf& lit, usize lit_start) {
+                if lit.len == 0 { return true; };
+                if nparts >= 128 {
+                    parse_fail(p, ApexCode::Syntax, "raw block has too many parts", lit_start, p.pos);
+                    return false;
+                };
+                ApexNode* litn = apex_node_new(a, ApexNodeKind::Literal, span_make(lit_start, p.pos));
+                if litn == null { return false; };
+                litn->text = buf_view(lit);
+                parts[nparts] = litn;
+                nparts = nparts + 1;
+                return true;
+            };
+
+            pub ApexNode* parse_raw_block(libAether::v0::alloc::Arena& a, Parse& p) {
+                usize start = p.pos;
+                p.pos = p.pos + 1;
+                ApexNode** parts = (ApexNode**)libAether::v0::alloc::arena_alloc_bytes(a, 8 * 128, 8);
+                if parts == null { return null; };
+                usize nparts = 0;
+                Buf lit;
+                buf_init(lit);
+                usize lit_start = p.pos;
+                let closed = false;
+                while p.pos < p.src.length {
+                    u8 c = u8(p.src.data[p.pos]);
+                    if c == 125 {
+                        if !raw_flush_literal(a, p, parts, nparts, lit, lit_start) { return null; };
+                        p.pos = p.pos + 1;
+                        closed = true;
+                        break;
+                    };
+                    if c == 60 {
+                        // <<...>> is a literal <...>; other < starts a sigil.
+                        if parse_at(p, p.pos + 1) == 60 {
+                            if !raw_flush_literal(a, p, parts, nparts, lit, lit_start) { return null; };
+                            usize ls = p.pos;
+                            p.pos = p.pos + 2;
+                            Buf inner;
+                            buf_init(inner);
+                            buf_putc(a, inner, 60);
+                            let done = false;
+                            while p.pos < p.src.length {
+                                if u8(p.src.data[p.pos]) == 62 && parse_at(p, p.pos + 1) == 62 {
+                                    p.pos = p.pos + 2;
+                                    done = true;
+                                    break;
+                                };
+                                buf_putc(a, inner, u8(p.src.data[p.pos]));
+                                p.pos = p.pos + 1;
+                            };
+                            if !done {
+                                parse_fail(p, ApexCode::Syntax, "unterminated `<<...>>` in raw block", ls, p.pos);
+                                return null;
+                            };
+                            buf_putc(a, inner, 62);
+                            if nparts >= 128 { parse_fail(p, ApexCode::Syntax, "raw block has too many parts", ls, p.pos); return null; };
+                            ApexNode* ln = apex_node_new(a, ApexNodeKind::Literal, span_make(ls, p.pos));
+                            ln->text = buf_view(inner);
+                            parts[nparts] = ln;
+                            nparts = nparts + 1;
+                            lit_start = p.pos;
+                            buf_init(lit);
+                        } else {
+                            if !raw_flush_literal(a, p, parts, nparts, lit, lit_start) { return null; };
+                            ApexNode* sg = parse_sigil(a, p);
+                            if sg == null { return null; };
+                            if nparts >= 128 { parse_fail(p, ApexCode::Syntax, "raw block has too many parts", sg->span.start, p.pos); return null; };
+                            parts[nparts] = sg;
+                            nparts = nparts + 1;
+                            lit_start = p.pos;
+                            buf_init(lit);
+                        };
+                        continue;
+                    };
+                    if c == 40 {
+                        if parse_at(p, p.pos + 1) == 40 {
+                            if !raw_flush_literal(a, p, parts, nparts, lit, lit_start) { return null; };
+                            usize ls = p.pos;
+                            p.pos = p.pos + 2;
+                            Buf inner;
+                            buf_init(inner);
+                            buf_putc(a, inner, 40);
+                            let done = false;
+                            while p.pos < p.src.length {
+                                if u8(p.src.data[p.pos]) == 41 && parse_at(p, p.pos + 1) == 41 {
+                                    p.pos = p.pos + 2;
+                                    done = true;
+                                    break;
+                                };
+                                buf_putc(a, inner, u8(p.src.data[p.pos]));
+                                p.pos = p.pos + 1;
+                            };
+                            if !done {
+                                parse_fail(p, ApexCode::Syntax, "unterminated `((...))` in raw block", ls, p.pos);
+                                return null;
+                            };
+                            buf_putc(a, inner, 41);
+                            if nparts >= 128 { parse_fail(p, ApexCode::Syntax, "raw block has too many parts", ls, p.pos); return null; };
+                            ApexNode* ln = apex_node_new(a, ApexNodeKind::Literal, span_make(ls, p.pos));
+                            ln->text = buf_view(inner);
+                            parts[nparts] = ln;
+                            nparts = nparts + 1;
+                            lit_start = p.pos;
+                            buf_init(lit);
+                        } else {
+                            if !raw_flush_literal(a, p, parts, nparts, lit, lit_start) { return null; };
+                            usize gs = p.pos;
+                            p.pos = p.pos + 1;
+                            ApexNode* inner = parse_alt(a, p);
+                            if inner == null { return null; };
+                            if !parse_expect_char(p, 41, "expected `)` to close group") { return null; };
+                            if nparts >= 128 { parse_fail(p, ApexCode::Syntax, "raw block has too many parts", gs, p.pos); return null; };
+                            parts[nparts] = inner;
+                            nparts = nparts + 1;
+                            lit_start = p.pos;
+                            buf_init(lit);
+                        };
+                        continue;
+                    };
+                    if c == 91 {
+                        if parse_at(p, p.pos + 1) == 91 {
+                            if !raw_flush_literal(a, p, parts, nparts, lit, lit_start) { return null; };
+                            usize ls = p.pos;
+                            p.pos = p.pos + 2;
+                            Buf inner;
+                            buf_init(inner);
+                            buf_putc(a, inner, 91);
+                            let done = false;
+                            while p.pos < p.src.length {
+                                if u8(p.src.data[p.pos]) == 93 && parse_at(p, p.pos + 1) == 93 {
+                                    p.pos = p.pos + 2;
+                                    done = true;
+                                    break;
+                                };
+                                buf_putc(a, inner, u8(p.src.data[p.pos]));
+                                p.pos = p.pos + 1;
+                            };
+                            if !done {
+                                parse_fail(p, ApexCode::Syntax, "unterminated `[[...]]` in raw block", ls, p.pos);
+                                return null;
+                            };
+                            buf_putc(a, inner, 93);
+                            if nparts >= 128 { parse_fail(p, ApexCode::Syntax, "raw block has too many parts", ls, p.pos); return null; };
+                            ApexNode* ln = apex_node_new(a, ApexNodeKind::Literal, span_make(ls, p.pos));
+                            ln->text = buf_view(inner);
+                            parts[nparts] = ln;
+                            nparts = nparts + 1;
+                            lit_start = p.pos;
+                            buf_init(lit);
+                        } else {
+                            if !raw_flush_literal(a, p, parts, nparts, lit, lit_start) { return null; };
+                            usize os = p.pos;
+                            p.pos = p.pos + 1;
+                            ApexNode* inner = parse_alt(a, p);
+                            if inner == null { return null; };
+                            if !parse_expect_char(p, 93, "expected `]` to close optional") { return null; };
+                            ApexNode* opt = apex_node_new(a, ApexNodeKind::Optional, span_make(os, p.pos));
+                            if opt == null { return null; };
+                            ApexNode** k = (ApexNode**)libAether::v0::alloc::arena_alloc_bytes(a, 8, 8);
+                            if k == null { return null; };
+                            k[0] = inner;
+                            node_set_kids(a, opt, k, 1);
+                            if nparts >= 128 { parse_fail(p, ApexCode::Syntax, "raw block has too many parts", os, p.pos); return null; };
+                            parts[nparts] = opt;
+                            nparts = nparts + 1;
+                            lit_start = p.pos;
+                            buf_init(lit);
+                        };
+                        continue;
+                    };
+                    buf_putc(a, lit, c);
+                    p.pos = p.pos + 1;
+                };
+                if !closed {
+                    parse_fail(p, ApexCode::Syntax, "unterminated raw block", start, p.pos);
+                    return null;
+                };
+                ApexNode* raw = apex_node_new(a, ApexNodeKind::Raw, span_make(start, p.pos));
+                if raw == null { return null; };
+                if !node_set_kids(a, raw, parts, nparts) { return null; };
+                return raw;
+            };
+
+            pub ApexNode* parse_primary(libAether::v0::alloc::Arena& a, Parse& p) {
+                parse_skip_ws(p);
+                usize start = p.pos;
+                u8 c = parse_cur(p);
+                if c == 39 { return parse_literal(a, p); };
+                if c == 60 { return parse_sigil(a, p); };
+                if c == 123 { return parse_raw_block(a, p); };
+                if c == 91 {
+                    p.pos = p.pos + 1;
+                    ApexNode* inner = parse_alt(a, p);
+                    if inner == null { return null; };
+                    if !parse_expect_char(p, 93, "expected `]` to close optional") { return null; };
+                    ApexNode* opt = apex_node_new(a, ApexNodeKind::Optional, span_make(start, p.pos));
+                    if opt == null { return null; };
+                    ApexNode** k = (ApexNode**)libAether::v0::alloc::arena_alloc_bytes(a, 8, 8);
+                    if k == null { return null; };
+                    k[0] = inner;
+                    node_set_kids(a, opt, k, 1);
+                    return opt;
+                };
+                if c == 40 {
+                    p.pos = p.pos + 1;
+                    ApexNode* inner = parse_alt(a, p);
+                    if inner == null { return null; };
+                    if !parse_expect_char(p, 41, "expected `)` to close group") { return null; };
+                    return inner;
+                };
+                parse_fail(p, ApexCode::Syntax, "expected a literal, group, raw block or sigil", start, start + 1);
+                return null;
+            };
+
+            pub ApexNode* parse_postfix(libAether::v0::alloc::Arena& a, Parse& p) {
+                ApexNode* node = parse_primary(a, p);
+                if node == null { return null; };
+                while true {
+                    parse_skip_ws(p);
+                    u8 c = parse_cur(p);
+                    if c == 42 || c == 43 {
+                        usize ps = p.pos;
+                        p.pos = p.pos + 1;
+                        ApexNode* r = apex_node_new(a, ApexNodeKind::Repeat, span_make(node->span.start, p.pos));
+                        if r == null { return null; };
+                        if c == 43 { r->min = 1; } else { r->min = 0; };
+                        r->has_max = false;
+                        ApexNode** k = (ApexNode**)libAether::v0::alloc::arena_alloc_bytes(a, 8, 8);
+                        if k == null { return null; };
+                        k[0] = node;
+                        node_set_kids(a, r, k, 1);
+                        node = r;
+                        continue;
+                    };
+                    if c == 35 {
+                        // #a..b or #a..*
+                        usize ps = p.pos;
+                        p.pos = p.pos + 1;
+                        parse_skip_ws(p);
+                        u64 lo = 0;
+                        if !parse_number(p, lo) {
+                            parse_fail(p, ApexCode::Syntax, "repetition bound needs a number after `#`", ps, p.pos + 1);
+                            return null;
+                        };
+                        if !(parse_at(p, p.pos) == 46 && parse_at(p, p.pos + 1) == 46) {
+                            parse_fail(p, ApexCode::Syntax, "repetition bound needs `..`", p.pos, p.pos + 2);
+                            return null;
+                        };
+                        p.pos = p.pos + 2;
+                        parse_skip_ws(p);
+                        let has_max = true;
+                        u64 hi = 0;
+                        if parse_cur(p) == 42 {
+                            p.pos = p.pos + 1;
+                            has_max = false;
+                        } else if !parse_number(p, hi) {
+                            parse_fail(p, ApexCode::Syntax, "repetition bound needs a number or `*` after `..`", p.pos, p.pos + 1);
+                            return null;
+                        };
+                        if has_max && hi < lo {
+                            parse_fail(p, ApexCode::Bounds, "repetition lower bound is greater than upper bound", ps, p.pos);
+                            return null;
+                        };
+                        ApexNode* r = apex_node_new(a, ApexNodeKind::Bounded, span_make(node->span.start, p.pos));
+                        if r == null { return null; };
+                        r->min = usize(lo);
+                        r->max = usize(hi);
+                        r->has_max = has_max;
+                        ApexNode** k = (ApexNode**)libAether::v0::alloc::arena_alloc_bytes(a, 8, 8);
+                        if k == null { return null; };
+                        k[0] = node;
+                        node_set_kids(a, r, k, 1);
+                        node = r;
+                        continue;
+                    };
+                    break;
+                };
+                return node;
+            };
+
+            pub ApexNode* parse_until(libAether::v0::alloc::Arena& a, Parse& p) {
+                ApexNode* left = parse_postfix(a, p);
+                if left == null { return null; };
+                parse_skip_ws(p);
+                while parse_has(p, "...") {
+                    p.pos = p.pos + 3;
+                    parse_skip_ws(p);
+                    let has_term = false;
+                    u8 c = parse_cur(p);
+                    bool is_where = false;
+                    if parse_has(p, "where") && !apex_ident_cont(parse_at(p, p.pos + 5)) { is_where = true; };
+                    if c != 0 && c != 59 && c != 41 && c != 93 && c != 125 && c != 124 && c != 44 && !parse_has(p, "=>") && !is_where {
+                        if !(parse_has(p, "&&")) { has_term = true; };
+                    };
+                    ApexNode* right = null;
+                    if has_term {
+                        right = parse_postfix(a, p);
+                        if right == null { return null; };
+                    };
+                    ApexNode* u = apex_node_new(a, ApexNodeKind::Until, span_make(left->span.start, p.pos));
+                    if u == null { return null; };
+                    ApexNode** k = (ApexNode**)libAether::v0::alloc::arena_alloc_bytes(a, 16, 8);
+                    if k == null { return null; };
+                    k[0] = left;
+                    if right != null {
+                        k[1] = right;
+                        node_set_kids(a, u, k, 2);
+                    } else {
+                        node_set_kids(a, u, k, 1);
+                    };
+                    left = u;
+                    parse_skip_ws(p);
+                };
+                return left;
+            };
+
+            pub ApexNode* parse_neg(libAether::v0::alloc::Arena& a, Parse& p) {
+                parse_skip_ws(p);
+                if parse_cur(p) == 126 {
+                    usize start = p.pos;
+                    p.pos = p.pos + 1;
+                    ApexNode* inner = parse_neg(a, p);
+                    if inner == null { return null; };
+                    ApexNode* n = apex_node_new(a, ApexNodeKind::Neg, span_make(start, p.pos));
+                    if n == null { return null; };
+                    ApexNode** k = (ApexNode**)libAether::v0::alloc::arena_alloc_bytes(a, 8, 8);
+                    if k == null { return null; };
+                    k[0] = inner;
+                    node_set_kids(a, n, k, 1);
+                    return n;
+                };
+                return parse_until(a, p);
+            };
+
+            pub bool parse_seq_starts(Parse& p) {
+                parse_skip_ws(p);
+                u8 c = parse_cur(p);
+                if c == 39 || c == 40 || c == 91 || c == 123 || c == 60 || c == 126 { return true; };
+                return false;
+            };
+
+            pub ApexNode* parse_seq(libAether::v0::alloc::Arena& a, Parse& p) {
+                parse_skip_ws(p);
+                usize start = p.pos;
+                ApexNode** items = (ApexNode**)libAether::v0::alloc::arena_alloc_bytes(a, 8 * 128, 8);
+                if items == null { return null; };
+                usize n = 0;
+                while parse_seq_starts(p) {
+                    ApexNode* it = parse_neg(a, p);
+                    if it == null { return null; };
+                    if n >= 128 {
+                        parse_fail(p, ApexCode::Syntax, "sequence has too many items", start, p.pos);
+                        return null;
+                    };
+                    items[n] = it;
+                    n = n + 1;
+                };
+                if n == 0 {
+                    parse_fail(p, ApexCode::Syntax, "expected an expression", p.pos, p.pos + 1);
+                    return null;
+                };
+                if n == 1 { return items[0]; };
+                ApexNode* seq = apex_node_new(a, ApexNodeKind::Sequence, span_make(items[0]->span.start, items[n - 1]->span.end));
+                if seq == null { return null; };
+                if !node_set_kids(a, seq, items, n) { return null; };
+                return seq;
+            };
+
+            pub ApexNode* parse_conj(libAether::v0::alloc::Arena& a, Parse& p) {
+                ApexNode* left = parse_seq(a, p);
+                if left == null { return null; };
+                parse_skip_ws(p);
+                while parse_has(p, "&&") {
+                    p.pos = p.pos + 2;
+                    ApexNode* right = parse_seq(a, p);
+                    if right == null { return null; };
+                    ApexNode* c = apex_node_new(a, ApexNodeKind::Conj, span_make(left->span.start, right->span.end));
+                    if c == null { return null; };
+                    ApexNode** k = (ApexNode**)libAether::v0::alloc::arena_alloc_bytes(a, 16, 8);
+                    if k == null { return null; };
+                    k[0] = left;
+                    k[1] = right;
+                    node_set_kids(a, c, k, 2);
+                    left = c;
+                    parse_skip_ws(p);
+                };
+                return left;
+            };
+
+            pub ApexNode* parse_alt(libAether::v0::alloc::Arena& a, Parse& p) {
+                ApexNode* left = parse_conj(a, p);
+                if left == null { return null; };
+                parse_skip_ws(p);
+                while parse_cur(p) == 124 && parse_at(p, p.pos + 1) != 124 {
+                    p.pos = p.pos + 1;
+                    ApexNode* right = parse_conj(a, p);
+                    if right == null { return null; };
+                    ApexNode* alt = apex_node_new(a, ApexNodeKind::Alt, span_make(left->span.start, right->span.end));
+                    if alt == null { return null; };
+                    ApexNode** k = (ApexNode**)libAether::v0::alloc::arena_alloc_bytes(a, 16, 8);
+                    if k == null { return null; };
+                    k[0] = left;
+                    k[1] = right;
+                    node_set_kids(a, alt, k, 2);
+                    left = alt;
+                    parse_skip_ws(p);
+                };
+                return left;
+            };
+
+
+            pub ApexNode* parse_cond_and(libAether::v0::alloc::Arena& a, Parse& p) {
+                ApexNode* left = parse_cond_atom(a, p);
+                if left == null { return null; };
+                parse_skip_ws(p);
+                while parse_cur(p) == 38 && parse_at(p, p.pos + 1) != 38 {
+                    p.pos = p.pos + 1;
+                    ApexNode* right = parse_cond_atom(a, p);
+                    if right == null { return null; };
+                    ApexNode* c = apex_node_new(a, ApexNodeKind::CondAnd, span_make(left->span.start, right->span.end));
+                    if c == null { return null; };
+                    ApexNode** k = (ApexNode**)libAether::v0::alloc::arena_alloc_bytes(a, 16, 8);
+                    if k == null { return null; };
+                    k[0] = left;
+                    k[1] = right;
+                    node_set_kids(a, c, k, 2);
+                    left = c;
+                    parse_skip_ws(p);
+                };
+                return left;
+            };
+
+            pub ApexNode* parse_cond_or(libAether::v0::alloc::Arena& a, Parse& p) {
+                ApexNode* left = parse_cond_and(a, p);
+                if left == null { return null; };
+                parse_skip_ws(p);
+                while parse_cur(p) == 124 && parse_at(p, p.pos + 1) != 124 {
+                    p.pos = p.pos + 1;
+                    ApexNode* right = parse_cond_and(a, p);
+                    if right == null { return null; };
+                    ApexNode* c = apex_node_new(a, ApexNodeKind::CondOr, span_make(left->span.start, right->span.end));
+                    if c == null { return null; };
+                    ApexNode** k = (ApexNode**)libAether::v0::alloc::arena_alloc_bytes(a, 16, 8);
+                    if k == null { return null; };
+                    k[0] = left;
+                    k[1] = right;
+                    node_set_kids(a, c, k, 2);
+                    left = c;
+                    parse_skip_ws(p);
+                };
+                return left;
+            };
+
+            pub ApexNode* parse_cond_atom(libAether::v0::alloc::Arena& a, Parse& p) {
+                parse_skip_ws(p);
+                if parse_cur(p) == 40 {
+                    p.pos = p.pos + 1;
+                    ApexNode* c = parse_cond_or(a, p);
+                    if c == null { return null; };
+                    if !parse_expect_char(p, 41, "expected `)` in where clause") { return null; };
+                    return c;
+                };
+                if parse_cur(p) == 60 {
+                    ApexNode* n = parse_sigil(a, p);
+                    if n == null { return null; };
+                    if n->kind != ApexNodeKind::Pred {
+                        parse_fail(p, ApexCode::Syntax, "where clause expects a predicate call like <&fn(x)>", n->span.start, n->span.end);
+                        return null;
+                    };
+                    return n;
+                };
+                parse_fail(p, ApexCode::Syntax, "expected a predicate or `(` in where clause", p.pos, p.pos + 1);
+                return null;
+            };
+
+            pub bool def_exists(ApexDef* table, usize len, libAether::v0::str::StrView name) {
+                usize i = 0;
+                while i < len {
+                    if libAether::v0::str::eq(table[i].name, name) { return true; };
+                    i = i + 1;
+                };
+                return false;
+            };
+
+            pub bool add_def(libAether::v0::alloc::Arena& a, ApexProgram& s, libAether::v0::str::StrView name, ApexNode* body, Span sp) {
+                if def_exists(s.defs, s.defs_len, name) { return true; };
+                if def_exists(s.slot_defs, s.slot_defs_len, name) { return false; };
+                if s.defs_len == s.defs_cap {
+                    usize next = s.defs_cap;
+                    if next == 0 { next = 8; };
+                    while next <= s.defs_len { next = next * 2; };
+                    ApexDef* fresh = libAether::v0::alloc::arena_alloc_type<ApexDef>(a, next);
+                    if fresh == null { return false; };
+                    usize i = 0;
+                    while i < s.defs_len {
+                        fresh[i] = s.defs[i];
+                        i = i + 1;
+                    };
+                    s.defs = fresh;
+                    s.defs_cap = next;
+                };
+                s.defs[s.defs_len] = ApexDef { .name = name, .body = body, .span = sp };
+                s.defs_len = s.defs_len + 1;
+                return true;
+            };
+
+            pub bool add_slot_def(libAether::v0::alloc::Arena& a, ApexProgram& s, libAether::v0::str::StrView name, ApexNode* body, Span sp) {
+                if def_exists(s.slot_defs, s.slot_defs_len, name) { return true; };
+                if def_exists(s.defs, s.defs_len, name) { return false; };
+                if s.slot_defs_len == s.slot_defs_cap {
+                    usize next = s.slot_defs_cap;
+                    if next == 0 { next = 8; };
+                    while next <= s.slot_defs_len { next = next * 2; };
+                    ApexDef* fresh = libAether::v0::alloc::arena_alloc_type<ApexDef>(a, next);
+                    if fresh == null { return false; };
+                    usize i = 0;
+                    while i < s.slot_defs_len {
+                        fresh[i] = s.slot_defs[i];
+                        i = i + 1;
+                    };
+                    s.slot_defs = fresh;
+                    s.slot_defs_cap = next;
+                };
+                s.slot_defs[s.slot_defs_len] = ApexDef { .name = name, .body = body, .span = sp };
+                s.slot_defs_len = s.slot_defs_len + 1;
+                return true;
+            };
+
+            pub bool add_path(libAether::v0::alloc::Arena& a, ApexProgram& s, u64 id, libAether::v0::str::StrView name, ApexNode* body, Span sp) {
+                usize i = 0;
+                while i < s.paths_len {
+                    if s.paths[i].id == id { return false; };
+                    if name.length > 0 && libAether::v0::str::eq(s.paths[i].name, name) { return false; };
+                    i = i + 1;
+                };
+                if s.paths_len == s.paths_cap {
+                    usize next = s.paths_cap;
+                    if next == 0 { next = 8; };
+                    while next <= s.paths_len { next = next * 2; };
+                    ApexPath* fresh = libAether::v0::alloc::arena_alloc_type<ApexPath>(a, next);
+                    if fresh == null { return false; };
+                    i = 0;
+                    while i < s.paths_len {
+                        fresh[i] = s.paths[i];
+                        i = i + 1;
+                    };
+                    s.paths = fresh;
+                    s.paths_cap = next;
+                };
+                s.paths[s.paths_len] = ApexPath { .id = id, .name = name, .body = body, .span = sp };
+                s.paths_len = s.paths_len + 1;
+                return true;
+            };
+
+            pub libAether::v0::str::StrView combine_header(libAether::v0::alloc::Arena& a, ApexContext& ctx, libAether::v0::str::StrView src) {
+                if ctx.header.length == 0 { return src; };
+                usize n = ctx.header.length + 1 + src.length;
+                u8* raw = libAether::v0::alloc::arena_alloc_bytes(a, n, 1);
+                if raw == null { return src; };
+                usize i = 0;
+                while i < ctx.header.length {
+                    raw[i] = u8(ctx.header.data[i]);
+                    i = i + 1;
+                };
+                raw[i] = 10;
+                i = 0;
+                while i < src.length {
+                    raw[ctx.header.length + 1 + i] = u8(src.data[i]);
+                    i = i + 1;
+                };
+                return libAether::v0::str::StrView { .data = (c8*)raw, .length = n };
+            };
+
+            pub bool parse_source_mode(libAether::v0::alloc::Arena& a, ApexContext& ctx, libAether::v0::str::StrView src, ApexProgram& out, bool require_path) {
+                program_init(out);
+                libAether::v0::str::StrView full = combine_header(a, ctx, src);
+                out.source = full;
+                Parse p;
+                parse_init(p, full);
+                usize explicit_paths = 0;
+                usize bare_count = 0;
+                ApexNode* bare_body = null;
+                while true {
+                    parse_skip_ws(p);
+                    if p.pos >= full.length { break; };
+                    if !require_path && !(parse_cur(p) == 60 && (parse_at(p, p.pos + 1) == 33 || parse_at(p, p.pos + 1) == 36)) {
+                        parse_fail(p, ApexCode::PatternShape, "pattern definition allows only `<$name>` and `<!name>` definitions", p.pos, p.pos + 1);
+                        break;
+                    };
+                    // Explicit match-path: { number => expr; }
+                    let tried_path = false;
+                    if parse_cur(p) == 123 {
+                        usize save = p.pos;
+                        p.pos = p.pos + 1;
+                        parse_skip_ws(p);
+                        u64 pid = 0;
+                        if parse_number(p, pid) {
+                            parse_skip_ws(p);
+                            if parse_has(p, "=>") {
+                                p.pos = p.pos + 2;
+                                if p.pos > 0 { };
+                                ApexNode* body = parse_alt(a, p);
+                                if body == null { break; };
+                                parse_skip_ws(p);
+                                if !parse_expect_char(p, 59, "expected `;` to end match path") { break; };
+                                if !parse_expect_char(p, 125, "expected `}` to close match path") { break; };
+                                parse_skip_ws(p);
+                                if parse_cur(p) == 59 { p.pos = p.pos + 1; };
+                                if !add_path(a, out, pid, libAether::v0::str::StrView { .data = null, .length = 0 }, body, body->span) {
+                                    parse_fail(p, ApexCode::DupPath, "duplicate match-path id", save, p.pos);
+                                    break;
+                                };
+                                explicit_paths = explicit_paths + 1;
+                                tried_path = true;
+                            } else {
+                                p.pos = save;
+                            };
+                        } else {
+                            p.pos = save;
+                        };
+                    };
+                    if tried_path { continue; };
+                    // Named entry: <@name>: expr;
+                    let tried_entry = false;
+                    if parse_cur(p) == 60 && parse_at(p, p.pos + 1) == 64 {
+                        usize save = p.pos;
+                        usize ns = save + 2;
+                        usize q = ns;
+                        while q < full.length && apex_ident_cont(u8(full.data[q])) { q = q + 1; };
+                        usize ne = q;
+                        while q < full.length && apex_ws(u8(full.data[q])) { q = q + 1; };
+                        if q < full.length && u8(full.data[q]) == 62 && ne > ns {
+                            q = q + 1;
+                            while q < full.length && apex_ws(u8(full.data[q])) { q = q + 1; };
+                            if q < full.length && u8(full.data[q]) == 58 {
+                                libAether::v0::str::StrView name = libAether::v0::str::slice(full, ns, ne);
+                                p.pos = q + 1;
+                                ApexNode* body = parse_alt(a, p);
+                                if body == null { break; };
+                                parse_skip_ws(p);
+                                if !parse_expect_char(p, 59, "expected `;` to end entry") { break; };
+                                u64 new_id = u64(explicit_paths + 1);
+                                if !add_path(a, out, new_id, name, body, body->span) {
+                                    parse_fail(p, ApexCode::DupPath, "duplicate entry name", save, p.pos);
+                                    break;
+                                };
+                                explicit_paths = explicit_paths + 1;
+                                tried_entry = true;
+                            } else { p.pos = save; };
+                        } else { p.pos = save; };
+                    };
+                    if tried_entry { continue; };
+                    // Definition: <!name>: expr;  or  <$name>: expr;
+                    let tried_def = false;
+                    if parse_cur(p) == 60 && (parse_at(p, p.pos + 1) == 33 || parse_at(p, p.pos + 1) == 36) {
+                        usize save = p.pos;
+                        usize ns = save + 2;
+                        usize q = ns;
+                        while q < full.length && apex_ident_cont(u8(full.data[q])) { q = q + 1; };
+                        usize ne = q;
+                        while q < full.length && apex_ws(u8(full.data[q])) { q = q + 1; };
+                        let saw_gt = false;
+                        if q < full.length && u8(full.data[q]) == 62 {
+                            saw_gt = true;
+                            q = q + 1;
+                            while q < full.length && apex_ws(u8(full.data[q])) { q = q + 1; };
+                        };
+                        if saw_gt && q < full.length && u8(full.data[q]) == 58 && ne > ns {
+                            let is_slot = parse_at(p, save + 1) == 33;
+                            libAether::v0::str::StrView name = libAether::v0::str::slice(full, ns, ne);
+                            p.pos = q + 1;
+                            if !is_slot && axiom_lookup(name) {
+                                parse_fail(p, ApexCode::Axiom, "cannot redefine an axiom", save, q + 1);
+                                break;
+                            };
+                            ApexNode* body = parse_alt(a, p);
+                            if body == null { break; };
+                            parse_skip_ws(p);
+                            if parse_has(p, "where") && !apex_ident_cont(parse_at(p, p.pos + 5)) {
+                                p.pos = p.pos + 5;
+                                ApexNode* cond = parse_cond_or(a, p);
+                                if cond == null { break; };
+                                ApexNode* w = apex_node_new(a, ApexNodeKind::Where, span_make(body->span.start, p.pos));
+                                if w == null { break; };
+                                ApexNode** k = (ApexNode**)libAether::v0::alloc::arena_alloc_bytes(a, 16, 8);
+                                if k == null { break; };
+                                k[0] = body;
+                                k[1] = cond;
+                                node_set_kids(a, w, k, 2);
+                                body = w;
+                                parse_skip_ws(p);
+                            };
+                            if !parse_expect_char(p, 59, "expected `;` to end definition") { break; };
+                            let ok = false;
+                            if is_slot { ok = add_slot_def(a, out, name, body, span_make(save, p.pos)); }
+                            else { ok = add_def(a, out, name, body, span_make(save, p.pos)); };
+                            if !ok {
+                                parse_fail(p, ApexCode::Syntax, "definition name is already used", save, p.pos);
+                                break;
+                            };
+                            tried_def = true;
+                        } else {
+                            p.pos = save;
+                        };
+                    };
+                    if tried_def { continue; };
+                    // Bare non-definition statement (legacy single match-path).
+                    usize stmt_start = p.pos;
+                    ApexNode* body = parse_alt(a, p);
+                    if body == null { break; };
+                    if !parse_expect_char(p, 59, "expected `;` to end statement") { break; };
+                    bare_count = bare_count + 1;
+                    if bare_count == 1 {
+                        bare_body = body;
+                    } else {
+                        parse_fail(p, ApexCode::Mixed, "only one bare statement is allowed", stmt_start, p.pos);
+                        break;
+                    };
+                };
+                if require_path {
+                    if !p.failed && explicit_paths > 0 && bare_count > 0 {
+                        parse_fail(p, ApexCode::Mixed, "a bare statement cannot be mixed with explicit match paths", 0, full.length);
+                    };
+                    if !p.failed {
+                        if explicit_paths == 0 && bare_count == 1 {
+                            if !add_path(a, out, 0, libAether::v0::str::StrView { .data = null, .length = 0 }, bare_body, bare_body->span) {
+                                parse_fail(p, ApexCode::DupPath, "duplicate match-path id", 0, full.length);
+                            };
+                        };
+                        if !p.failed && out.paths_len == 0 {
+                            parse_fail(p, ApexCode::NoPath, "no match path found", 0, full.length);
+                        };
+                    };
+                };
+                if p.failed {
+                    out.ok = false;
+                    out.err = err_make(p.code, p.msg, span_make(p.err_start, p.err_end));
+                    return false;
+                };
+                out.ok = true;
+                out.err = err_ok();
+                return true;
+            };
+
+            pub bool parse_source(libAether::v0::alloc::Arena& a, ApexContext& ctx, libAether::v0::str::StrView src, ApexProgram& out) {
+                return parse_source_mode(a, ctx, src, out, true);
+            };
+
+            // Parses a shared pattern fragment: definitions only, no match paths.
+            pub bool parse_pattern_source(libAether::v0::alloc::Arena& a, ApexContext& ctx, libAether::v0::str::StrView src, ApexProgram& out) {
+                return parse_source_mode(a, ctx, src, out, false);
+            };
+        };
+    };
+};

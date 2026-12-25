@@ -1,0 +1,606 @@
+// Catpp v0 workspace split: macros.
+pub module workspace {
+    @static_root: true;
+
+// ------------------------------------------------------------------ macros
+
+libAether::v0::str::StrView macro_emit_text(libAether::v0::alloc::Arena& a, query::Doc& d, query::Symbol& sym) {
+    text::TextBuf tb;
+    text::tb_init(tb);
+    let found = false;
+    usize i = query::token_lower_bound(d, sym.full_start);
+    while i + 1 < d.tokens.len {
+        token::Token t = d.tokens.items[i];
+        if t.span.start >= sym.full_end { break; };
+        if t.kind == token::TokenKind::Ident && seqc(t.text, "emit") && d.tokens.items[i + 1].kind == token::TokenKind::LBrace && d.brace_close != null {
+            usize ci = usize(d.brace_close[i + 1]);
+            if ci != 0 && ci < d.tokens.len {
+                if found { text::tb_putc(a, tb, 10); };
+                found = true;
+                token::Token lbt = d.tokens.items[i + 1];
+                token::Token rbt = d.tokens.items[ci];
+                let cs = lbt.span.end;
+                let ce = rbt.span.start;
+                if ce > cs { text::tb_view_add(a, tb, libAether::v0::str::slice(d.text, cs, ce)); };
+                i = ci + 1;
+                continue;
+            };
+        };
+        i = i + 1;
+    };
+    if !found { return esv(); };
+    return text::tb_view(tb);
+};
+
+bool macro_call_at(libAether::v0::alloc::Arena& a, query::Doc& d, usize ti, u32& rs, u32& re, libAether::v0::str::StrView* args, u32& argc) {
+    if ti >= d.tokens.len || d.tokens.items[ti].kind != token::TokenKind::Ident { return false; };
+    let k = ti + 1;
+    if k < d.tokens.len && d.tokens.items[k].kind == token::TokenKind::Lt {
+        u32 gd = 1;
+        k = k + 1;
+        while k < d.tokens.len && gd > 0 {
+            if d.tokens.items[k].kind == token::TokenKind::Lt { gd = gd + 1; }
+            else if d.tokens.items[k].kind == token::TokenKind::Gt { gd = gd - 1; };
+            k = k + 1;
+        };
+    };
+    if k >= d.tokens.len || d.tokens.items[k].kind != token::TokenKind::LParen { return false; };
+    if d.paren_close == null { return false; };
+    let ci = usize(d.paren_close[k]);
+    if ci == 0 || ci >= d.tokens.len { return false; };
+    rs = d.tokens.items[ti].span.start;
+    re = d.tokens.items[ci].span.end;
+    argc = 0;
+    if args == null { return false; };
+    if ci == k + 1 { return true; };
+    let seg_start = k + 1;
+    let depth = 0;
+    let j = k + 1;
+    while j <= ci {
+        let at_end = j == ci;
+        let is_comma = false;
+        if !at_end && depth == 0 && d.tokens.items[j].kind == token::TokenKind::Comma { is_comma = true; };
+        if is_comma || at_end {
+            let sv = esv();
+            if j > seg_start {
+                token::Token stt = d.tokens.items[seg_start];
+                token::Token ent = d.tokens.items[j - 1];
+                let s0 = stt.span.start;
+                let e0 = ent.span.end;
+                if e0 > s0 { sv = trim_sv(libAether::v0::str::slice(d.text, s0, e0)); };
+            };
+            if argc < 64 { args[argc] = sv; argc = argc + 1; };
+            seg_start = j + 1;
+        } else {
+            token::TokenKind tk = d.tokens.items[j].kind;
+            if tk == token::TokenKind::LParen || tk == token::TokenKind::LBracket || tk == token::TokenKind::LBrace { depth = depth + 1; }
+            else if tk == token::TokenKind::RParen || tk == token::TokenKind::RBracket || tk == token::TokenKind::RBrace { if depth > 0 { depth = depth - 1; }; };
+        };
+        j = j + 1;
+    };
+    return true;
+};
+
+void macro_param_names(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView args, libAether::v0::str::StrView* names, u32& count) {
+    count = 0;
+    if names == null || args.length == 0 { return; };
+    let start = usize(0);
+    let depth = 0;
+    for (usize i = 0; i <= args.length; i = i + 1) {
+        let at_end = i == args.length;
+        if !at_end {
+            let c = u8(args.data[i]);
+            if c == '(' || c == '[' || c == '<' { depth = depth + 1; continue; };
+            if c == ')' || c == ']' || c == '>' { if depth > 0 { depth = depth - 1; }; continue; };
+            if c != ',' || depth != 0 { continue; };
+        };
+        let part = libAether::v0::str::slice(args, start, i);
+        start = i + 1;
+        let nm = last_ident(part);
+        if nm.length > 0 && count < 64 { names[count] = nm; count = count + 1; };
+        if at_end { break; };
+    };
+};
+
+libAether::v0::str::StrView macro_substitute(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView tmpl, libAether::v0::str::StrView* pnames, u32 pc, libAether::v0::str::StrView* args, u32 ac) {
+    text::TextBuf tb;
+    text::tb_init(tb);
+    let i = usize(0);
+    let quote = u8(0);
+    while i < tmpl.length {
+        let c = u8(tmpl.data[i]);
+        if quote != 0 {
+            text::tb_putc(a, tb, c8(c));
+            if c == 92 && i + 1 < tmpl.length { i = i + 1; text::tb_putc(a, tb, tmpl.data[i]); }
+            else if c == quote { quote = 0; };
+            i = i + 1;
+            continue;
+        };
+        if c == 34 || c == 39 { quote = c; text::tb_putc(a, tb, c8(c)); i = i + 1; continue; };
+        let is_s = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+        if is_s {
+            let st = i;
+            i = i + 1;
+            while i < tmpl.length {
+                let d = u8(tmpl.data[i]);
+                if (d >= 65 && d <= 90) || (d >= 97 && d <= 122) || (d >= 48 && d <= 57) || d == 95 { i = i + 1; } else { break; };
+            };
+            let id = libAether::v0::str::slice(tmpl, st, i);
+            let replaced = false;
+            for (u32 p = 0; p < pc && p < 64; p = p + 1) {
+                if seq(id, pnames[p]) {
+                    if p < ac { text::tb_view_add(a, tb, args[p]); };
+                    replaced = true;
+                    break;
+                };
+            };
+            if !replaced { text::tb_view_add(a, tb, id); };
+            continue;
+        };
+        text::tb_putc(a, tb, c8(c));
+        i = i + 1;
+    };
+    return text::tb_view(tb);
+};
+
+pub bool macro_expand_ref(Workspace& s, libAether::v0::alloc::Arena& a, query::Doc& cd, i64 didx, token::Token t, SymRef r, libAether::v0::str::StrView& out_name, libAether::v0::str::StrView& out_exp, u32& out_rs, u32& out_re, libAether::v0::str::StrView& out_tmpl) {
+    if !r.ok { return false; };
+    query::Doc& md = s.docs.data[usize(r.doc)];
+    query::Symbol& ms = md.syms[usize(r.sym)];
+    if ms.kind != query::SK_FUNCTION || (ms.flags & query::SF_COMPTIME) == 0 { return false; };
+    if !symbol_has_emit(md, ms) { return false; };
+    let tmpl = macro_emit_text(a, md, ms);
+    if tmpl.length == 0 { return false; };
+    out_name = ms.name;
+    out_tmpl = tmpl;
+    let is_decl = (r.doc == didx && ms.start == t.span.start && ms.end == t.span.end);
+    if is_decl {
+        out_exp = tmpl;
+        out_rs = t.span.start;
+        out_re = t.span.end;
+        return true;
+    };
+    let rs = t.span.start;
+    let re = t.span.end;
+    libAether::v0::str::StrView* args = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(a, 64);
+    let argc = u32(0);
+    let ti = query::token_lower_bound(cd, t.span.start);
+    if ti < cd.tokens.len && cd.tokens.items[ti].kind == token::TokenKind::Ident && cd.tokens.items[ti].span.start == t.span.start {
+        if args != null && macro_call_at(a, cd, ti, rs, re, args, argc) {
+            libAether::v0::str::StrView* pnames = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(a, 64);
+            let pc = u32(0);
+            macro_param_names(a, ms.args, pnames, pc);
+            out_exp = macro_substitute(a, tmpl, pnames, pc, args, argc);
+            out_rs = rs;
+            out_re = re;
+            return true;
+        };
+    };
+    out_exp = tmpl;
+    out_rs = rs;
+    out_re = re;
+    return true;
+};
+
+pub libAether::v0::str::StrView expand_macro_json(Workspace& s, libAether::v0::alloc::Arena& a, json::JVal params) {
+    ensure_workspace(s, a);
+    libAether::v0::str::StrView uri = json::jstr(json::jget(json::jget(params, "textDocument"), "uri"));
+    query::Doc* dp = doc_at(s, a, uri);
+    i64 didx = find_doc(s, uri);
+    query::Doc& d = *dp;
+    json::JVal posj = json::jget(params, "position");
+    u32 off = query::pos_offset(d.text, u32(json::jint(json::jget(posj, "line"), 0)), u32(json::jint(json::jget(posj, "character"), 0)));
+    token::Token t = query::token_at(d, off);
+    if t.kind != token::TokenKind::Ident { return csv("null"); };
+    SymRef r = resolve_symbol_at(s, d, t, off, didx);
+    if !r.ok { return csv("null"); };
+    let mname = esv();
+    let mtext = esv();
+    let mtmpl = esv();
+    let rs = u32(0);
+    let re = u32(0);
+    if !macro_expand_ref(s, a, d, didx, t, r, mname, mtext, rs, re, mtmpl) { return csv("null"); };
+    query::Doc& md = s.docs.data[usize(r.doc)];
+    query::Symbol& ms = md.syms[usize(r.sym)];
+    text::TextBuf b;
+    text::tb_init(b);
+    o_str(a, b, "{\"name\":");
+    o_sv(a, b, mname);
+    o_str(a, b, ",\"expansion\":");
+    o_sv(a, b, mtext);
+    o_str(a, b, ",\"template\":");
+    o_sv(a, b, mtmpl);
+    o_str(a, b, ",\"uri\":");
+    o_sv(a, b, d.uri);
+    o_str(a, b, ",\"range\":");
+    text::tb_view_add(a, b, range_json(a, d, rs, re));
+    o_str(a, b, ",\"declaration\":");
+    text::tb_view_add(a, b, location_obj(a, md, ms.start, ms.end));
+    o_str(a, b, "}");
+    return text::tb_view(b);
+};
+
+pub libAether::v0::str::StrView hover_json(Workspace& s, libAether::v0::alloc::Arena& a, json::JVal params) {
+    ensure_workspace(s, a);
+    libAether::v0::str::StrView uri = json::jstr(json::jget(json::jget(params, "textDocument"), "uri"));
+    i64 idx = find_doc(s, uri);
+    query::Doc* dp = doc_at(s, a, uri);
+    query::Doc& d = *dp;
+    idx = find_doc(s, uri);
+    json::JVal posj = json::jget(params, "position");
+    u32 off = query::pos_offset(d.text, u32(json::jint(json::jget(posj, "line"), 0)), u32(json::jint(json::jget(posj, "character"), 0)));
+    token::Token t = query::token_at(d, off);
+    if t.kind != token::TokenKind::Ident { return csv("null"); };
+    SymRef r = resolve_symbol_at(s, d, t, off, idx);
+    text::TextBuf md;
+    text::tb_init(md);
+    if r.ok {
+        query::Doc& sd = s.docs.data[usize(r.doc)];
+        query::Symbol& sym = sd.syms[usize(r.sym)];
+        o_str(a, md, "```xpp\n");
+        if sv_starts(sym.detail, "let ") {
+            append_sig_prefix(a, md, sym);
+            o_str(a, md, "let ");
+            text::tb_view_add(a, md, sym.name);
+            let lty = let_type_text(s, sd, r.doc, sym);
+            if lty.length > 0 {
+                o_str(a, md, ": ");
+                text::tb_view_add(a, md, lty);
+            };
+        } else {
+            let sig = full_signature(a, sym);
+            text::tb_view_add(a, md, sig);
+        };
+        o_str(a, md, "\n```\n\n**");
+        text::tb_view_add(a, md, kind_label(a, s, sd, sym));
+        o_str(a, md, "** `");
+        text::tb_view_add(a, md, sym.qname);
+        o_str(a, md, "`");
+        if sym.flags & query::SF_DEPRECATED {
+            o_str(a, md, "\n\n> **Deprecated**");
+        };
+        if sym.kind == query::SK_NAMESPACE {
+            append_namespace_section(s, sd, r.doc, sym, a, md);
+        } else {
+            if sym.scope.length > 0 {
+                // Find the enclosing symbol to label the context.
+                let ctx = esv();
+                let ckind = esv();
+                for (usize ci = 0; ci < sd.sym_count; ci = ci + 1) {
+                    if seq(sd.syms[ci].qname, sym.scope) { ctx = sym.scope; ckind = kind_word(sd.syms[ci].kind); break; };
+                };
+                if ctx.length == 0 {
+                    for (usize di = 0; di < s.docs.len && ctx.length == 0; di = di + 1) {
+                        query::Doc& od = s.docs.data[di];
+                        for (usize ci = 0; ci < od.sym_count; ci = ci + 1) {
+                            if seq(od.syms[ci].qname, sym.scope) { ctx = sym.scope; ckind = kind_word(od.syms[ci].kind); break; };
+                        };
+                    };
+                };
+                if ctx.length > 0 {
+                    o_str(a, md, "\n\nin ");
+                    text::tb_view_add(a, md, ckind);
+                    o_str(a, md, " `");
+                    text::tb_view_add(a, md, ctx);
+                    o_str(a, md, "`");
+                };
+            };
+            append_value_section(s, a, sd, r.doc, sym, md);
+            append_type_section(s, sd, r.doc, sym, a, md);
+            let mname = esv();
+            let mtext = esv();
+            let mtmpl = esv();
+            let mrs = u32(0);
+            let mre = u32(0);
+            if macro_expand_ref(s, a, d, idx, t, r, mname, mtext, mrs, mre, mtmpl) {
+                o_str(a, md, "\n\n**Expands to:**\n\n```xpp\n");
+                text::tb_view_add(a, md, mtext);
+                o_str(a, md, "\n```");
+            };
+        };
+        if sym.doc.length > 0 {
+            o_str(a, md, "\n\n");
+            render_doc_comment(a, s, sd, md, sym.doc, r.doc);
+        };
+    } else if is_keyword_name(t.text) {
+        o_str(a, md, "```xpp\n");
+        text::tb_view_add(a, md, t.text);
+        o_str(a, md, "\n```\n\n**keyword** `");
+        text::tb_view_add(a, md, t.text);
+        o_str(a, md, "`");
+    } else if token::token_is_type_keyword(t.text) {
+        o_str(a, md, "```xpp\n");
+        text::tb_view_add(a, md, t.text);
+        o_str(a, md, "\n```\n\n**built-in type** `");
+        text::tb_view_add(a, md, t.text);
+        o_str(a, md, "`");
+    } else {
+        return csv("null");
+    };
+    text::TextBuf b;
+    text::tb_init(b);
+    o_str(a, b, "{\"contents\":{\"kind\":\"markdown\",\"value\":");
+    o_sv(a, b, text::tb_view(md));
+    o_str(a, b, "},\"range\":");
+    text::tb_view_add(a, b, range_json(a, d, t.span.start, t.span.end));
+    o_str(a, b, "}");
+    return text::tb_view(b);
+};
+
+pub libAether::v0::str::StrView location_obj(libAether::v0::alloc::Arena& a, query::Doc& d, u32 st, u32 en) {
+    text::TextBuf b;
+    text::tb_init(b);
+    // Returned as a comma-prefixed pair for arrays.
+    o_str(a, b, "{\"uri\":");
+    o_sv(a, b, d.uri);
+    o_str(a, b, ",\"range\":");
+    text::tb_view_add(a, b, range_json(a, d, st, en));
+    o_str(a, b, "}");
+    return text::tb_view(b);
+};
+
+pub libAether::v0::str::StrView normalize_path(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView p) {
+    let abs = p.length > 0 && (p.data[0] == '/' || p.data[0] == 92);
+    libAether::v0::str::StrView* segs = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(a, 64);
+    if segs == null { return p; };
+    let n = u32(0);
+    let i = usize(0);
+    while i < p.length {
+        while i < p.length && (p.data[i] == '/' || p.data[i] == 92) { i = i + 1; };
+        let st = i;
+        while i < p.length && p.data[i] != '/' && p.data[i] != 92 { i = i + 1; };
+        if i > st && n < 64 {
+            let seg = libAether::v0::str::slice(p, st, i);
+            if seg.length == 1 && seg.data[0] == '.' {
+            } else if seg.length == 2 && seg.data[0] == '.' && seg.data[1] == '.' {
+                if n > 0 && !(segs[n - 1].length == 2 && segs[n - 1].data[0] == '.' && segs[n - 1].data[1] == '.') { n = n - 1; }
+                else { segs[n] = seg; n = n + 1; };
+            } else { segs[n] = seg; n = n + 1; };
+        };
+    };
+    text::TextBuf b;
+    text::tb_init(b);
+    if abs { text::tb_putc(a, b, '/'); };
+    for (u32 k = 0; k < n; k = k + 1) {
+        if k != 0 { text::tb_putc(a, b, '/'); };
+        text::tb_view_add(a, b, segs[k]);
+    };
+    return text::tb_view(b);
+};
+
+pub bool file_exists(c8* p) {
+    if p == null || p[0] == 0 { return false; };
+    libAether::v0::io::FileText ft = libAether::v0::io::read_file(p);
+    if ft.ok && ft.data != null { libAether::v0::alloc::catpp_free((void*)ft.data); };
+    return ft.ok;
+};
+
+pub bool resolve_under(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView base, libAether::v0::str::StrView rel, libAether::v0::str::StrView& out) {
+    text::TextBuf b;
+    text::tb_init(b);
+    if base.length > 0 {
+        text::tb_view_add(a, b, base);
+        let lc = u8(base.data[base.length - 1]);
+        let fc = u8(rel.data[0]);
+        if lc != '/' && lc != 92 && fc != '/' && fc != 92 { text::tb_putc(a, b, '/'); };
+    };
+    text::tb_view_add(a, b, rel);
+    let nv = normalize_path(a, text::tb_view(b));
+    let z = dup_padded(a, nv);
+    if file_exists(z) { out = nv; return true; };
+    return false;
+};
+
+c8* dup_padded(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView s) {
+    c8* p = (c8*)libAether::v0::alloc::arena_alloc_bytes(a, s.length + 1, 1);
+    if p == null { return null; };
+    for (usize i = 0; i < s.length; i = i + 1) { p[i] = s.data[i]; };
+    p[s.length] = 0;
+    return p;
+};
+
+pub bool token_is_include_string(query::Doc& d, usize ti) {
+    for (usize back = 1; back <= 12 && back < ti; back = back + 1) {
+        token::Token pv = d.tokens.items[ti - back];
+        if pv.kind == token::TokenKind::Semi || pv.kind == token::TokenKind::LBrace || pv.kind == token::TokenKind::RBrace { break; };
+        if pv.kind == token::TokenKind::HashIdent && seqc(pv.text, "#include") { return true; };
+        if pv.kind == token::TokenKind::Ident && (seqc(pv.text, "include") || seqc(pv.text, "static_include") || seqc(pv.text, "c_include")) { return true; };
+    };
+    return false;
+};
+
+libAether::v0::str::StrView include_definition_json(Workspace& s, libAether::v0::alloc::Arena& a, query::Doc& d, token::Token t) {
+    usize ti = query::token_lower_bound(d, t.span.start);
+    if !token_is_include_string(d, ti) { return csv("[]"); };
+    let rel = esv();
+    if t.decoded.length > 0 { rel = t.decoded; }
+    else if t.text.length >= 2 && t.text.data[0] == 34 && t.text.data[t.text.length - 1] == 34 { rel = libAether::v0::str::slice(t.text, 1, t.text.length - 1); }
+    else if t.text.length >= 2 && t.text.data[0] == 39 && t.text.data[t.text.length - 1] == 39 { rel = libAether::v0::str::slice(t.text, 1, t.text.length - 1); };
+    rel = trim_sv(rel);
+    if rel.length == 0 { return csv("[]"); };
+    let dir = esv();
+    let de = usize(0);
+    for (usize k = 0; k < d.path.length; k = k + 1) {
+        let c = u8(d.path.data[k]);
+        if c == '/' || c == 92 { de = k + 1; };
+    };
+    if de > 0 { dir = libAether::v0::str::slice(d.path, 0, de); };
+    let found = esv();
+    let have = false;
+    let looks_abs = rel.length > 0 && (rel.data[0] == '/' || rel.data[0] == 92 || (rel.length > 2 && rel.data[1] == ':'));
+    if looks_abs {
+        let nv = normalize_path(a, rel);
+        if file_exists(dup_padded(a, nv)) { found = nv; have = true; };
+    } else {
+        if resolve_under(a, dir, rel, found) { have = true; };
+        if !have {
+            for (usize wi = 0; wi < s.ws_paths.len && !have; wi = wi + 1) {
+                if resolve_under(a, s.ws_paths.data[wi], rel, found) { have = true; break; };
+                libAether::v0::str::StrView incroot = s.ws_paths.data[wi];
+                text::TextBuf ib;
+                text::tb_init(ib);
+                text::tb_view_add(a, ib, incroot);
+                text::tb_str(a, ib, "/include");
+                if resolve_under(a, text::tb_view(ib), rel, found) { have = true; break; };
+            };
+        };
+        if !have && s.root_path != null {
+            libAether::v0::str::StrView rootv = libAether::v0::str::from_cstr(s.root_path);
+            if resolve_under(a, rootv, rel, found) { have = true; };
+            if !have {
+                text::TextBuf ib;
+                text::tb_init(ib);
+                text::tb_view_add(a, ib, rootv);
+                text::tb_str(a, ib, "/include");
+                if resolve_under(a, text::tb_view(ib), rel, found) { have = true; };
+            };
+        };
+    };
+    if !have { return csv("[]"); };
+    let fp = dup_padded(a, found);
+    let first_line = u32(0);
+    libAether::v0::io::FileText ft = libAether::v0::io::read_file(fp);
+    if ft.ok && ft.data != null {
+        u8* data = (u8*)ft.data;
+        let n = usize(ft.len);
+        let lb = usize(0);
+        while lb < n && data[lb] != 10 && data[lb] != 13 { lb = lb + 1; };
+        let line_view = libAether::v0::str::StrView { .data = (c8*)data, .length = lb };
+        first_line = query::offset_pos(line_view, u32(lb)).character;
+        libAether::v0::alloc::catpp_free((void*)ft.data);
+    };
+    libAether::v0::str::StrView target = uri_for_path(s, a, found);
+    text::TextBuf b;
+    text::tb_init(b);
+    o_str(a, b, "[{\"uri\":");
+    o_sv(a, b, target);
+    o_str(a, b, ",\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":");
+    o_num(a, b, i64(first_line));
+    o_str(a, b, "}}}]");
+    return text::tb_view(b);
+};
+
+pub libAether::v0::str::StrView definition_json(Workspace& s, libAether::v0::alloc::Arena& a, json::JVal params) {
+    ensure_workspace(s, a);
+    libAether::v0::str::StrView uri = json::jstr(json::jget(json::jget(params, "textDocument"), "uri"));
+    doc_at(s, a, uri);
+    query::Doc& d = s.docs.data[usize(find_doc(s, uri))];
+    json::JVal posj = json::jget(params, "position");
+    u32 off = query::pos_offset(d.text, u32(json::jint(json::jget(posj, "line"), 0)), u32(json::jint(json::jget(posj, "character"), 0)));
+    token::Token t = query::token_at(d, off);
+    if t.kind == token::TokenKind::String { return include_definition_json(s, a, d, t); };
+    if t.kind != token::TokenKind::Ident { return csv("[]"); };
+    usize dti = query::token_lower_bound(d, t.span.start);
+    SymRef r = resolve_ref(s, d, dti, off, find_doc(s, uri));
+    if r.ok == false { return csv("[]"); };
+    query::Doc& sd = s.docs.data[usize(r.doc)];
+    query::Symbol& sym = sd.syms[usize(r.sym)];
+    text::TextBuf b;
+    text::tb_init(b);
+    o_str(a, b, "[");
+    text::tb_view_add(a, b, location_obj(a, sd, sym.start, sym.end));
+    o_str(a, b, "]");
+    return text::tb_view(b);
+};
+
+pub libAether::v0::str::StrView references_json(Workspace& s, libAether::v0::alloc::Arena& a, json::JVal params) {
+    ensure_workspace(s, a);
+    libAether::v0::str::StrView uri = json::jstr(json::jget(json::jget(params, "textDocument"), "uri"));
+    query::Doc* dp = doc_at(s, a, uri);
+    i64 tdidx = find_doc(s, uri);
+    query::Doc& d = *dp;
+    json::JVal posj = json::jget(params, "position");
+    u32 off = query::pos_offset(d.text, u32(json::jint(json::jget(posj, "line"), 0)), u32(json::jint(json::jget(posj, "character"), 0)));
+    token::Token t = query::token_at(d, off);
+    if t.kind != token::TokenKind::Ident { return csv("[]"); };
+    usize dti = query::token_lower_bound(d, t.span.start);
+    SymRef target = resolve_ref(s, d, dti, off, tdidx);
+    if !target.ok { return csv("[]"); };
+    query::Doc& td0 = s.docs.data[usize(target.doc)];
+    query::Symbol& tsym = td0.syms[usize(target.sym)];
+    let inc_decl = true;
+    json::JVal idc = json::jget(json::jget(params, "context"), "includeDeclaration");
+    if idc.kind == json::JKind::Bool { inc_decl = idc.b; };
+    text::TextBuf b;
+    text::tb_init(b);
+    o_str(a, b, "[");
+    let first = true;
+    for (usize di = 0; di < s.docs.len; di = di + 1) {
+        query::Doc& od = s.docs.data[di];
+        for (usize ti = 1; ti + 1 < od.tokens.len; ti = ti + 1) {
+            token::Token ot = od.tokens.items[ti];
+            if ot.kind != token::TokenKind::Ident || !seq(ot.text, t.text) { continue; };
+            SymRef rr = resolve_ref(s, od, ti, ot.span.start, i64(di));
+            if !rr.ok { continue; };
+            query::Symbol& osym = s.docs.data[usize(rr.doc)].syms[usize(rr.sym)];
+            if !seq(osym.qname, tsym.qname) || !seq(osym.name, tsym.name) { continue; };
+            if !inc_decl && i64(di) == target.doc && ot.span.start == tsym.start && ot.span.end == tsym.end { continue; };
+            if !first { text::tb_putc(a, b, ','); };
+            first = false;
+            text::tb_view_add(a, b, location_obj(a, od, ot.span.start, ot.span.end));
+        };
+    };
+    o_str(a, b, "]");
+    return text::tb_view(b);
+};
+
+libAether::v0::str::StrView type_name_of_detail(libAether::v0::str::StrView s) {
+    usize i = 0;
+    while i < s.length {
+        let c = u8(s.data[i]);
+        let is_s = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+        if !is_s { i = i + 1; continue; };
+        let st = i;
+        let j = i + 1;
+        while j < s.length {
+            let d = u8(s.data[j]);
+            if (d >= 65 && d <= 90) || (d >= 97 && d <= 122) || (d >= 48 && d <= 57) || d == 95 { j = j + 1; }
+            else { break; };
+        };
+        libAether::v0::str::StrView id = libAether::v0::str::slice(s, st, j);
+        i = j;
+        if text::sv_eq_cstr(id, "let") || text::sv_eq_cstr(id, "const") || text::sv_eq_cstr(id, "method") || text::sv_eq_cstr(id, "static") || text::sv_eq_cstr(id, "comptime") || text::sv_eq_cstr(id, "pub") || text::sv_eq_cstr(id, "private") || text::sv_eq_cstr(id, "extern") { continue; };
+        return id;
+    };
+    return esv();
+};
+
+libAether::v0::str::StrView type_location_json(libAether::v0::alloc::Arena& a, query::Doc& d, query::Symbol& sym) {
+    text::TextBuf b;
+    text::tb_init(b);
+    o_str(a, b, "[");
+    text::tb_view_add(a, b, location_obj(a, d, sym.start, sym.end));
+    o_str(a, b, "]");
+    return text::tb_view(b);
+};
+
+pub libAether::v0::str::StrView type_definition_json(Workspace& s, libAether::v0::alloc::Arena& a, json::JVal params) {
+    ensure_workspace(s, a);
+    libAether::v0::str::StrView uri = json::jstr(json::jget(json::jget(params, "textDocument"), "uri"));
+    query::Doc* dp = doc_at(s, a, uri);
+    i64 didx = find_doc(s, uri);
+    query::Doc& d = *dp;
+    json::JVal posj = json::jget(params, "position");
+    u32 off = query::pos_offset(d.text, u32(json::jint(json::jget(posj, "line"), 0)), u32(json::jint(json::jget(posj, "character"), 0)));
+    token::Token t = query::token_at(d, off);
+    if t.kind != token::TokenKind::Ident { return csv("[]"); };
+    usize ti = query::token_lower_bound(d, t.span.start);
+    SymRef tr = resolve_ref(s, d, ti, off, didx);
+    if !tr.ok { return csv("[]"); };
+    query::Doc& td = s.docs.data[usize(tr.doc)];
+    query::Symbol& ts = td.syms[usize(tr.sym)];
+    if is_type_kind(ts.kind) || ts.kind == query::SK_EXTENSION || ts.kind == query::SK_FUNCTION || ts.kind == query::SK_TRAIT { return type_location_json(a, td, ts); };
+    if ts.kind == query::SK_VARIABLE || ts.kind == query::SK_PARAM || ts.kind == query::SK_FIELD || ts.kind == query::SK_PROPERTY {
+        let ty = symbol_type_text(ts);
+        if ty.length == 0 { return csv("[]"); };
+        SymRef yr = resolve_type_symbol(s, td, tr.doc, ty);
+        if !yr.ok { return csv("[]"); };
+        query::Doc& yd = s.docs.data[usize(yr.doc)];
+        query::Symbol& ys = yd.syms[usize(yr.sym)];
+        if is_type_kind(ys.kind) { return type_location_json(a, yd, ys); };
+    };
+    return csv("[]");
+};
+
+
+};

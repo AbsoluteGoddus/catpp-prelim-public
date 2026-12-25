@@ -1,0 +1,438 @@
+// libAether::Net - blocking IPv4 TCP sockets and a tiny one-handler HTTP server.
+// Raw pointers stay inside this module; the public API uses String values and
+// Result<T, Error>.
+@c_include: ["../csupport.h", "../catpp_net_os.h"];
+@static_include: ["HTML.xpp", "v0/alloc.xpp"];
+
+pub module libAether {
+    @static_root: true;
+
+    pub module Net {
+        pub enum struct Error {
+            StartupFailed { };
+            SocketFailed { };
+            BindFailed { };
+            ListenFailed { };
+            AcceptFailed { };
+            ConnectFailed { };
+            ReadFailed { };
+            WriteFailed { };
+            TimedOut { };
+            Closed { };
+            BadRequest { };
+            RequestTooLong { };
+            NotOpen { };
+            OutOfMemory { };
+        };
+
+        // Kernel sockaddr_in for IPv4 127.0.0.1 (16 bytes on Windows and Linux).
+        struct SockAddrIn {
+            u16 family;
+            u16 port;
+            u32 addr;
+            u8 z0;
+            u8 z1;
+            u8 z2;
+            u8 z3;
+            u8 z4;
+            u8 z5;
+            u8 z6;
+            u8 z7;
+        };
+
+        // Sockets reach the OS only through these extern("C") declarations.
+        extern("C") {
+            i64 socket(i32 domain, i32 typ, i32 protocol);
+            i32 bind(i64 fd, void* addr, i32 len);
+            i32 listen(i64 fd, i32 backlog);
+            i64 accept(i64 fd, void* addr, void* addrlen);
+            i32 connect(i64 fd, void* addr, i32 len);
+            i64 send(i64 fd, void* buf, usize len, i32 flags);
+            i64 recv(i64 fd, void* buf, usize len, i32 flags);
+            i32 shutdown(i64 fd, i32 how);
+            i32 getsockname(i64 fd, void* addr, void* len);
+            i32 catpp_net_os_startup();
+            void catpp_net_os_cleanup();
+            i32 catpp_net_os_close(i64 fd);
+            i32 catpp_net_os_wait(i64 fd, i32 for_read, i32 timeout_ms);
+        };
+
+        u16 net_swap16(u16 port) {
+            u32 p = u32(port);
+            u32 hi = p / 256u32;
+            u32 lo = p % 256u32;
+            return u16(hi + lo * 256u32);
+        };
+
+        void net_addr_loopback(SockAddrIn& addr, u16 host_port) {
+            addr.family = 2u16;
+            addr.port = net_swap16(host_port);
+            addr.addr = 16777343u32;
+        };
+
+        pub struct Connection {
+            private:
+            i64 fd;
+            bool open;
+
+            public:
+            // Connect a new blocking socket to 127.0.0.1:port.
+            libAether::v0::alloc::Result<bool, Error> connect_loopback(u16 port) {
+                using this;
+                this->close();
+                if catpp_net_os_startup() != 0 {
+                    return libAether::v0::alloc::Result<bool, Error>::Error { .err = Error::StartupFailed };
+                };
+                i64 fd = socket(2, 1, 0);
+                if i32(fd) < 0 {
+                    catpp_net_os_cleanup();
+                    return libAether::v0::alloc::Result<bool, Error>::Error { .err = Error::SocketFailed };
+                };
+                SockAddrIn addr;
+                net_addr_loopback(addr, port);
+                if i32(connect(fd, (void*)&addr, 16)) != 0 {
+                    catpp_net_os_close(fd);
+                    catpp_net_os_cleanup();
+                    return libAether::v0::alloc::Result<bool, Error>::Error { .err = Error::ConnectFailed };
+                };
+                this->fd = fd;
+                this->open = true;
+                return libAether::v0::alloc::Result<bool, Error>::Success { .val = true };
+            };
+
+            // Writes all bytes of data. timeout_ms bounds each wait for writability.
+            libAether::v0::alloc::Result<usize, Error> write_all(libAether::String& data, u32 timeout_ms) {
+                using this;
+                if !this->open {
+                    return libAether::v0::alloc::Result<usize, Error>::Error { .err = Error::NotOpen };
+                };
+                usize total = data.length();
+                usize sent = 0;
+                c8* base = data.cstr();
+                while sent < total {
+                    i32 w = catpp_net_os_wait(this->fd, 0, i32(timeout_ms));
+                    if w == 0 {
+                        return libAether::v0::alloc::Result<usize, Error>::Error { .err = Error::TimedOut };
+                    };
+                    if w < 0 {
+                        return libAether::v0::alloc::Result<usize, Error>::Error { .err = Error::WriteFailed };
+                    };
+                    i64 n = send(this->fd, (void*)(base + sent), total - sent, 0);
+                    if i32(n) <= 0 {
+                        return libAether::v0::alloc::Result<usize, Error>::Error { .err = Error::WriteFailed };
+                    };
+                    sent = sent + usize(i32(n));
+                };
+                return libAether::v0::alloc::Result<usize, Error>::Success { .val = sent };
+            };
+
+            // Reads up to cap bytes. timeout_ms bounds the wait for readability.
+            libAether::v0::alloc::Result<libAether::String, Error> read_up_to(usize cap, u32 timeout_ms) {
+                using this;
+                if !this->open {
+                    return libAether::v0::alloc::Result<libAether::String, Error>::Error { .err = Error::NotOpen };
+                };
+                if cap == 0 {
+                    libAether::String empty;
+                    return libAether::v0::alloc::Result<libAether::String, Error>::Success { .val = empty };
+                };
+                i32 w = catpp_net_os_wait(this->fd, 1, i32(timeout_ms));
+                if w == 0 {
+                    return libAether::v0::alloc::Result<libAether::String, Error>::Error { .err = Error::TimedOut };
+                };
+                if w < 0 {
+                    return libAether::v0::alloc::Result<libAether::String, Error>::Error { .err = Error::ReadFailed };
+                };
+                u8* buf = (u8*)malloc(cap);
+                if buf == null {
+                    return libAether::v0::alloc::Result<libAether::String, Error>::Error { .err = Error::OutOfMemory };
+                };
+                i64 n = recv(this->fd, (void*)buf, cap, 0);
+                if i32(n) < 0 {
+                    free((void*)buf);
+                    return libAether::v0::alloc::Result<libAether::String, Error>::Error { .err = Error::ReadFailed };
+                };
+                if n == 0 {
+                    free((void*)buf);
+                    return libAether::v0::alloc::Result<libAether::String, Error>::Error { .err = Error::Closed };
+                };
+                libAether::String out;
+                if !out.append_range_bytes((c8*)buf, usize(i32(n))) {
+                    free((void*)buf);
+                    out.destroy();
+                    return libAether::v0::alloc::Result<libAether::String, Error>::Error { .err = Error::OutOfMemory };
+                };
+                free((void*)buf);
+                return libAether::v0::alloc::Result<libAether::String, Error>::Success { .val = out };
+            };
+
+            // Closes the connection. Safe to call twice.
+            void close() {
+                using this;
+                if this->open {
+                    shutdown(this->fd, 2);
+                    catpp_net_os_close(this->fd);
+                    catpp_net_os_cleanup();
+                    this->fd = 0;
+                    this->open = false;
+                };
+            };
+        };
+
+        pub struct Listener {
+            private:
+            i64 fd;
+            bool open;
+
+            public:
+            // Binds 127.0.0.1:port and listens. Port 0 picks a free port.
+            libAether::v0::alloc::Result<u16, Error> start(u16 port) {
+                using this;
+                this->close();
+                if catpp_net_os_startup() != 0 {
+                    return libAether::v0::alloc::Result<u16, Error>::Error { .err = Error::StartupFailed };
+                };
+                i64 fd = socket(2, 1, 0);
+                if i32(fd) < 0 {
+                    catpp_net_os_cleanup();
+                    return libAether::v0::alloc::Result<u16, Error>::Error { .err = Error::SocketFailed };
+                };
+                SockAddrIn addr;
+                net_addr_loopback(addr, port);
+                if i32(bind(fd, (void*)&addr, 16)) != 0 {
+                    catpp_net_os_close(fd);
+                    catpp_net_os_cleanup();
+                    return libAether::v0::alloc::Result<u16, Error>::Error { .err = Error::BindFailed };
+                };
+                if i32(listen(fd, 4)) != 0 {
+                    catpp_net_os_close(fd);
+                    catpp_net_os_cleanup();
+                    return libAether::v0::alloc::Result<u16, Error>::Error { .err = Error::ListenFailed };
+                };
+                SockAddrIn got;
+                i32 glen = 16;
+                if i32(getsockname(fd, (void*)&got, (void*)&glen)) != 0 {
+                    catpp_net_os_close(fd);
+                    catpp_net_os_cleanup();
+                    return libAether::v0::alloc::Result<u16, Error>::Error { .err = Error::BindFailed };
+                };
+                this->fd = fd;
+                this->open = true;
+                return libAether::v0::alloc::Result<u16, Error>::Success { .val = net_swap16(got.port) };
+            };
+
+            // Waits up to timeout_ms for one connection, then accepts it.
+            libAether::v0::alloc::Result<Connection, Error> accept_one(u32 timeout_ms) {
+                using this;
+                if !this->open {
+                    return libAether::v0::alloc::Result<Connection, Error>::Error { .err = Error::NotOpen };
+                };
+                i32 w = catpp_net_os_wait(this->fd, 1, i32(timeout_ms));
+                if w == 0 {
+                    return libAether::v0::alloc::Result<Connection, Error>::Error { .err = Error::TimedOut };
+                };
+                if w < 0 {
+                    return libAether::v0::alloc::Result<Connection, Error>::Error { .err = Error::AcceptFailed };
+                };
+                SockAddrIn peer;
+                i32 plen = 16;
+                i64 cfd = accept(this->fd, (void*)&peer, (void*)&plen);
+                if i32(cfd) < 0 {
+                    return libAether::v0::alloc::Result<Connection, Error>::Error { .err = Error::AcceptFailed };
+                };
+                if catpp_net_os_startup() != 0 {
+                    catpp_net_os_close(cfd);
+                    return libAether::v0::alloc::Result<Connection, Error>::Error { .err = Error::StartupFailed };
+                };
+                Connection c;
+                c.fd = cfd;
+                c.open = true;
+                return libAether::v0::alloc::Result<Connection, Error>::Success { .val = c };
+            };
+
+            // Closes the listener. Safe to call twice.
+            void close() {
+                using this;
+                if this->open {
+                    catpp_net_os_close(this->fd);
+                    catpp_net_os_cleanup();
+                    this->fd = 0;
+                    this->open = false;
+                };
+            };
+        };
+
+        pub struct Request {
+            public:
+            libAether::String method;
+            libAether::String path;
+            libAether::String version;
+            libAether::String headers;
+
+            public:
+            // Parses the request line and keeps the raw header block.
+            bool parse_from(libAether::String& raw) {
+                using this;
+                i64 le_i = raw.find_cstr("\r\n");
+                if le_i < 0 { return false; };
+                usize line_end = usize(le_i);
+                usize sp1 = line_end;
+                usize i = 0;
+                while i < line_end {
+                    if raw.byte_at(i) == u8(' ') {
+                        sp1 = i;
+                        break;
+                    };
+                    i = i + 1;
+                };
+                if sp1 >= line_end { return false; };
+                usize sp2 = line_end;
+                i = sp1 + 1;
+                while i < line_end {
+                    if raw.byte_at(i) == u8(' ') {
+                        sp2 = i;
+                        break;
+                    };
+                    i = i + 1;
+                };
+                if sp2 >= line_end { return false; };
+                if sp1 == 0 || sp2 <= sp1 + 1 || sp2 + 1 >= line_end { return false; };
+                if !this->method.append_range(raw, 0, sp1) { return false; };
+                if !this->path.append_range(raw, sp1 + 1, sp2) { return false; };
+                if !this->version.append_range(raw, sp2 + 1, line_end) { return false; };
+                if !this->headers.append_range(raw, line_end + 2, raw.length()) { return false; };
+                return true;
+            };
+
+            void destroy() {
+                using this;
+                this->method.destroy();
+                this->path.destroy();
+                this->version.destroy();
+                this->headers.destroy();
+            };
+        };
+
+        pub struct Response {
+            public:
+            u16 status;
+            libAether::String content_type;
+            libAether::String body;
+
+            public:
+            void destroy() {
+                using this;
+                this->content_type.destroy();
+                this->body.destroy();
+            };
+        };
+
+        pub struct Server {
+            private:
+            Listener listener;
+
+            c8* reason_phrase(u16 status) {
+                if status == 400u16 { return "Bad Request"; };
+                if status == 404u16 { return "Not Found"; };
+                if status == 500u16 { return "Internal Server Error"; };
+                return "OK";
+            };
+
+            public:
+            // Starts listening on 127.0.0.1:port. Port 0 picks a free port.
+            libAether::v0::alloc::Result<u16, Error> listen(u16 port) {
+                using this;
+                return this->listener.start(port);
+            };
+
+            // Reads headers, calls handler once, writes one HTTP/1.1 response, and
+            // closes the connection. Fixed 2 second I/O timeouts.
+            libAether::v0::alloc::Result<usize, Error> serve_one(Response(Request) handler) {
+                using this;
+                libAether::v0::alloc::Result<Connection, Error> ar = this->listener.accept_one(2000u32);
+                Connection conn;
+                switch (ar) {
+                    libAether::v0::alloc::Result<Connection, Error>::Success: {
+                        conn = ar.val;
+                    };
+                    libAether::v0::alloc::Result<Connection, Error>::Error: {
+                        return libAether::v0::alloc::Result<usize, Error>::Error { .err = ar.err };
+                    };
+                };
+                libAether::String raw;
+                while raw.length() < 4096 && raw.find_cstr("\r\n\r\n") < 0 {
+                    usize rem = 4096 - raw.length();
+                    libAether::v0::alloc::Result<libAether::String, Error> rr = conn.read_up_to(rem, 2000u32);
+                    switch (rr) {
+                        libAether::v0::alloc::Result<libAether::String, Error>::Success: {
+                            if !raw.append_string(rr.val) {
+                                rr.val.destroy();
+                                conn.close();
+                                raw.destroy();
+                                return libAether::v0::alloc::Result<usize, Error>::Error { .err = Error::OutOfMemory };
+                            };
+                            rr.val.destroy();
+                        };
+                        libAether::v0::alloc::Result<libAether::String, Error>::Error: {
+                            Error e = rr.err;
+                            conn.close();
+                            raw.destroy();
+                            return libAether::v0::alloc::Result<usize, Error>::Error { .err = e };
+                        };
+                    };
+                };
+                if raw.find_cstr("\r\n\r\n") < 0 {
+                    conn.close();
+                    raw.destroy();
+                    return libAether::v0::alloc::Result<usize, Error>::Error { .err = Error::RequestTooLong };
+                };
+                Request req;
+                if !req.parse_from(raw) {
+                    req.destroy();
+                    conn.close();
+                    raw.destroy();
+                    return libAether::v0::alloc::Result<usize, Error>::Error { .err = Error::BadRequest };
+                };
+                raw.destroy();
+                Response resp = handler(req);
+                req.destroy();
+                libAether::String wire;
+                let ok = true;
+                if ok { ok = wire.append_cstr("HTTP/1.1 "); };
+                if ok { ok = wire.append_uint(u64(resp.status)); };
+                if ok { ok = wire.append_cstr(" "); };
+                if ok { ok = wire.append_cstr(this->reason_phrase(resp.status)); };
+                if ok { ok = wire.append_cstr("\r\nContent-Type: "); };
+                if ok { ok = wire.append_string(resp.content_type); };
+                if ok { ok = wire.append_cstr("\r\nContent-Length: "); };
+                if ok { ok = wire.append_uint(u64(resp.body.length())); };
+                if ok { ok = wire.append_cstr("\r\nConnection: close\r\n\r\n"); };
+                if ok { ok = wire.append_string(resp.body); };
+                if !ok {
+                    wire.destroy();
+                    resp.destroy();
+                    conn.close();
+                    return libAether::v0::alloc::Result<usize, Error>::Error { .err = Error::OutOfMemory };
+                };
+                libAether::v0::alloc::Result<usize, Error> wr = conn.write_all(wire, 2000u32);
+                wire.destroy();
+                resp.destroy();
+                conn.close();
+                switch (wr) {
+                    libAether::v0::alloc::Result<usize, Error>::Success: {
+                        return libAether::v0::alloc::Result<usize, Error>::Success { .val = wr.val };
+                    };
+                    libAether::v0::alloc::Result<usize, Error>::Error: {
+                        return libAether::v0::alloc::Result<usize, Error>::Error { .err = wr.err };
+                    };
+                };
+                return libAether::v0::alloc::Result<usize, Error>::Error { .err = Error::WriteFailed };
+            };
+
+            void close() {
+                using this;
+                this->listener.close();
+            };
+        };
+    };
+};

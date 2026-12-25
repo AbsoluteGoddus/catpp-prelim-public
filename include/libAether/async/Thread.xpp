@@ -1,0 +1,246 @@
+// libAether::async::Thread<F> and thread_create - native OS threads.
+// The thread state lives in a library-allocated ThreadState; Thread only
+// carries an opaque state pointer.
+@static_include: ["../v0.xpp", "Os.xpp"];
+
+pub module libAether {
+    @static_root: true;
+
+    pub module async {
+        pub struct Thread<F: type> {
+            private:
+            void* state;
+            public:
+            // Start the OS thread. The entry runs later on the new thread.
+            void launch() {
+                async_thread_launch(this->state);
+            };
+
+            // Ask the entry to stop at its next checkpoint and wait for it.
+            void pause() {
+                async_thread_pause(this->state);
+            };
+
+            // Clear a pause request and wake the entry.
+            void resume() {
+                async_thread_resume(this->state);
+            };
+
+            // Stop the entry at its next checkpoint (or immediately if not launched).
+            void terminate() {
+                async_thread_terminate(this->state);
+            };
+
+            // Cooperate with other runnable threads.
+            void yield() {
+                SwitchToThread();
+            };
+
+            // Wait until the entry finishes and return its result.
+            // For a void entry the return type is void.
+            fn_result<F> wait() {
+                if fn_is_void<F>() {
+                    async_thread_wait_raw(this->state);
+                    return;
+                } else {
+                    void* r = async_thread_wait_raw(this->state);
+                    fn_result<F>* rp = (fn_result<F>*)r;
+                    if rp == null {
+                        rp = (fn_result<F>*)calloc(1, sizeof(fn_result<F>));
+                    };
+                    return *rp;
+                };
+            };
+        };
+
+        pub void async_thread_launch(void* st) {
+            ThreadState* s = (ThreadState*)st;
+            if s == null { async_fail("R1010", "cannot start null thread"); return; };
+            async_lock(s);
+            if s->launched != 0 || s->finished != 0 {
+                async_unlock(s);
+                async_fail("R1010", "thread is already launched or finished");
+                return;
+            };
+            if s->run == null {
+                async_unlock(s);
+                async_fail("R1010", "thread has no entry");
+                return;
+            };
+            s->launched = 1;
+            void* h = CreateThread(null, 0, &async_thread_start, (void*)s, 0, &s->tid);
+            if h == null {
+                s->launched = 0;
+                s->finished = 1;
+                async_unlock(s);
+                async_fail("R1010", "cannot start thread");
+                return;
+            };
+            s->handle = h;
+            async_unlock(s);
+        };
+
+        pub u32 async_thread_start(void* p) {
+            ThreadState* s = (ThreadState*)p;
+            if s == null { return 0; };
+            TlsSetValue(async_tls_slot(), (void*)s);
+            async_lock(s);
+            s->owner_tid = async_self_id();
+            async_unlock(s);
+            async_thread_checkpoint();
+            void* res = null;
+            if s->run != null { res = s->run(s->ctx); };
+            async_lock(s);
+            s->finished = 1;
+            s->paused_ack = 0;
+            s->result = res;
+            async_broadcast(s);
+            async_unlock(s);
+            TlsSetValue(async_tls_slot(), null);
+            return 0;
+        };
+
+        pub void* async_thread_wait_raw(void* st) {
+            ThreadState* s = (ThreadState*)st;
+            if s == null { async_fail("R1010", "cannot join null thread"); return null; };
+            async_lock(s);
+            if async_current_thread() == s {
+                async_unlock(s);
+                async_fail("R1009", "thread cannot join itself");
+                return null;
+            };
+            if s->joined != 0 {
+                async_unlock(s);
+                async_fail("R1008", "thread already joined");
+                return null;
+            };
+            if s->launched == 0 {
+                if s->finished == 0 {
+                    async_unlock(s);
+                    async_fail("R1010", "thread is not launched");
+                    return null;
+                };
+                s->joined = 1;
+                void* r0 = s->result;
+                async_unlock(s);
+                return r0;
+            };
+            while s->finished == 0 {
+                async_wait_cv(s);
+            };
+            s->joined = 1;
+            void* r = s->result;
+            void* h = s->handle;
+            s->handle = null;
+            async_unlock(s);
+            if h != null {
+                WaitForSingleObject(h, 4294967295);
+                CloseHandle(h);
+            };
+            return r;
+        };
+
+        pub void async_thread_pause(void* st) {
+            ThreadState* s = (ThreadState*)st;
+            if s == null { return; };
+            async_lock(s);
+            if s->finished != 0 { async_unlock(s); return; };
+            s->paused = 1;
+            if s->launched != 0 && async_current_thread() != s {
+                while s->finished == 0 && s->paused_ack == 0 {
+                    async_wait_cv(s);
+                };
+            };
+            async_unlock(s);
+        };
+
+        pub void async_thread_resume(void* st) {
+            ThreadState* s = (ThreadState*)st;
+            if s == null { return; };
+            async_lock(s);
+            s->paused = 0;
+            async_broadcast(s);
+            async_unlock(s);
+        };
+
+        pub void async_thread_terminate(void* st) {
+            ThreadState* s = (ThreadState*)st;
+            if s == null { return; };
+            async_lock(s);
+            if s->finished != 0 { async_unlock(s); return; };
+            s->terminate_req = 1;
+            s->paused = 0;
+            async_broadcast(s);
+            if s->launched == 0 {
+                s->finished = 1;
+                s->aborted = 1;
+                async_unlock(s);
+                return;
+            };
+            if async_current_thread() != s {
+                while s->finished == 0 {
+                    async_wait_cv(s);
+                };
+            };
+            async_unlock(s);
+        };
+
+        // Build a Thread<R(Ts...)> bound to a callee and its arguments. The
+        // AetherC backend lowers thread_create calls directly to a context and
+        // trampoline; this body gives the interpreter the same API surface.
+        pub Thread<R(Ts...)> thread_create<R: type, Ts: type[]>(R(Ts...) entry, Ts... args) {
+            Thread<R(Ts...)> t;
+            return t;
+        };
+
+        // Called by generated thread_create code: allocates the library-owned
+        // state and stores the generated trampoline and context.
+        pub void* async_thread_new(void*(void*) run, void* ctx) {
+            ThreadState* s = (ThreadState*)calloc(1, sizeof(ThreadState));
+            if s == null {
+                async_fail("R1010", "cannot allocate thread state");
+                return null;
+            };
+            InitializeSRWLock(&s->lock);
+            InitializeConditionVariable(&s->cond);
+            s->run = run;
+            s->ctx = ctx;
+            return (void*)s;
+        };
+
+        // Called by generated code inside a thread entry.
+        pub void async_thread_checkpoint() {
+            ThreadState* s = async_current_thread();
+            if s == null { return; };
+            async_lock(s);
+            if s->terminate_req != 0 {
+                s->finished = 1;
+                s->aborted = 1;
+                s->paused_ack = 0;
+                async_broadcast(s);
+                async_unlock(s);
+                TlsSetValue(async_tls_slot(), null);
+                ExitThread(0);
+                return;
+            };
+            if s->paused != 0 {
+                s->paused_ack = 1;
+                async_broadcast(s);
+                while s->paused != 0 && s->terminate_req == 0 {
+                    async_wait_cv(s);
+                };
+                s->paused_ack = 0;
+                if s->terminate_req != 0 {
+                    s->finished = 1;
+                    s->aborted = 1;
+                    async_broadcast(s);
+                    async_unlock(s);
+                    TlsSetValue(async_tls_slot(), null);
+                    ExitThread(0);
+                    return;
+                };
+            };
+            async_unlock(s);
+        };
+    };
+};

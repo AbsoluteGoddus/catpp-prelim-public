@@ -1,0 +1,906 @@
+// Catpp v0 interp split: calls.
+pub module interp {
+    @static_root: true;
+
+// ---------------------------------------------------------------- print router
+
+pub void tb_hex(Interp& p, text::TextBuf& out, libAether::v0::alloc::Arena& a, u64 v) {
+    text::tb_str(a, out, "0x");
+    bool started = false;
+    u64 div = 1;
+    for (i32 k = 0; k < 15; k = k + 1) { div = div * 16; };
+    while div > 0 {
+        u64 d = v / div;
+        v = v % div;
+        if d != 0 || started || div == 1 {
+            started = true;
+            if d < 10 { text::tb_putc(a, out, c8(48 + d)); } else { text::tb_putc(a, out, c8(87 + d)); };
+        };
+        div = div / 16;
+    };
+};
+
+pub void tb_f64_prec(Interp& p, text::TextBuf& out, libAether::v0::alloc::Arena& a, f64 x, u32 prec) {
+    f64 v = x;
+    if v < 0.0 {
+        text::tb_putc(a, out, '-');
+        v = 0.0 - v;
+    };
+    u64 whole = u64(v);
+    text::tb_u64(a, out, whole);
+    if prec == 0 { return; };
+    if prec > 9 { prec = 9; };
+    text::tb_putc(a, out, '.');
+    f64 scale = 1.0;
+    u32 pi = 0;
+    while pi < prec { scale = scale * 10.0; pi = pi + 1; };
+    f64 frac = v - f64(whole);
+    f64 scaled = frac * scale + 0.5;
+    u64 digits = u64(scaled);
+    u64 limit = u64(scale);
+    if digits >= limit { digits = limit - 1; };
+    u64 div = limit / 10;
+    while div > 0 {
+        u64 d = digits / div;
+        text::tb_putc(a, out, c8(48 + d));
+        digits = digits % div;
+        div = div / 10;
+    };
+};
+
+pub void tb_f64(Interp& p, text::TextBuf& out, libAether::v0::alloc::Arena& a, f64 x) {
+    tb_f64_prec(p, out, a, x, 6);
+};
+
+pub void route_print(Interp& p, libAether::v0::alloc::Arena& a, Value fmtv, Value* argv, u32 nargs, bool newline, source::Span sp) {
+    if !value_is_str(fmtv) || value_str_data(fmtv) == null {
+        rt(p, a, 10007, sp, "first argument of print must be a format string");
+        return;
+    };
+    // Comptime evaluation: printf output goes to the compiler output, one
+    // `[comptime] ` line per call.
+    if p.ct_mode {
+        if p.rt != null && p.rt->capture != null { text::tb_str(a, *p.rt->capture, "[comptime] "); }
+        else { libAether::v0::io::out("[comptime] "); };
+    };
+    text::TextBuf out;
+    text::tb_init(out);
+    usize i = 0;
+    u32 ai = 1;
+    while i < value_len(fmtv) {
+        u8 ch = u8(value_str_data(fmtv)[i]);
+        if ch == 37 {
+            i = i + 1;
+            if i >= value_len(fmtv) { break; };
+            u8 c = u8(value_str_data(fmtv)[i]);
+            if c == 37 {
+                text::tb_putc(a, out, '%');
+                i = i + 1;
+                continue;
+            };
+            while c == 45 || c == 43 || c == 32 || c == 35 || c == 48 {
+                i = i + 1;
+                if i >= value_len(fmtv) { break; };
+                c = u8(value_str_data(fmtv)[i]);
+            };
+            u32 prec = 6;
+            if c == 46 {
+                i = i + 1;
+                c = u8(value_str_data(fmtv)[i]);
+                prec = 0;
+                while c >= 48 && c <= 57 {
+                    prec = prec * 10 + u32(c - 48);
+                    i = i + 1;
+                    if i >= value_len(fmtv) { break; };
+                    c = u8(value_str_data(fmtv)[i]);
+                };
+            };
+            while c == 108 || c == 122 {
+                i = i + 1;
+                if i >= value_len(fmtv) { break; };
+                c = u8(value_str_data(fmtv)[i]);
+            };
+            i = i + 1;
+            if ai >= nargs {
+                rt(p, a, 10007, sp, "not enough arguments for format string");
+                return;
+            };
+            Value av = argv[ai];
+            ai = ai + 1;
+            if c == 100 || c == 105 {
+                text::tb_i64(a, out, value_i(av));
+            } else if c == 117 {
+                text::tb_u64(a, out, u64(value_i(av)));
+            } else if c == 120 || c == 112 {
+                tb_hex(p, out, a, u64(value_i(av)));
+            } else if c == 115 {
+                if value_is_str(av) && value_str_data(av) != null {
+                    text::tb_append(a, out, value_str_data(av), value_len(av));
+                } else if value_is_ptr(av) {
+                    if value_ptr(av) == null { text::tb_str(a, out, "(null)"); } else { text::tb_str(a, out, "<ptr>"); };
+                } else {
+                    text::tb_i64(a, out, value_i(av));
+                };
+            } else if c == 99 {
+                text::tb_putc(a, out, c8(value_i(av)));
+            } else if c == 102 || c == 103 {
+                tb_f64_prec(p, out, a, as_f64(av), prec);
+            } else {
+                text::tb_putc(a, out, '%');
+                text::tb_putc(a, out, c8(c));
+            };
+            continue;
+        };
+        text::tb_putc(a, out, c8(ch));
+        i = i + 1;
+    };
+    if newline { text::tb_putc(a, out, 10); };
+    if p.ct_mode {
+        if out.len == 0 || u8(out.data[out.len - 1]) != 10 { text::tb_putc(a, out, 10); };
+    };
+    if p.rt != null && p.rt->capture != null {
+        if p.rt->max_output > 0 && u64(p.rt->capture->len) + u64(out.len) > p.rt->max_output {
+            rt(p, a, 10007, sp, "output limit exceeded");
+            return;
+        };
+        text::tb_append(a, *p.rt->capture, out.data, out.len);
+        return;
+    };
+    libAether::v0::io::out_n(out.data, out.len);
+};
+
+Value* host_alloc_zero_cells(Interp& p, libAether::v0::alloc::Arena& a, usize req, source::Span sp) {
+    if req == 0 { req = 1; };
+    interp::Value* cells = libAether::v0::alloc::arena_alloc_type<interp::Value>(a, req);
+    if cells == null { rt(p, a, 10007, sp, "out of memory"); return null; };
+    for (usize ci = 0; ci < req; ci = ci + 1) { cells[ci] = val_int(0); };
+    if !p.push_alloc(a, AllocRec { .ptr = cells, .len = req }) { rt(p, a, 10007, sp, "out of memory"); return null; };
+    return cells;
+};
+
+Value router_extern(Interp& p, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView name, Value* argv, u32 nargs, source::Span sp) {
+    if p.policy_on && !p.policy_extern_c {
+        text::TextBuf mb;
+        text::tb_init(mb);
+        text::tb_str(a, mb, "extern(\"C\") symbol `");
+        text::tb_view_add(a, mb, name);
+        text::tb_str(a, mb, "` is not allowed in this environment; set allow_extern_c to true");
+        rt(p, a, 10021, sp, nul_copy(a, text::tb_view(mb)));
+        return val_void();
+    };
+    if sv_eq(name, "print") || sv_eq(name, "printf") {
+        if nargs < 1 { rt(p, a, 10007, sp, "print needs a format string"); return val_void(); };
+        route_print(p, a, argv[0], argv, nargs, false, sp);
+        return val_int(0);
+    };
+    if sv_eq(name, "puts") {
+        if nargs < 1 { rt(p, a, 10007, sp, "puts needs a string"); return val_void(); };
+        route_print(p, a, argv[0], argv, 1, true, sp);
+        return val_int(0);
+    };
+    if sv_eq(name, "strlen") {
+        if nargs < 1 { return val_int(0); };
+        if value_is_str(argv[0]) { return val_int(i64(value_len(argv[0]))); };
+        return val_int(0);
+    };
+    if sv_eq(name, "abs") {
+        if nargs < 1 { return val_int(0); };
+        i64 v = value_i(argv[0]);
+        if v < 0 { return val_int(0 - v); };
+        return val_int(v);
+    };
+    if sv_eq(name, "malloc") {
+        i64 req = 1;
+        if nargs >= 1 && value_i(argv[0]) > 0 { req = value_i(argv[0]); };
+        interp::Value* cells = host_alloc_zero_cells(p, a, usize(req), sp);
+        if cells == null { return val_void(); };
+        return val_ptr(cells);
+    };
+    if sv_eq(name, "calloc") {
+        i64 req = 1;
+        if nargs >= 2 { req = value_i(argv[0]) * value_i(argv[1]); };
+        if req <= 0 { req = 1; };
+        interp::Value* cells = host_alloc_zero_cells(p, a, usize(req), sp);
+        if cells == null { return val_void(); };
+        return val_ptr(cells);
+    };
+    if sv_eq(name, "realloc") {
+        i64 req = 1;
+        if nargs >= 2 && value_i(argv[1]) > 0 { req = value_i(argv[1]); };
+        interp::Value* old = null;
+        usize old_len = 0;
+        if nargs >= 1 && value_is_ptr(argv[0]) && value_ptr(argv[0]) != null {
+            old = value_ptr(argv[0]);
+            for (usize ai = 0; ai < p.allocs_len; ai = ai + 1) {
+                if p.allocs[ai].ptr == old { old_len = p.allocs[ai].len; break; };
+            };
+        };
+        interp::Value* cells = host_alloc_zero_cells(p, a, usize(req), sp);
+        if cells == null { return val_void(); };
+        if old != null {
+            usize cp = old_len;
+            if cp > usize(req) { cp = usize(req); };
+            for (usize ci = 0; ci < cp; ci = ci + 1) { cells[ci] = old[ci]; };
+        };
+        return val_ptr(cells);
+    };
+    if sv_eq(name, "free") { return val_void(); };
+    if sv_eq(name, "catpp_var_new_table") {
+        return val_int(i64(var_box_new(p, a, 5, val_void())));
+    };
+    if sv_eq(name, "catpp_var_copy_id") {
+        if nargs < 1 { return val_int(0); };
+        u64 oid = u64(value_i(argv[0]));
+        return val_int(i64(var_box_clone(p, a, oid, 0)));
+    };
+    if sv_eq(name, "catpp_var_kind") {
+        if nargs < 1 { return val_int(0); };
+        u64 oid = u64(value_i(argv[0]));
+        VarBox* b = var_box(p, oid);
+        if b == null { return val_int(0); };
+        return val_int(i64(b->kind));
+    };
+    if sv_eq(name, "catpp_var_type_name") {
+        if nargs < 1 { return val_str(sv("empty")); };
+        return val_str(var_box_type_name(p, u64(value_i(argv[0]))));
+    };
+    if sv_eq(name, "catpp_var_text") {
+        if nargs < 1 { return val_str(sv("")); };
+        libAether::v0::str::StrView txt = var_box_text(p, a, u64(value_i(argv[0])));
+        if nargs >= 2 && value_is_ptr(argv[1]) && value_ptr(argv[1]) != null {
+            *value_ptr(argv[1]) = val_int(i64(txt.length));
+        };
+        return val_str(txt);
+    };
+    if sv_eq(name, "catpp_var_eq") {
+        if nargs < 2 { return val_int(0); };
+        let eqv = false;
+        if var_eq_ids(p, a, u64(value_i(argv[0])), u64(value_i(argv[1])), 0) { eqv = true; };
+        if eqv { return val_int(1); };
+        return val_int(0);
+    };
+    if sv_eq(name, "catpp_alloc_zero") {
+        i64 req = 1;
+        if nargs >= 1 && value_i(argv[0]) > 0 { req = value_i(argv[0]); };
+        interp::Value* cells = host_alloc_zero_cells(p, a, usize(req), sp);
+        if cells == null { return val_void(); };
+        return val_ptr(cells);
+    };
+    if sv_eq(name, "catpp_free") { return val_void(); };
+    if sv_eq(name, "catpp_write_file") {
+        if nargs < 3 || !value_is_str(argv[0]) {
+            rt(p, a, 10007, sp, "catpp_write_file expects a path and data");
+            return val_void();
+        };
+        libAether::v0::str::StrView pathv = libAether::v0::str::StrView { .data = value_str_data(argv[0]), .length = value_len(argv[0]) };
+        c8* pathc = nul_copy(a, pathv);
+        if p.policy_on {
+            if !policy_file_allowed(p.policy_patterns, p.policy_patterns_len, a, pathc, false) {
+                text::TextBuf mb;
+                text::tb_init(mb);
+                text::tb_str(a, mb, "file access denied for `");
+                text::tb_view_add(a, mb, pathv);
+                text::tb_str(a, mb, "`; write is not allowed; allow a directory with make_symbol_available<libAether::Sandbox::AllowDirectory<\"./dir/\", _>>()");
+                rt(p, a, 10022, sp, nul_copy(a, text::tb_view(mb)));
+                return val_void();
+            };
+        };
+        usize len = usize(value_i(argv[2]));
+        u8* buf = libAether::v0::alloc::arena_alloc_bytes(a, len + 1, 1);
+        if buf == null { rt(p, a, 10007, sp, "out of memory"); return val_void(); };
+        if value_is_str(argv[1]) {
+            usize slen = usize(value_len(argv[1]));
+            if slen < len { len = slen; };
+            for (usize wi = 0; wi < len; wi = wi + 1) { buf[wi] = u8(value_str_data(argv[1])[wi]); };
+        } else if value_is_ptr(argv[1]) && value_ptr(argv[1]) != null {
+            interp::Value* cells = value_ptr(argv[1]);
+            for (usize wi = 0; wi < len; wi = wi + 1) { buf[wi] = u8(value_i(cells[wi])); };
+        } else {
+            for (usize wi = 0; wi < len; wi = wi + 1) { buf[wi] = 0; };
+        };
+        buf[len] = 0;
+        if !libAether::v0::io::write_file(pathc, buf, len) { return val_int(1); };
+        return val_int(0);
+    };
+    if sv_eq(name, "catpp_read_file") {
+        if nargs < 2 || !value_is_str(argv[0]) {
+            rt(p, a, 10007, sp, "catpp_read_file expects a path and length out-pointer");
+            return val_null();
+        };
+        libAether::v0::str::StrView pathv = libAether::v0::str::StrView { .data = value_str_data(argv[0]), .length = value_len(argv[0]) };
+        c8* pathc = nul_copy(a, pathv);
+        if p.policy_on {
+            if !policy_file_allowed(p.policy_patterns, p.policy_patterns_len, a, pathc, false) {
+                text::TextBuf mb;
+                text::tb_init(mb);
+                text::tb_str(a, mb, "file access denied for `");
+                text::tb_view_add(a, mb, pathv);
+                text::tb_str(a, mb, "`; read is not allowed; allow a directory with make_symbol_available<libAether::Sandbox::AllowDirectory<\"./dir/\", _>>()");
+                rt(p, a, 10022, sp, nul_copy(a, text::tb_view(mb)));
+                return val_null();
+            };
+        };
+        libAether::v0::io::FileText ft = libAether::v0::io::read_file(pathc);
+        if nargs >= 2 && value_is_ptr(argv[1]) && value_ptr(argv[1]) != null {
+            if ft.ok { *value_ptr(argv[1]) = val_int(i64(ft.len)); }
+            else { *value_ptr(argv[1]) = val_int(0); };
+        };
+        if !ft.ok || ft.data == null { return val_null(); };
+        usize flen = usize(ft.len);
+        interp::Value* cells = libAether::v0::alloc::arena_alloc_type<interp::Value>(a, flen + 1);
+        if cells == null { rt(p, a, 10007, sp, "out of memory"); return val_null(); };
+        for (usize fi = 0; fi < flen; fi = fi + 1) { cells[fi] = val_int(i64(u8(ft.data[fi]))); };
+        cells[flen] = val_int(0);
+        return val_ptr(cells);
+    };
+    if sv_eq(name, "memcpy") {
+        if nargs >= 1 { return argv[0]; };
+        return val_void();
+    };
+    rt(p, a, 10006, sp, "unknown extern C function");
+    return val_void();
+};
+
+// ---------------------------------------------------------------- calls
+
+pub u32 count_call_args(Interp& p, u32 start) {
+    u32 n = 0;
+    u32 c = start;
+    while c != 0 {
+        if nkind(p, c) != ast::NodeKind::TypeArg { n = n + 1; };
+        c = sib(p, c);
+    };
+    return n;
+};
+
+pub u32 fill_call_args(Interp& p, u32 start, u32* ids) {
+    u32 n = 0;
+    u32 c = start;
+    while c != 0 {
+        if nkind(p, c) != ast::NodeKind::TypeArg {
+            ids[n] = c;
+            n = n + 1;
+        };
+        c = sib(p, c);
+    };
+    return n;
+};
+
+// Resolves the cells for the reference parameters of `fn_node` in the caller's
+// scope, before any parameter name is bound: `f(a, b)` with parameters
+// `(b, a)` must not let the first binding shadow the caller's second argument.
+interp::Value** ref_param_cells(Interp& p, libAether::v0::alloc::Arena& a, u32 fn_node, u32* argids, u32 nargs, interp::Value* argv) {
+    u32 np = 0;
+    u32 ch = c0(p, fn_node);
+    while ch != 0 {
+        if nkind(p, ch) == ast::NodeKind::Param {
+            ast::AstNode* pn = nd(p, ch);
+            if pn != null && sv_eq(pn->text2, "...") { break; };
+            np = np + 1;
+        };
+        ch = sib(p, ch);
+    };
+    if np == 0 { return null; };
+    interp::Value** cells = libAether::v0::alloc::arena_alloc_ptr_array<interp::Value>(a, usize(np));
+    if cells == null { return null; };
+    u32 q = 0;
+    while q < np { cells[q] = null; q = q + 1; };
+    u32 pi = 0;
+    ch = c0(p, fn_node);
+    while ch != 0 {
+        if nkind(p, ch) == ast::NodeKind::Param {
+            ast::AstNode* pn = nd(p, ch);
+            if pn != null && sv_eq(pn->text2, "...") { break; };
+            if pn != null && type_is_ref(p, pn->text2) && pi < nargs {
+                interp::Value* cell = null;
+                if argids != null { cell = try_lvalue(p, a, argids[pi]); };
+                if cell == null { cell = ref_arg_tmp_cell(p, a, argv[pi]); };
+                cells[pi] = cell;
+            };
+            pi = pi + 1;
+        };
+        ch = sib(p, ch);
+    };
+    return cells;
+};
+
+pub Value call_user(Interp& p, libAether::v0::alloc::Arena& a, interp::FuncEntry* fe, Value* this_cell, u32* argids, u32 nargs, Value* argv, source::Span sp, libAether::v0::str::StrView* targs, usize ntargs) {
+    if fe == null { rt(p, a, 10005, sp, "unknown function"); return val_void(); };
+    libAether::v0::str::StrView saved_qname = p.cur_qname;
+    libAether::v0::str::StrView saved_ret = p.cur_ret;
+    ast::AstNode* fn0 = nd(p, fe->node_id);
+    if fn0 != null { p.cur_ret = fn0->text2; };
+    p.cur_qname = fe->qname;
+    bool saved_priv = p.policy_privileged;
+    u32 saved_traits_ctx = p.policy_traits;
+    if p.policy_skip_entry {
+        p.policy_skip_entry = false;
+    } else if p.policy_on {
+        if !policy_symbol_allowed(p, a, fe, targs, ntargs, sp) { return val_void(); };
+        if !p.policy_privileged { p.policy_privileged = true; };
+    };
+    p.policy_traits = pol_node_traits(p, fe->node_id);
+    if (saved_traits_ctx & 8u32) != 0 { p.policy_traits = p.policy_traits | 13u32; };
+    if p.depth > depth_limit(p) { rt(p, a, 10007, sp, "recursion too deep"); p.cur_qname = saved_qname; p.policy_privileged = saved_priv; p.policy_traits = saved_traits_ctx; return val_void(); };
+    p.depth = p.depth + 1;
+    interp::Value** refcells = ref_param_cells(p, a, fe->node_id, argids, nargs, argv);
+    scope_push(p, a);
+    u32 pi = 0;
+    u32 tp_i = 0;
+    u32 ch = c0(p, fe->node_id);
+    while ch != 0 {
+        ast::AstNode* pn = nd(p, ch);
+        if pn != null {
+            if pn->kind == ast::NodeKind::TypeParam {
+                if process::is_type_array_constraint(pn->text2) {
+                    // Variadic type array: it consumes all remaining type args.
+                    tp_i = u32(ntargs);
+                } else {
+                    // Value parameters (`<N: u32>`) are bound as local constants.
+                    if !sv_eq(pn->text2, "type") && targs != null && usize(tp_i) < ntargs {
+                        i64 pv = parse_i64_text(targs[usize(tp_i)]);
+                        if sv_eq(pn->text2, "bool") { if pv != 0 { pv = 1; } else { pv = 0; }; };
+                        bind_new(p, a, pn->text, val_int(pv));
+                    };
+                    tp_i = tp_i + 1;
+                };
+            } else if pn->kind == ast::NodeKind::Param {
+                if sv_eq(pn->text2, "...") { break; };
+                if type_is_ref(p, pn->text2) {
+                    if pi < nargs {
+                        interp::Value* cell = null;
+                        if refcells != null { cell = refcells[pi]; };
+                        if argids != null { if cell == null { cell = try_lvalue(p, a, argids[pi]); }; };
+                        if cell == null { cell = ref_arg_tmp_cell(p, a, argv[pi]); };
+                        if cell == null {
+                            rt(p, a, 10007, sp, "reference argument must be a variable");
+                            scope_pop(p);
+                            p.depth = p.depth - 1;
+                            p.cur_qname = saved_qname;
+                            p.cur_ret = saved_ret;
+                            p.policy_privileged = saved_priv;
+                            p.policy_traits = saved_traits_ctx;
+                            return val_void();
+                        };
+                        bind_cell(p, a, pn->text, cell);
+                    } else {
+                        rt(p, a, 10007, sp, "too few arguments");
+                        scope_pop(p);
+                        p.depth = p.depth - 1;
+                        p.cur_qname = saved_qname;
+                        p.policy_privileged = saved_priv;
+                        p.policy_traits = saved_traits_ctx;
+                        return val_void();
+                    };
+                } else {
+                    if pi < nargs {
+                        Value av = value_copy(p, a, argv[pi], 0);
+                        if p.policy_on && value_is_str(av) { av = value_trust_str(av); };
+                        if !(p.policy_operator_dot > 0 && sv_eq(fe->name, "operator.") && pi == 0) {
+                            av = coerce_decl(p, a, pn->text2, av);
+                        };
+                        bind_new(p, a, pn->text, av);
+                    } else {
+                        if !fn_is_variadic(p, fe->node_id) {
+                            rt(p, a, 10007, sp, "too few arguments");
+                            scope_pop(p);
+                            p.depth = p.depth - 1;
+                            p.cur_qname = saved_qname;
+                            p.policy_privileged = saved_priv;
+                            p.policy_traits = saved_traits_ctx;
+                            return val_void();
+                        };
+                    };
+                };
+                pi = pi + 1;
+            };
+        };
+        ch = sib(p, ch);
+    };
+    u32 body = 0;
+    ch = c0(p, fe->node_id);
+    while ch != 0 {
+        if nkind(p, ch) == ast::NodeKind::Block { body = ch; };
+        ch = sib(p, ch);
+    };
+    let start_ok = true;
+    u32 cnode = c0(p, body);
+    while cnode != 0 && start_ok {
+        ast::AstNode* cn = nd(p, cnode);
+        if cn != null && cn->kind == ast::NodeKind::Contract {
+            if !interp_contract_parts(p, a, cnode, false, sp) { start_ok = false; };
+        } else if cn != null && cn->kind == ast::NodeKind::Block && cn->flags.is_proof {
+            u32 pc = c0(p, cnode);
+            while pc != 0 && start_ok {
+                ast::AstNode* pcn = nd(p, pc);
+                if pcn != null && pcn->kind == ast::NodeKind::Contract {
+                    if !interp_contract_parts(p, a, pc, false, sp) { start_ok = false; };
+                };
+                pc = sib(p, pc);
+            };
+        };
+        cnode = sib(p, cnode);
+    };
+    if !start_ok {
+        scope_pop(p);
+        p.depth = p.depth - 1;
+        p.cur_qname = saved_qname;
+        p.policy_privileged = saved_priv;
+        p.policy_traits = saved_traits_ctx;
+        return val_void();
+    };
+    interp::Value* saved_this = p.this_cell;
+    p.this_cell = this_cell;
+    Ctl r = ctl_normal();
+    p.try_unwind = false;
+    if body != 0 { r = exec_stmt(p, a, body); };
+    if p.try_unwind { r = ctl_return(p.try_value); p.try_unwind = false; };
+    Value cresult = val_void();
+    if r.kind == CtlKind::Return {
+        cresult = r.ret;
+        ast::AstNode* fnode = nd(p, fe->node_id);
+        if fnode != null && fnode->text2.length > 0 && !sv_eq(fnode->text2, "void") {
+            cresult = coerce_decl(p, a, fnode->text2, cresult);
+        };
+    };
+    let end_ok = !p.failed;
+    if end_ok {
+        let any_end = false;
+        u32 cch = c0(p, body);
+        while cch != 0 {
+            ast::AstNode* cn = nd(p, cch);
+            if cn != null && cn->kind == ast::NodeKind::Contract {
+                if interp_contract_has_part(p, cch, true) { any_end = true; };
+            } else if cn != null && cn->kind == ast::NodeKind::Block && cn->flags.is_proof {
+                u32 pc = c0(p, cch);
+                while pc != 0 {
+                    ast::AstNode* pcn = nd(p, pc);
+                    if pcn != null && pcn->kind == ast::NodeKind::Contract {
+                        if interp_contract_has_part(p, pc, true) { any_end = true; };
+                    };
+                    pc = sib(p, pc);
+                };
+            };
+            cch = sib(p, cch);
+        };
+        if any_end {
+            bind_new(p, a, sv("#res"), cresult);
+            cch = c0(p, body);
+            while cch != 0 && end_ok {
+                ast::AstNode* cn = nd(p, cch);
+                if cn != null && cn->kind == ast::NodeKind::Contract {
+                    if !interp_contract_parts(p, a, cch, true, sp) { end_ok = false; };
+                } else if cn != null && cn->kind == ast::NodeKind::Block && cn->flags.is_proof {
+                    u32 pc = c0(p, cch);
+                    while pc != 0 && end_ok {
+                        ast::AstNode* pcn = nd(p, pc);
+                        if pcn != null && pcn->kind == ast::NodeKind::Contract {
+                            if !interp_contract_parts(p, a, pc, true, sp) { end_ok = false; };
+                        };
+                        pc = sib(p, pc);
+                    };
+                };
+                cch = sib(p, cch);
+            };
+        };
+    };
+    p.this_cell = saved_this;
+    scope_pop(p);
+    p.depth = p.depth - 1;
+    p.cur_qname = saved_qname;
+    p.cur_ret = saved_ret;
+    p.policy_privileged = saved_priv;
+    p.policy_traits = saved_traits_ctx;
+    if !end_ok || p.failed { return val_void(); };
+    if r.kind == CtlKind::Return { return cresult; };
+    return val_void();
+};
+
+// ---------------------------------------------------------------- lambdas
+
+pub Value eval_lambda(Interp& p, libAether::v0::alloc::Arena& a, u32 id) {
+    ast::AstNode* ln = nd(p, id);
+    if ln == null { return val_void(); };
+    u32 ncap = 0;
+    u32 ch = c0(p, id);
+    while ch != 0 {
+        ast::AstNode* c = nd(p, ch);
+        if c == null || c->kind != ast::NodeKind::Capture { break; };
+        ncap = ncap + 1;
+        ch = sib(p, ch);
+    };
+    if ncap == 0 { return val_fn(i64(id)); };
+    interp::Value* caps = libAether::v0::alloc::arena_alloc_type<interp::Value>(a, usize(ncap));
+    if caps == null { rt(p, a, 10007, ln->span, "out of memory"); return val_void(); };
+    u32 k = 0;
+    ch = c0(p, id);
+    while ch != 0 {
+        ast::AstNode* c = nd(p, ch);
+        if c == null || c->kind != ast::NodeKind::Capture { break; };
+        interp::Value* cell = lookup(p, c->text);
+        if cell == null { cell = this_field_cell(p, a, c->text); };
+        if cell == null {
+            rt(p, a, 10007, c->span, "lambda captures an unknown name");
+            return val_void();
+        };
+        if c->payload == 1 {
+            if p.policy_on {
+                pol_ptr_deny(p, a, c->span, "closure capture &");
+                return val_void();
+            };
+            caps[usize(k)] = val_ptr(cell);
+        } else {
+            caps[usize(k)] = value_copy(p, a, *cell, 0);
+        };
+        k = k + 1;
+        ch = sib(p, ch);
+    };
+    return val_closure(id, caps, usize(ncap));
+};
+
+pub Value call_lambda(Interp& p, libAether::v0::alloc::Arena& a, u32 lambda_id, interp::Value* caps, usize ncap, u32* argids, u32 nargs, Value* argv, source::Span sp) {
+    ast::AstNode* ln = nd(p, lambda_id);
+    if ln == null { rt(p, a, 10005, sp, "unknown lambda"); return val_void(); };
+    if p.depth > depth_limit(p) { rt(p, a, 10007, sp, "recursion too deep"); return val_void(); };
+    p.depth = p.depth + 1;
+    interp::Value** refcells = ref_param_cells(p, a, lambda_id, argids, nargs, argv);
+    scope_push(p, a);
+    u32 k = 0;
+    u32 ch = c0(p, lambda_id);
+    while ch != 0 {
+        ast::AstNode* c = nd(p, ch);
+        if c == null || c->kind != ast::NodeKind::Capture { break; };
+        if usize(k) < ncap {
+            if c->payload == 1 {
+                if value_is_ptr(caps[usize(k)]) && value_ptr(caps[usize(k)]) != null {
+                    bind_cell(p, a, c->text, value_ptr(caps[usize(k)]));
+                } else {
+                    bind_new(p, a, c->text, caps[usize(k)]);
+                };
+            } else {
+                bind_cell(p, a, c->text, &caps[usize(k)]);
+            };
+        };
+        k = k + 1;
+        ch = sib(p, ch);
+    };
+    u32 pi = 0;
+    ch = c0(p, lambda_id);
+    while ch != 0 {
+        ast::AstNode* pn = nd(p, ch);
+        if pn != null && pn->kind == ast::NodeKind::Param {
+            if sv_eq(pn->text2, "...") { break; };
+            if type_is_ref(p, pn->text2) {
+                if pi < nargs {
+                    interp::Value* cell = null;
+                    if refcells != null { cell = refcells[pi]; };
+                    if argids != null { if cell == null { cell = try_lvalue(p, a, argids[pi]); }; };
+                    if cell == null { cell = ref_arg_tmp_cell(p, a, argv[pi]); };
+                    if cell == null {
+                        rt(p, a, 10007, sp, "reference argument must be a variable");
+                        scope_pop(p);
+                        p.depth = p.depth - 1;
+                        return val_void();
+                    };
+                    bind_cell(p, a, pn->text, cell);
+                } else {
+                    rt(p, a, 10007, sp, "too few arguments");
+                    scope_pop(p);
+                    p.depth = p.depth - 1;
+                    return val_void();
+                };
+            } else {
+                if pi < nargs {
+                    Value av = coerce_decl(p, a, pn->text2, value_copy(p, a, argv[pi], 0));
+                    if p.failed { scope_pop(p); p.depth = p.depth - 1; return val_void(); };
+                    bind_new(p, a, pn->text, av);
+                } else {
+                    rt(p, a, 10007, sp, "too few arguments");
+                    scope_pop(p);
+                    p.depth = p.depth - 1;
+                    return val_void();
+                };
+            };
+            pi = pi + 1;
+        };
+        ch = sib(p, ch);
+    };
+    u32 body = 0;
+    ch = c0(p, lambda_id);
+    while ch != 0 {
+        if nkind(p, ch) == ast::NodeKind::Block { body = ch; };
+        ch = sib(p, ch);
+    };
+    interp::Value* saved_this = p.this_cell;
+    p.this_cell = null;
+    Ctl r = ctl_normal();
+    if body != 0 { r = exec_stmt(p, a, body); };
+    p.this_cell = saved_this;
+    scope_pop(p);
+    p.depth = p.depth - 1;
+    if r.kind == CtlKind::Return { return r.ret; };
+    return val_void();
+};
+
+// ---------------------------------------------------------------- expressions
+
+pub libAether::v0::str::StrView interp_type_name_by_node(Interp& p, u32 tid) {
+    if tid == 0 { return sve(); };
+    for (usize i = 0; i < p.types_len; i = i + 1) {
+        if p.types[i].node_id == tid { return p.types[i].name; };
+    };
+    return sve();
+};
+
+pub Value eval_atomic_method(Interp& p, libAether::v0::alloc::Arena& a, Value* cell, libAether::v0::str::StrView tname, libAether::v0::str::StrView mname, Value* vals, u32 nargs, source::Span sp) {
+    if p.ct_mode { rt(p, a, 4005, sp, "thread work is not allowed at compile time"); return val_void(); };
+    let is32 = sv_eq(tname, "AtomicI32");
+    interp::AtomicRec* r = null;
+    if value_handle(*cell) != null {
+        interp::AtomicRec* cand = value_handle(*cell);
+        if cand->magic == 1096043843 { r = cand; };
+    };
+    if r == null {
+        r = libAether::v0::alloc::arena_alloc_type<interp::AtomicRec>(a, 1);
+        if r == null { rt(p, a, 10007, sp, "out of memory"); return val_void(); };
+        r->magic = 1096043843;
+        r->val = 0;
+        value_set_handle(cell, (void*)r);
+    };
+    if sv_eq(mname, "load") { return val_int(r->val); };
+    if sv_eq(mname, "store") {
+        if nargs < 1 { rt(p, a, 10007, sp, "atomic store needs a value"); return val_void(); };
+        i64 nv = value_i(vals[0]);
+        if is32 { nv = i64(i32(nv)); };
+        r->val = nv;
+        return val_void();
+    };
+    if sv_eq(mname, "add") {
+        if nargs < 1 { rt(p, a, 10007, sp, "atomic add needs a value"); return val_void(); };
+        i64 nv = r->val + value_i(vals[0]);
+        if is32 { nv = i64(i32(nv)); };
+        r->val = nv;
+        return val_int(nv);
+    };
+    rt(p, a, 10005, sp, "unknown atomic method");
+    return val_void();
+};
+
+pub bool interp_is_thread_create_name(Interp& p, libAether::v0::str::StrView name) {
+    libAether::v0::str::StrView n = sv_trim(name);
+    if libAether::v0::str::starts_with(n, sv("libAether::async::thread_create")) { return true; };
+    if sv_eq(n, "thread_create") {
+        for (usize i = 0; i < p.funcs_len; i = i + 1) {
+            if libAether::v0::str::starts_with(sv_trim(p.funcs[i].qname), sv("libAether::async::thread_create")) { return true; };
+        };
+    };
+    return false;
+};
+
+pub Value eval_thread_create(Interp& p, libAether::v0::alloc::Arena& a, Value* vals, u32 nargs, source::Span sp) {
+    if p.ct_mode { rt(p, a, 4005, sp, "thread work is not allowed at compile time"); return val_void(); };
+    if nargs < 1 { rt(p, a, 10007, sp, "thread_create needs an entry function"); return val_void(); };
+    Value ev = vals[0];
+    if value_is_closure(ev) {
+        rt(p, a, 3004, sp, "capturing lambda cannot be used as a thread entry; use a captureless lambda");
+        return val_void();
+    };
+    if !value_is_fn(ev) || value_i(ev) == 0 || value_handle(ev) != null {
+        rt(p, a, 10007, sp, "thread entry must be a plain function or captureless lambda");
+        return val_void();
+    };
+    u32 entry_id = u32(value_i(ev));
+    ast::AstNode* en = nd(p, entry_id);
+    if en == null { rt(p, a, 10007, sp, "unknown thread entry"); return val_void(); };
+    if en->kind != ast::NodeKind::Lambda {
+        interp::FuncEntry* fe = find_func_by_node(p, entry_id);
+        if fe == null || fe->is_extern != 0 {
+            rt(p, a, 10007, sp, "thread entry must be a Catpp function");
+            return val_void();
+        };
+    };
+    interp::ThreadRec* tr = libAether::v0::alloc::arena_alloc_type<interp::ThreadRec>(a, 1);
+    if tr == null { rt(p, a, 10007, sp, "out of memory"); return val_void(); };
+    tr->magic = 1129395284;
+    tr->entry_id = entry_id;
+    tr->nargs = nargs - 1;
+    tr->args = null;
+    if tr->nargs > 0 {
+        tr->args = libAether::v0::alloc::arena_alloc_type<interp::Value>(a, usize(tr->nargs));
+        if tr->args == null { rt(p, a, 10007, sp, "out of memory"); return val_void(); };
+        for (u32 k = 0; k < tr->nargs; k = k + 1) {
+            tr->args[usize(k)] = value_copy(p, a, vals[usize(k + 1)], 0);
+        };
+    };
+    tr->launched = 0;
+    tr->finished = 0;
+    tr->joined = 0;
+    tr->paused = 0;
+    tr->aborted = 0;
+    tr->result = val_void();
+    return Value::Struct { .struct_obj = 0, .struct_type = 0, .struct_handle = (void*)tr };
+};
+
+pub Value eval_thread_wait(Interp& p, libAether::v0::alloc::Arena& a, interp::ThreadRec* tr, source::Span sp) {
+    if p.current_thread == (void*)tr {
+        rt(p, a, 10009, sp, "thread cannot join itself");
+        return val_void();
+    };
+    if tr->joined {
+        rt(p, a, 10008, sp, "thread already joined");
+        return val_void();
+    };
+    if !tr->launched {
+        if !tr->finished {
+            rt(p, a, 10010, sp, "thread is not launched");
+            return val_void();
+        };
+        tr->joined = 1;
+        return value_copy(p, a, tr->result, 0);
+    };
+    if !tr->finished {
+        void* saved = p.current_thread;
+        p.current_thread = (void*)tr;
+        Value r = val_void();
+        ast::AstNode* en = nd(p, tr->entry_id);
+        if en == null {
+            p.current_thread = saved;
+            rt(p, a, 10010, sp, "unknown thread entry");
+            return val_void();
+        };
+        if en->kind == ast::NodeKind::Lambda {
+            r = call_lambda(p, a, tr->entry_id, null, 0, null, tr->nargs, tr->args, sp);
+        } else {
+            interp::FuncEntry* fe = find_func_by_node(p, tr->entry_id);
+            if fe == null {
+                p.current_thread = saved;
+                rt(p, a, 10010, sp, "unknown thread entry");
+                return val_void();
+            };
+            r = call_user(p, a, fe, null, null, tr->nargs, tr->args, sp, null, 0);
+        };
+        p.current_thread = saved;
+        if p.failed { return val_void(); };
+        tr->result = value_copy(p, a, r, 0);
+        tr->finished = 1;
+    };
+    tr->joined = 1;
+    return value_copy(p, a, tr->result, 0);
+};
+
+pub Value eval_thread_method(Interp& p, libAether::v0::alloc::Arena& a, interp::ThreadRec* tr, libAether::v0::str::StrView mname, source::Span sp) {
+    if p.ct_mode { rt(p, a, 4005, sp, "thread work is not allowed at compile time"); return val_void(); };
+    if sv_eq(mname, "launch") {
+        if tr->launched != 0 || tr->finished != 0 {
+            rt(p, a, 10010, sp, "thread is already launched or finished");
+            return val_void();
+        };
+        tr->launched = 1;
+        return val_void();
+    };
+    if sv_eq(mname, "wait") { return eval_thread_wait(p, a, tr, sp); };
+    if sv_eq(mname, "pause") {
+        if tr->finished != 0 { return val_void(); };
+        tr->paused = 1;
+        return val_void();
+    };
+    if sv_eq(mname, "resume") {
+        tr->paused = 0;
+        return val_void();
+    };
+    if sv_eq(mname, "terminate") {
+        if tr->finished != 0 { return val_void(); };
+        tr->paused = 0;
+        tr->aborted = 1;
+        tr->finished = 1;
+        return val_void();
+    };
+    if sv_eq(mname, "yield") {
+        return val_void();
+    };
+    rt(p, a, 10005, sp, "unknown Thread method");
+    return val_void();
+};
+
+
+};

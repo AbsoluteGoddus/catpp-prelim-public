@@ -1,0 +1,600 @@
+// Catpp v0 shared type-text parser (implicit module `typetext`).
+//
+// Parses type texts with an APEX pattern over token units. The pattern program is
+// compiled once per compilation and cached in the compiler context; parsed
+// facts are cached by raw text as well. APEX handles text-to-type facts only,
+// not diagnostics; callers keep their own error and recovery paths.
+
+pub module typetext {
+    @static_root: true;
+
+pub libAether::v0::str::StrView tt_trim_safe(libAether::v0::str::StrView s) {
+    usize a = 0;
+    usize b = s.length;
+    while a < b {
+        u8 c = u8(s.data[a]);
+        if c == 32 || c == 9 || c == 10 || c == 13 { a = a + 1; } else { break; };
+    };
+    while b > a {
+        u8 c = u8(s.data[b - 1]);
+        if c == 32 || c == 9 || c == 10 || c == 13 { b = b - 1; } else { break; };
+    };
+    return libAether::v0::str::StrView { .data = s.data + a, .length = b - a };
+};
+
+// True when the type text starts with the `safe` attribute.
+pub bool tt_has_safe(libAether::v0::str::StrView s) {
+    libAether::v0::str::StrView t = tt_trim_safe(s);
+    if t.length <= 5 { return false; };
+    if u8(t.data[0]) != 115 || u8(t.data[1]) != 97 || u8(t.data[2]) != 102 || u8(t.data[3]) != 101 { return false; };
+    u8 c = u8(t.data[4]);
+    return c == 32 || c == 9 || c == 10 || c == 13;
+};
+
+// Remove leading `safe` attributes from a type text.
+pub libAether::v0::str::StrView tt_strip_safe(libAether::v0::str::StrView s) {
+    libAether::v0::str::StrView t = tt_trim_safe(s);
+    while tt_has_safe(t) {
+        usize i = 4;
+        while i < t.length {
+            u8 c = u8(t.data[i]);
+            if c == 32 || c == 9 || c == 10 || c == 13 { i = i + 1; } else { break; };
+        };
+        t = tt_trim_safe(libAether::v0::str::slice(t, i, t.length));
+    };
+    return t;
+};
+
+pub libAether::v0::str::StrView tt_add_safe(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView s) {
+    if tt_has_safe(s) { return tt_trim_safe(s); };
+    libAether::v0::str::StrView base = tt_strip_safe(s);
+    text::TextBuf b;
+    text::tb_init(b);
+    text::tb_str(a, b, "safe ");
+    text::tb_view_add(a, b, base);
+    return text::tb_view(b);
+};
+
+pub struct ArgList {
+        public:
+    libAether::v0::str::StrView* items;
+    usize len;
+};
+
+pub struct TypeText {
+        public:
+    bool ok;
+    libAether::v0::str::StrView raw;
+    libAether::v0::str::StrView trimmed;
+    // Raw text before the first `<`, and the old process base (suffix `*`/`&`
+    // stripped, `const ` removed).
+    libAether::v0::str::StrView head;
+    libAether::v0::str::StrView tf_base;
+    libAether::v0::str::StrView core_text;
+    bool is_const;
+    bool is_method;
+    bool is_typeof;
+    libAether::v0::str::StrView typeof_expr;
+    bool is_tuple;
+    libAether::v0::str::StrView tuple_inner;
+    ArgList tuple_args;
+    bool has_generic;
+    libAether::v0::str::StrView generic_text;
+    ArgList generic_args;
+    // Full qualified path before the first generic argument list.
+    libAether::v0::str::StrView path;
+    // Last `::` segment of `path`.
+    libAether::v0::str::StrView name;
+    bool is_ptr;
+    bool is_ref;
+    bool is_double_amp;
+    u32 ptr_count;
+    u32 ref_count;
+    bool has_array;
+    u32 array_count;
+    usize array_suffix_count;
+    bool has_array_index;
+    libAether::v0::str::StrView array_index;
+    bool has_pack;
+    bool is_callable;
+    bool has_parens;
+    bool is_method_type;
+    bool is_fnptr;
+    libAether::v0::str::StrView call_head;
+    bool call_unbound;
+    libAether::v0::str::StrView call_target;
+    libAether::v0::str::StrView call_ret;
+    libAether::v0::str::StrView call_inner;
+    ArgList call_params;
+};
+
+pub struct Entry {
+        public:
+    libAether::v0::str::StrView key;
+    TypeText val;
+};
+
+pub class Pattern {
+        public:
+    bool ready;
+    bool ok;
+    u32 compiles;
+    u32 hits;
+    u32 misses;
+    libAether::v0::apex::ApexContext ctx;
+    libAether::v0::apex::ApexProgram program;
+    Entry* entries;
+    usize entries_len;
+    usize entries_cap;
+    usize* buckets;
+    usize buckets_cap;
+    u64 entry_type;
+
+    void init() {
+        using this;
+        ready = false;
+        ok = false;
+        compiles = 0;
+        hits = 0;
+        misses = 0;
+        entries = null;
+        entries_len = 0;
+        entries_cap = 0;
+        buckets = null;
+        buckets_cap = 0;
+        entry_type = 0;
+    };
+    void ensure(libAether::v0::alloc::Arena& a) {
+        using this;
+        if ready { return; };
+        ready = true;
+        ctx = apex_host::host_ctx(a);
+        compiles = compiles + 1;
+        libAether::v0::apex::ApexProgram s;
+        if libAether::v0::apex::compile_source(a, ctx, tt_pattern_source(), s) {
+            program = s;
+            ok = s.ok;
+        } else {
+            program = s;
+            ok = false;
+        };
+        if ok {
+            libAether::v0::apex::ApexPath* ep = libAether::v0::apex::find_path_name(program, libAether::v0::str::from_cstr("type"));
+            if ep != null { entry_type = ep->id; } else { ok = false; };
+        };
+    };
+};
+
+libAether::v0::str::StrView tt_empty() {
+    return libAether::v0::str::StrView { .data = "", .length = 0 };
+};
+
+libAether::v0::str::StrView tt_trim(libAether::v0::str::StrView s) {
+    if s.data == null || s.length == 0 { return tt_empty(); };
+    usize a = 0;
+    usize b = usize(s.length);
+    while a < b {
+        u8 c = u8(s.data[a]);
+        if c == 32 || c == 9 || c == 10 || c == 13 { a = a + 1; } else { break; };
+    };
+    while b > a {
+        u8 c = u8(s.data[b - 1]);
+        if c == 32 || c == 9 || c == 10 || c == 13 { b = b - 1; } else { break; };
+    };
+    return libAether::v0::str::slice(s, a, b);
+};
+
+bool tt_tok_eq(libAether::v0::str::StrView t, c8* s) {
+    return text::sv_eq_cstr(t, s);
+};
+
+libAether::v0::str::StrView tt_copy(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView s) {
+    if s.length == 0 { return tt_empty(); };
+    u8* raw = libAether::v0::alloc::arena_alloc_bytes(a, s.length, 1);
+    if raw == null { return tt_empty(); };
+    usize i = 0;
+    while i < s.length { raw[i] = u8(s.data[i]); i = i + 1; };
+    return libAether::v0::str::StrView { .data = (c8*)raw, .length = s.length };
+};
+
+void tt_clear(TypeText& t) {
+    t.ok = false;
+    t.raw = tt_empty();
+    t.trimmed = tt_empty();
+    t.head = tt_empty();
+    t.tf_base = tt_empty();
+    t.core_text = tt_empty();
+    t.is_const = false;
+    t.is_method = false;
+    t.is_typeof = false;
+    t.typeof_expr = tt_empty();
+    t.is_tuple = false;
+    t.tuple_inner = tt_empty();
+    t.tuple_args = ArgList { .items = null, .len = 0 };
+    t.has_generic = false;
+    t.generic_text = tt_empty();
+    t.generic_args = ArgList { .items = null, .len = 0 };
+    t.path = tt_empty();
+    t.name = tt_empty();
+    t.is_ptr = false;
+    t.is_ref = false;
+    t.is_double_amp = false;
+    t.ptr_count = 0;
+    t.ref_count = 0;
+    t.has_array = false;
+    t.array_count = 0;
+    t.array_suffix_count = 0;
+    t.has_array_index = false;
+    t.array_index = tt_empty();
+    t.has_pack = false;
+    t.is_callable = false;
+    t.has_parens = false;
+    t.is_method_type = false;
+    t.is_fnptr = false;
+    t.call_head = tt_empty();
+    t.call_unbound = false;
+    t.call_target = tt_empty();
+    t.call_ret = tt_empty();
+    t.call_inner = tt_empty();
+    t.call_params = ArgList { .items = null, .len = 0 };
+};
+
+libAether::v0::str::StrView tt_pattern_source() {
+    return libAether::v0::str::from_cstr("<$tt_type>: [<!method:tt_method_kw>] [<!const:tt_const_kw>] <!core:tt_core> <!suffixes:tt_suffixes> [<!call:tt_call>];\n<$tt_method_kw>: 'method';\n<$tt_const_kw>: 'const';\n<$tt_core>: <$tt_typeof> | <$tt_tuple> | <$tt_path>;\n<$tt_typeof>: 'typeof' <$tt_paren>;\n<$tt_tuple>: <$tt_paren>;\n<$tt_path>: <$tt_ident> <$tt_path_more>*;\n<$tt_path_more>: <$tt_angle> | '::' <$tt_ident>;\n<$tt_ident>: <!tt_id:ident>;\n<$tt_int>: <!tt_intv:int>;\n<$tt_angle>: '<' <$tt_angle_in>* '>';\n<$tt_angle_in>: <$tt_angle> | <$tt_paren> | <$tt_bracket> | <$tt_brace> | ~'>';\n<$tt_paren>: '(' <$tt_paren_in>* ')';\n<$tt_paren_in>: <$tt_angle> | <$tt_paren> | <$tt_bracket> | <$tt_brace> | ~')';\n<$tt_bracket>: '[' <$tt_bracket_in>* ']';\n<$tt_bracket_in>: <$tt_angle> | <$tt_paren> | <$tt_bracket> | <$tt_brace> | ~']';\n<$tt_brace>: '{' <$tt_brace_in>* '}';\n<$tt_brace_in>: <$tt_angle> | <$tt_paren> | <$tt_bracket> | <$tt_brace> | ~'}';\n<$tt_suffixes>: <$tt_suffix>*;\n<$tt_suffix>: '*' | '&' | '[' ']' | '[' <$tt_int> ']' | '..' ['.'];\n<$tt_call>: <$tt_paren>;\n<@type>: <$tt_type> <!tt_end:eof>;");
+};
+
+u64 tt_hash(libAether::v0::str::StrView s) {
+    u64 h = u64(1469598103934665603);
+    usize i = 0;
+    while i < s.length {
+        h = h ^ u64(u8(s.data[i]));
+        h = h * u64(1099511628211);
+        i = i + 1;
+    };
+    return h;
+};
+
+void tt_rehash(Pattern& g, libAether::v0::alloc::Arena& a, usize new_cap) {
+    usize* b = libAether::v0::alloc::arena_alloc_type<usize>(a, new_cap);
+    if b == null { return; };
+    g.buckets = b;
+    g.buckets_cap = new_cap;
+    usize ei = 0;
+    while ei < g.entries_len {
+        u64 h = tt_hash(g.entries[ei].key);
+        usize bi = usize(h & u64(new_cap - 1));
+        while b[bi] != 0 { bi = (bi + 1) & (new_cap - 1); };
+        b[bi] = ei + 1;
+        ei = ei + 1;
+    };
+};
+
+bool tt_push_entry(Pattern& g, libAether::v0::alloc::Arena& a, Entry e) {
+    Entry* p = g.entries;
+    usize l = g.entries_len;
+    usize c = g.entries_cap;
+    if !libAether::v0::vec::append<Entry>(a, &p, l, c, e, 8) { return false; };
+    g.entries = p;
+    g.entries_len = l;
+    g.entries_cap = c;
+    if g.buckets_cap == 0 || g.entries_len * 2 >= g.buckets_cap {
+        usize cap = 16;
+        while cap < g.entries_len * 2 { cap = cap * 2; };
+        tt_rehash(g, a, cap);
+    } else {
+        u64 h = tt_hash(e.key);
+        usize bi = usize(h & u64(g.buckets_cap - 1));
+        while g.buckets[bi] != 0 { bi = (bi + 1) & (g.buckets_cap - 1); };
+        g.buckets[bi] = g.entries_len;
+    };
+    return true;
+};
+
+usize tt_unit_byte(libAether::v0::apex::Unit* units, usize n, usize pos, usize text_len) {
+    if pos < n { return usize(units[pos].byte_start); };
+    return text_len;
+};
+
+libAether::v0::str::StrView tt_slice_units(libAether::v0::str::StrView text, libAether::v0::apex::Unit* units, usize n, usize s, usize e) {
+    usize len = usize(text.length);
+    if s >= e {
+        usize at = tt_unit_byte(units, n, s, len);
+        if at > len { at = len; };
+        return libAether::v0::str::slice(text, at, at);
+    };
+    if s >= n || e > n { return tt_empty(); };
+    usize bs = usize(units[s].byte_start);
+    usize be = usize(units[e - 1].byte_end);
+    if bs > len { bs = len; };
+    if be > len { be = len; };
+    if be < bs { be = bs; };
+    return libAether::v0::str::slice(text, bs, be);
+};
+
+bool tt_slot_span(libAether::v0::apex::MatchResult& r, c8* name, usize& s, usize& e) {
+    libAether::v0::apex::SlotValue* v = libAether::v0::apex::result_slot(r, libAether::v0::str::from_cstr(name));
+    if v == null { return false; };
+    s = usize(v->value.start);
+    e = usize(v->value.end);
+    return true;
+};
+
+void tt_split_args(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView text, libAether::v0::apex::Unit* units, usize n, usize start, usize end, ArgList& out) {
+    out.items = null;
+    out.len = 0;
+    if end <= start { return; };
+    usize cap = end - start;
+    libAether::v0::str::StrView* arr = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(a, cap);
+    if arr == null { return; };
+    usize k = 0;
+    usize seg = start;
+    usize adepth = 0;
+    usize pdepth = 0;
+    usize bdepth = 0;
+    usize cdepth = 0;
+    for (usize i = start; i <= end; i = i + 1) {
+        let sep = false;
+        if i == end { sep = true; }
+        else {
+            libAether::v0::str::StrView u = units[i].text;
+            if tt_tok_eq(u, "<") { adepth = adepth + 1; }
+            else if tt_tok_eq(u, ">") { if adepth > 0 { adepth = adepth - 1; }; }
+            else if tt_tok_eq(u, "(") { pdepth = pdepth + 1; }
+            else if tt_tok_eq(u, ")") { if pdepth > 0 { pdepth = pdepth - 1; }; }
+            else if tt_tok_eq(u, "[") { bdepth = bdepth + 1; }
+            else if tt_tok_eq(u, "]") { if bdepth > 0 { bdepth = bdepth - 1; }; }
+            else if tt_tok_eq(u, "{") { cdepth = cdepth + 1; }
+            else if tt_tok_eq(u, "}") { if cdepth > 0 { cdepth = cdepth - 1; }; }
+            else if tt_tok_eq(u, ",") && adepth == 0 && pdepth == 0 && bdepth == 0 && cdepth == 0 { sep = true; };
+        };
+        if sep {
+            libAether::v0::str::StrView part = tt_trim(tt_slice_units(text, units, n, seg, i));
+            if part.length > 0 || k < cap { arr[k] = part; k = k + 1; };
+            seg = i + 1;
+        };
+    };
+    out.items = arr;
+    out.len = k;
+};
+
+libAether::v0::str::StrView tt_last_segment(libAether::v0::str::StrView s) {
+    usize last = 0;
+    let found = false;
+    usize i = 0;
+    while i + 1 < s.length {
+        if u8(s.data[i]) == 58 && u8(s.data[i + 1]) == 58 {
+            last = i + 2;
+            found = true;
+            i = i + 2;
+        } else {
+            i = i + 1;
+        };
+    };
+    if !found { return s; };
+    return libAether::v0::str::slice(s, last, s.length);
+};
+
+void tt_split_method_head(libAether::v0::str::StrView head, TypeText& t) {
+    t.call_target = tt_empty();
+    t.call_ret = head;
+    t.call_unbound = false;
+    i32 cut = -1;
+    i32 adepth = 0;
+    usize i = 0;
+    while i + 1 < head.length {
+        u8 c = u8(head.data[i]);
+        if c == 60 { adepth = adepth + 1; }
+        else if c == 62 { if adepth > 0 { adepth = adepth - 1; }; }
+        else if c == 58 && u8(head.data[i + 1]) == 58 && adepth == 0 {
+            cut = i32(i);
+            i = i + 1;
+        };
+        i = i + 1;
+    };
+    if cut >= 0 {
+        t.call_unbound = true;
+        t.call_target = tt_trim(libAether::v0::str::slice(head, 0, usize(cut)));
+        t.call_ret = tt_trim(libAether::v0::str::slice(head, usize(cut) + 2, head.length));
+    };
+};
+
+bool tt_parse_uncached(Pattern& g, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView key, TypeText& out) {
+    tt_clear(out);
+    out.raw = key;
+    out.trimmed = tt_trim(key);
+    source::SourceManager sm;
+    source::sm_init(sm);
+    diag::DiagList dl;
+    diag::dl_init(dl);
+    u32 fid = source::sm_add_file(sm, a, "<typetext>", key);
+    token::TokenList toks = lexer::lex_file(sm, a, fid, dl);
+    libAether::v0::apex::Unit* units = null;
+    usize n = apex_host::build_token_units(a, toks, &units);
+    if n == 0 || units == null { return false; };
+    libAether::v0::apex::MatchResult r = libAether::v0::apex::match_units_path(a, g.ctx, g.program, g.entry_type, units, n);
+    if !r.found_path || !r.finished || r.end != n { return false; };
+    usize cs = 0;
+    usize ce = 0;
+    if !tt_slot_span(r, "core", cs, ce) || ce <= cs { return false; };
+    usize ms = 0;
+    usize me = 0;
+    out.is_method = tt_slot_span(r, "method", ms, me);
+    out.is_const = tt_slot_span(r, "const", ms, me);
+    libAether::v0::str::StrView core = tt_slice_units(key, units, n, cs, ce);
+    out.core_text = tt_trim(core);
+    if tt_tok_eq(units[cs].text, "typeof") && ce > cs + 1 && tt_tok_eq(units[cs + 1].text, "(") {
+        out.is_typeof = true;
+        out.path = units[cs].text;
+        out.name = units[cs].text;
+        if ce > cs + 2 { out.typeof_expr = tt_trim(tt_slice_units(key, units, n, cs + 2, ce - 1)); };
+    } else if tt_tok_eq(units[cs].text, "(") {
+        out.is_tuple = true;
+        if ce > cs + 2 { out.tuple_inner = tt_trim(tt_slice_units(key, units, n, cs + 1, ce - 1)); };
+        tt_split_args(a, key, units, n, cs + 1, ce - 1, out.tuple_args);
+    } else {
+        usize lt = ce;
+        usize i = cs;
+        while i < ce {
+            if tt_tok_eq(units[i].text, "<") { lt = i; break; };
+            i = i + 1;
+        };
+        out.path = tt_trim(tt_slice_units(key, units, n, cs, lt));
+        out.name = tt_last_segment(out.path);
+        if lt < ce {
+            usize depth = 0;
+            usize pdepth = 0;
+            usize gt = ce;
+            i = lt;
+            while i < ce {
+                libAether::v0::str::StrView u = units[i].text;
+                if tt_tok_eq(u, "<") { depth = depth + 1; }
+                else if tt_tok_eq(u, ">") && pdepth == 0 {
+                    if depth > 0 { depth = depth - 1; };
+                    if depth == 0 { gt = i; break; };
+                }
+                else if tt_tok_eq(u, "(") { pdepth = pdepth + 1; }
+                else if tt_tok_eq(u, ")") { if pdepth > 0 { pdepth = pdepth - 1; }; };
+                i = i + 1;
+            };
+            if gt < ce {
+                out.has_generic = true;
+                if gt > lt + 1 { out.generic_text = tt_trim(tt_slice_units(key, units, n, lt + 1, gt)); };
+                tt_split_args(a, key, units, n, lt + 1, gt, out.generic_args);
+            };
+        };
+    };
+    usize ss = ce;
+    usize se = ce;
+    if !tt_slot_span(r, "suffixes", ss, se) { ss = ce; se = ce; };
+    u32 last_kind = 0;
+    usize i = ss;
+    while i < se {
+        libAether::v0::str::StrView u = units[i].text;
+        if tt_tok_eq(u, "*") { out.ptr_count = out.ptr_count + 1; last_kind = 1; i = i + 1; }
+        else if tt_tok_eq(u, "&") { out.ref_count = out.ref_count + 1; last_kind = 2; i = i + 1; }
+        else if tt_tok_eq(u, "[") {
+            out.array_suffix_count = out.array_suffix_count + 1;
+            if i + 1 < se && tt_tok_eq(units[i + 1].text, "]") {
+                out.has_array = true;
+                out.array_count = out.array_count + 1;
+                last_kind = 3;
+                i = i + 2;
+            } else if i + 2 < se && tt_tok_eq(units[i + 2].text, "]") {
+                out.has_array_index = true;
+                out.array_index = units[i + 1].text;
+                last_kind = 4;
+                i = i + 3;
+            } else {
+                i = i + 1;
+            };
+        } else if tt_tok_eq(u, "..") {
+            out.has_pack = true;
+            last_kind = 5;
+            i = i + 1;
+            if i < se && tt_tok_eq(units[i].text, ".") { i = i + 1; };
+        } else {
+            i = i + 1;
+        };
+    };
+    out.is_ptr = false;
+    out.is_ref = false;
+    if out.trimmed.length > 0 {
+        u8 endc = u8(out.trimmed.data[out.trimmed.length - 1]);
+        if endc == 42 { out.is_ptr = true; }
+        else if endc == 38 { out.is_ref = true; };
+    };
+    if out.trimmed.length >= 2 {
+        if u8(out.trimmed.data[out.trimmed.length - 1]) == 38 && u8(out.trimmed.data[out.trimmed.length - 2]) == 38 {
+            out.is_double_amp = true;
+        };
+    };
+    usize qs = ce;
+    usize qe = ce;
+    if tt_slot_span(r, "call", qs, qe) && qe > qs {
+        out.is_callable = true;
+        out.is_method_type = out.is_method;
+        out.is_fnptr = !out.is_method;
+        out.call_head = tt_trim(tt_slice_units(key, units, n, cs, qs));
+        if qe > qs + 2 { out.call_inner = tt_trim(tt_slice_units(key, units, n, qs + 1, qe - 1)); };
+        tt_split_args(a, key, units, n, qs + 1, qe - 1, out.call_params);
+        tt_split_method_head(out.call_head, out);
+    };
+    usize ui = 0;
+    usize ai = n;
+    while ui < n {
+        libAether::v0::str::StrView ut = units[ui].text;
+        if tt_tok_eq(ut, "(") { out.has_parens = true; };
+        if ai == n && tt_tok_eq(ut, "<") { ai = ui; };
+        ui = ui + 1;
+    };
+    if ai < n { out.head = tt_trim(tt_slice_units(key, units, n, 0, ai)); }
+    else { out.head = out.trimmed; };
+    libAether::v0::str::StrView tb = out.head;
+    while tb.length > 0 {
+        u8 ec = u8(tb.data[tb.length - 1]);
+        if ec == 42 || ec == 38 || ec == 32 { tb.length = tb.length - 1; } else { break; };
+    };
+    tb = tt_trim(tb);
+    if tb.length > 6 && text::sv_starts_with_cstr(tb, "const ") {
+        tb = tt_trim(libAether::v0::str::slice(tb, 6, tb.length));
+    };
+    out.tf_base = tb;
+    out.ok = true;
+    return true;
+};
+
+pub bool parse(Pattern& g, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView text, TypeText& out) {
+    g.ensure(a);
+    if !g.ok {
+        tt_clear(out);
+        out.raw = text;
+        out.trimmed = tt_trim(text);
+        return false;
+    };
+    if g.buckets_cap > 0 {
+        usize bi = usize(tt_hash(text) & u64(g.buckets_cap - 1));
+        while true {
+            usize slot = g.buckets[bi];
+            if slot == 0 { break; };
+            Entry* en = &g.entries[slot - 1];
+            if libAether::v0::str::eq(en->key, text) {
+                g.hits = g.hits + 1;
+                out = en->val;
+                return out.ok;
+            };
+            bi = (bi + 1) & (g.buckets_cap - 1);
+        };
+    } else {
+        usize i = 0;
+        while i < g.entries_len {
+            if libAether::v0::str::eq(g.entries[i].key, text) {
+                g.hits = g.hits + 1;
+                out = g.entries[i].val;
+                return out.ok;
+            };
+            i = i + 1;
+        };
+    };
+    g.misses = g.misses + 1;
+    libAether::v0::str::StrView copy = tt_copy(a, text);
+    TypeText val;
+    bool ok = tt_parse_uncached(g, a, copy, val);
+    Entry e = Entry { .key = copy, .val = val };
+    tt_push_entry(g, a, e);
+    out = val;
+    return ok;
+};
+
+// True for a variadic type-array constraint such as `type[]` or `types[]`.
+pub bool is_variadic_constraint(TypeText& t) {
+    if !t.ok { return false; };
+    libAether::v0::str::StrView s = t.trimmed;
+    if s.length < 3 { return false; };
+    if u8(s.data[s.length - 1]) != 93 || u8(s.data[s.length - 2]) != 91 { return false; };
+    libAether::v0::str::StrView base = tt_trim(libAether::v0::str::slice(s, 0, s.length - 2));
+    if text::sv_eq_cstr(base, "type") { return true; };
+    if text::sv_eq_cstr(base, "types") { return true; };
+    return false;
+};
+
+};

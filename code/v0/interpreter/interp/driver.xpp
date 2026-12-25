@@ -1,0 +1,420 @@
+// Catpp v0 interp split: driver.
+pub module interp {
+    @static_root: true;
+
+// ---------------------------------------------------------------- globals and entry
+
+// Runs the program from `main` in the root module of `unit` (single file).
+// Runs the shared processing pass first (same as the CLI).
+pub i64 run(ast::AstUnit& unit, source::SourceManager& sm, libAether::v0::alloc::Arena& a, i32 argc, c8** argv, diag::DiagList& diags) {
+    ast::AstUnit* one = libAether::v0::alloc::arena_alloc_type<ast::AstUnit>(a, 1);
+    if one == null { return 1; };
+    *one = unit;
+    usize before = diags.len;
+    process::Program prog = process::analyze(one, 1, sm, a, diags, false);
+    let had_error = false;
+    for (usize di = before; di < diags.len; di = di + 1) {
+        if diags.items[di].severity == u8(1) { had_error = true; };
+    };
+    if had_error { return 1; };
+    return run_with_program(prog, one, 1, sm, a, argc, argv, diags);
+};
+
+// Runs the program from the shared `Program` result over `count` merged units
+// (main file first). The tables come from Program; monomorphization is in
+// process.xpp. Returns the exit status.
+pub i64 run_with_program(process::Program& prog, ast::AstUnit* units, usize count, source::SourceManager& sm, libAether::v0::alloc::Arena& a, i32 argc, c8** argv, diag::DiagList& diags) {
+    return run_with_program_rt(prog, units, count, sm, a, argc, argv, diags, null);
+};
+
+pub i64 run_with_program_rt(process::Program& prog, ast::AstUnit* units, usize count, source::SourceManager& sm, libAether::v0::alloc::Arena& a, i32 argc, c8** argv, diag::DiagList& diags, Runtime* rto) {
+    // typeof type texts and the comptime pass (comptime values, macro
+    // expansion) run before the merged copy is built.
+    process::resolve_typeof(prog, units, count, sm, a, diags);
+    comptime_pass_rt(prog, units, count, sm, a, diags, rto);
+    ast::AstUnit merged = merge_units(units, count, a);
+    Interp p;
+    p.unit = &merged;
+    p.sm = &sm;
+    p.diags = &diags;
+    p.funcs = null;
+    p.funcs_len = 0;
+    p.funcs_cap = 0;
+    p.types = null;
+    p.types_len = 0;
+    p.types_cap = 0;
+    p.objs = null;
+    p.objs_len = 0;
+    p.objs_cap = 0;
+            p.vboxes = null;
+        p.vboxes_len = 0;
+        p.vboxes_cap = 0;
+        p.allocs = null;
+        p.allocs_len = 0;
+        p.allocs_cap = 0;
+    p.scopes = null;
+    p.scopes_len = 0;
+    p.scopes_cap = 0;
+    p.this_cell = null;
+    p.cur_qname = sve();
+    p.failed = false;
+    p.error_code = 0;
+    p.depth = 0;
+    p.exts = null;
+    p.exts_len = 0;
+    p.exts_cap = 0;
+    process::mono_init(p.mono);
+    p.prog = &prog;
+    p.arena = &a;
+    p.unit_bases = null;
+    p.unit_count = 0;
+    p.ambiguous = false;
+    p.usings = null;
+    p.usings_len = 0;
+    p.usings_cap = 0;
+    p.last_exec_error = sve();
+    p.last_exec_code = 0;
+    p.emit_spans = null;
+    p.emit_span_len = 0;
+    p.emit_span_cap = 0;
+    p.emits = null;
+    p.emits_len = 0;
+    p.emits_cap = 0;
+    p.gen_decl_emitted = false;
+    p.cur_node = 0;
+    p.overflow_cb_node = 0;
+    p.app_mid = null;
+    p.app_local = null;
+    p.app_unit = null;
+    p.app_count = null;
+    p.app_len = 0;
+    p.app_cap = 0;
+    p.ct_mode = false;
+    p.current_thread = null;
+    p.ct_in_macro = false;
+    p.ct_macro_span = source::span_make(0, 0, 0);
+    p.ct_macro_name = sve();
+    p.ct_call_span = source::span_make(0, 0, 0);
+    p.ct_call_disp = source::span_make(0, 0, 0);
+    p.ct_parent_frame = 0;
+    p.trait_active = false;
+    p.trait_target = 0;
+    p.trait_app = source::span_make(0, 0, 0);
+    p.trait_def = source::span_make(0, 0, 0);
+    p.trait_name = sve();
+    p.trait_clear = false;
+    p.trait_reject = false;
+    p.trait_reject_msg = sve();
+    p.trait_arg_vals = null;
+    p.trait_arg_vals_len = 0;
+    p.trait_arg_read_err = false;
+    p.trait_arg_read_msg = sve();
+    p.ct_apex_failed = false;
+    p.ct_apex_code = 0;
+    p.ct_apex_line = 0;
+    p.ct_apex_col = 0;
+    p.ct_apex_call = source::span_make(0, 0, 0);
+    p.ct_apex_msg = sve();
+    p.apex = null;
+    p.ref_capture = false;
+    p.ref_capture_depth = 0;
+    p.ref_captured = null;
+    p.rt = rto;
+    policy_bind(p, rto);
+    if merged.len == 0 {
+        rt(p, a, 10005, source::span_make(0, 0, 0), "empty program");
+        return 1;
+    };
+    scope_push(p, a);
+    register_program(p, a, prog, units, count);
+    ensure_exec_result_type(p, a);
+    ensure_apex_match_type(p, a);
+    ensure_apex_slot_type(p, a);
+    ensure_pattern_type(p, a);
+    ensure_apex_result_type(p, a);
+    ensure_apex_cache_stats_type(p, a);
+    init_globals_prog(p, a, prog);
+    if p.failed { return 1; };
+    // Entry point: `main` in the root module (first function named main).
+    interp::FuncEntry* entry = null;
+    for (usize i = 0; i < prog.len; i = i + 1) {
+        process::ProcSym s = prog.syms[i];
+        if s.kind == process::ProcKind::PKFunction && s.owner == 0 && s.section == process::ProcSection::PSPlain && sv_eq(s.name, "main") {
+            u32 mn = merged_node(p, s.unit, s.node);
+            entry = find_func_by_node(p, mn);
+            break;
+        };
+    };
+    if entry == null {
+        rt(p, a, 10005, source::span_make(0, 0, 0), "no `main` function");
+        return 1;
+    };
+    u32 nargs = fixed_param_count(p, entry->node_id);
+    u32* argids = null;
+    interp::Value* vals = null;
+    if nargs > 0 {
+        argids = libAether::v0::alloc::arena_alloc_type<u32>(a, usize(nargs));
+        vals = libAether::v0::alloc::arena_alloc_type<interp::Value>(a, usize(nargs));
+        if argids == null || vals == null { rt(p, a, 10007, source::span_make(0, 0, 0), "out of memory"); return 1; };
+        let str_args = false;
+        if nargs == 1 && p.prog != null {
+            str_args = process::main_param_is_str_array(*p.prog, a, param_type_at(p, entry->node_id, 0));
+        };
+        if nargs == 1 && str_args {
+            vals[0] = make_argv(a, argc, argv);
+        } else {
+            vals[0] = val_int(i64(argc));
+            if nargs > 1 { vals[1] = make_argv(a, argc, argv); };
+        };
+    };
+    p.policy_skip_entry = true;
+    Value r = call_user(p, a, entry, null, argids, nargs, vals, source::span_make(0, 0, 0), null, 0);
+    if p.failed { return 1; };
+    if value_is_int(r) { return value_i(r); };
+    return 0;
+};
+
+// Builds the `argv` value for `main`: an array of strings with argv[0] = the
+// program name, then the arguments after `--`, then a null entry.
+pub interp::Value make_argv(libAether::v0::alloc::Arena& a, i32 argc, c8** argv) {
+    if argc <= 0 { return val_array(null, 0); };
+    interp::Value* cells = libAether::v0::alloc::arena_alloc_type<interp::Value>(a, usize(argc));
+    if cells == null { return val_array(null, 0); };
+    for (i32 i = 0; i < argc; i = i + 1) {
+        if argv != null && argv[i] != null {
+            cells[usize(i)] = val_str(libAether::v0::str::from_cstr(argv[i]));
+        } else {
+            cells[usize(i)] = val_str(sv(""));
+        };
+    };
+    return val_array(cells, usize(argc));
+};
+
+// Merges several parsed files (the main file first, then included files) into
+// one node table so the interpreter can resolve names across `@static_include`
+// files. A synthetic root module (id 1) holds every file's root module as a
+// child. Node ids are remapped: old id x in file u becomes base + x.
+pub ast::AstUnit merge_units(ast::AstUnit* units, usize count, libAether::v0::alloc::Arena& a) {
+    usize total = 1;
+    for (usize u = 0; u < count; u = u + 1) { total = total + units[u].len; };
+    ast::AstUnit out;
+    out.nodes = libAether::v0::alloc::arena_alloc_type<ast::AstNode>(a, total);
+    out.len = 0;
+    out.cap = total;
+    if out.nodes == null { out.len = 0; out.cap = 0; return out; };
+    ast::AstNode root;
+    root.kind = ast::NodeKind::Module;
+    root.span = source::span_make(0, 0, 0);
+    root.parent = 0;
+    root.first_child = 0;
+    root.last_child = 0;
+    root.next_sibling = 0;
+    root.text = sve();
+    root.text2 = sve();
+    root.payload = 0;
+    root.folded = ast::folded_none();
+    root.flags = ast::node_flags_empty();
+    root.gen = 0;
+    root.gen_macro = source::span_make(0, 0, 0);
+    root.gen_emit = source::span_make(0, 0, 0);
+    root.gen_call = source::span_make(0, 0, 0);
+    root.gen_frame = 0;
+    out.nodes[0] = root;
+    out.len = 1;
+    u32 prev_root = 0;
+    for (usize u = 0; u < count; u = u + 1) {
+        ast::AstUnit* src = &units[u];
+        if src->len == 0 { continue; };
+        usize base = out.len;
+        for (usize i = 0; i < src->len; i = i + 1) {
+            ast::AstNode n = src->nodes[i];
+            if n.parent == 0 { n.parent = 1; } else { n.parent = u32(base) + n.parent; };
+            if n.first_child != 0 { n.first_child = u32(base) + n.first_child; };
+            if n.next_sibling != 0 { n.next_sibling = u32(base) + n.next_sibling; };
+            out.nodes[base + i] = n;
+        };
+        out.len = base + src->len;
+        u32 root_id = u32(base) + 1;
+        if prev_root == 0 {
+            out.nodes[0].first_child = root_id;
+        } else {
+            out.nodes[usize(prev_root) - 1].next_sibling = root_id;
+        };
+        prev_root = root_id;
+    };
+    return out;
+};
+
+// Entry point for several files with the shared Program result: the main
+// file's unit first, then the included files in load order.
+pub i64 run_units(process::Program& prog, ast::AstUnit* units, usize count, source::SourceManager& sm, libAether::v0::alloc::Arena& a, i32 argc, c8** argv, diag::DiagList& diags) {
+    return run_with_program(prog, units, count, sm, a, argc, argv, diags);
+};
+
+// Persistent interpreter state for interactive eval/exec (Embedding API).
+pub Interp* session_new(libAether::v0::alloc::Arena& a, process::Program& prog, ast::AstUnit* units, usize count, source::SourceManager& sm, diag::DiagList& diags, Runtime* rto) {
+    Interp* pp = libAether::v0::alloc::arena_alloc_type<Interp>(a, 1);
+    if pp == null { return null; };
+    Interp& p = *pp;
+    ast::AstUnit* merged = libAether::v0::alloc::arena_alloc_type<ast::AstUnit>(a, 1);
+    if merged == null { return null; };
+    *merged = merge_units(units, count, a);
+    p.unit = merged;
+    p.sm = &sm;
+    p.diags = &diags;
+    p.funcs = null;
+    p.funcs_len = 0;
+    p.funcs_cap = 0;
+    p.types = null;
+    p.types_len = 0;
+    p.types_cap = 0;
+    p.objs = null;
+    p.objs_len = 0;
+    p.objs_cap = 0;
+            p.vboxes = null;
+        p.vboxes_len = 0;
+        p.vboxes_cap = 0;
+        p.allocs = null;
+        p.allocs_len = 0;
+        p.allocs_cap = 0;
+    p.scopes = null;
+    p.scopes_len = 0;
+    p.scopes_cap = 0;
+    p.this_cell = null;
+    p.cur_qname = sve();
+    p.failed = false;
+    p.error_code = 0;
+    p.depth = 0;
+    p.exts = null;
+    p.exts_len = 0;
+    p.exts_cap = 0;
+    process::mono_init(p.mono);
+    p.prog = &prog;
+    p.arena = &a;
+    p.unit_bases = null;
+    p.unit_count = 0;
+    p.ambiguous = false;
+    p.usings = null;
+    p.usings_len = 0;
+    p.usings_cap = 0;
+    p.last_exec_error = sve();
+    p.last_exec_code = 0;
+    p.emit_spans = null;
+    p.emit_span_len = 0;
+    p.emit_span_cap = 0;
+    p.emits = null;
+    p.emits_len = 0;
+    p.emits_cap = 0;
+    p.gen_decl_emitted = false;
+    p.cur_node = 0;
+    p.overflow_cb_node = 0;
+    p.app_mid = null;
+    p.app_local = null;
+    p.app_unit = null;
+    p.app_count = null;
+    p.app_len = 0;
+    p.app_cap = 0;
+    p.ct_mode = false;
+    p.current_thread = null;
+    p.ct_in_macro = false;
+    p.ct_macro_span = source::span_make(0, 0, 0);
+    p.ct_macro_name = sve();
+    p.ct_call_span = source::span_make(0, 0, 0);
+    p.ct_call_disp = source::span_make(0, 0, 0);
+    p.ct_parent_frame = 0;
+    p.trait_active = false;
+    p.trait_target = 0;
+    p.trait_app = source::span_make(0, 0, 0);
+    p.trait_def = source::span_make(0, 0, 0);
+    p.trait_name = sve();
+    p.trait_clear = false;
+    p.trait_reject = false;
+    p.trait_reject_msg = sve();
+    p.trait_arg_vals = null;
+    p.trait_arg_vals_len = 0;
+    p.trait_arg_read_err = false;
+    p.trait_arg_read_msg = sve();
+    p.ct_apex_failed = false;
+    p.ct_apex_code = 0;
+    p.ct_apex_line = 0;
+    p.ct_apex_col = 0;
+    p.ct_apex_call = source::span_make(0, 0, 0);
+    p.ct_apex_msg = sve();
+    p.apex = null;
+    p.ref_capture = false;
+    p.ref_capture_depth = 0;
+    p.ref_captured = null;
+    p.rt = rto;
+    policy_bind(p, rto);
+    scope_push(p, a);
+    register_program(p, a, prog, units, count);
+    ensure_exec_result_type(p, a);
+    ensure_apex_match_type(p, a);
+    ensure_apex_slot_type(p, a);
+    ensure_pattern_type(p, a);
+    ensure_apex_result_type(p, a);
+    ensure_apex_cache_stats_type(p, a);
+    init_globals_prog(p, a, prog);
+    return pp;
+};
+
+pub void session_bind(Interp& p, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView name, Value v) {
+    bind_new(p, a, name, v);
+};
+
+// Evaluates a snippet (expression or statements) in a Session. Returns 0 on
+// success, or the runtime/diagnostic code. Output goes through p.rt limits.
+pub u32 session_eval(Interp& p, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView text, Value& out, libAether::v0::str::StrView& msg) {
+    if p.rt != null { p.rt->steps = 0; };
+    out = val_void();
+    msg = sve();
+    ast::AstUnit tmp;
+    u32 block = parse_snippet(p, a, text, tmp);
+    if block == 0 { msg = p.last_exec_error; return 1007u32; };
+    u32 base = merge_snippet_unit(p, a, tmp);
+    u32 bid = base + block;
+    if nd(p, bid) == null { msg = sv("bad AST node"); return 1007u32; };
+    usize saved_len = p.diags->len;
+    bool saved_failed = p.failed;
+    u32 saved_code = p.error_code;
+    bool saved_amb = p.ambiguous;
+    p.failed = false;
+    p.error_code = 0;
+    p.ambiguous = false;
+    Value result = val_void();
+    scope_push(p, a);
+    u32 ch = c0(p, bid);
+    while ch != 0 {
+        ast::AstNode* sn = nd(p, ch);
+        if sn == null { break; };
+        if sn->kind == ast::NodeKind::Return {
+            u32 ex = c0(p, ch);
+            if ex != 0 { result = eval_expr(p, a, ex); } else { result = val_void(); };
+            break;
+        };
+        if is_expr_kind(sn->kind) {
+            result = eval_expr(p, a, ch);
+            if p.failed { break; };
+        } else {
+            Ctl cr = exec_stmt(p, a, ch);
+            if p.failed { break; };
+            if cr.kind == CtlKind::Return { result = cr.ret; break; };
+            if cr.kind == CtlKind::Break || cr.kind == CtlKind::Continue { break; };
+        };
+        ch = sib(p, ch);
+    };
+    scope_pop(p);
+    u32 code = 0;
+    if p.failed {
+        code = p.error_code;
+        if p.diags->len > saved_len { msg = p.diags->items[p.diags->len - 1].message; };
+        if msg.length == 0 { msg = sv("runtime error"); };
+    };
+    p.diags->len = saved_len;
+    p.failed = saved_failed;
+    p.error_code = saved_code;
+    p.ambiguous = saved_amb;
+    out = result;
+    return code;
+};
+};
