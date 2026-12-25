@@ -1,0 +1,59 @@
+@static_include: ["../../include/apex.xpp"];
+bool compile_ok(libAether::v0::alloc::Arena& a, libAether::v0::apex::ApexContext& c, libAether::v0::str::StrView src, libAether::v0::apex::ApexProgram& s) {
+    if !libAether::v0::apex::compile_source(a, c, src, s) {
+        libAether::v0::print::print("compile failed %u: %s\n", s.err.code, s.err.message.data);
+        return false;
+    };
+    return true;
+};
+bool check_end(libAether::v0::alloc::Arena& a, libAether::v0::apex::ApexContext& c, libAether::v0::str::StrView src, libAether::v0::str::StrView input, usize want) {
+    libAether::v0::apex::ApexProgram s;
+    if !compile_ok(a, c, src, s) { return false; };
+    libAether::v0::apex::MatchResult r = libAether::v0::apex::match_default(a, c, s, input);
+    if !r.found_path || !r.finished || r.end != want {
+        libAether::v0::print::print("match failed found=%d finished=%d end=%u want=%u\n", r.found_path, r.finished, r.end, want);
+        return false;
+    };
+    return true;
+};
+bool check_fail(libAether::v0::alloc::Arena& a, libAether::v0::apex::ApexContext& c, libAether::v0::str::StrView src, libAether::v0::str::StrView input) {
+    libAether::v0::apex::ApexProgram s;
+    if !compile_ok(a, c, src, s) { return false; };
+    libAether::v0::apex::MatchResult r = libAether::v0::apex::match_default(a, c, s, input);
+    if !r.found_path || r.finished { return false; };
+    return true;
+};
+bool eq_sv(libAether::v0::str::StrView a, c8* b) {
+    return libAether::v0::str::eq(a, libAether::v0::str::from_cstr(b));
+};
+i32 main() {
+    libAether::v0::alloc::Arena a = libAether::v0::alloc::arena_new();
+    libAether::v0::apex::ApexContext c = libAether::v0::apex::ctx_default();
+
+    // The spec expression pattern is directly left-recursive.
+    libAether::v0::str::StrView expr_src = libAether::v0::str::from_cstr("<$number>: <$u32>; <$expression>: <$number> | '(' <?expression> ')' | <?expression> '+' <?expression>; {0 => <$expression> ';';}");
+    if !check_end(a, c, expr_src, libAether::v0::str::from_cstr("1+2+3;"), 6) { return 1; };
+    if !check_end(a, c, expr_src, libAether::v0::str::from_cstr("(1+2)+3;"), 8) { return 2; };
+    if !check_end(a, c, expr_src, libAether::v0::str::from_cstr("((7));"), 6) { return 3; };
+    if !check_fail(a, c, expr_src, libAether::v0::str::from_cstr("1+;")) { return 4; };
+
+    // Left recursion with typed slots keeps the latest values.
+    {
+        libAether::v0::apex::ApexProgram s;
+        if !compile_ok(a, c, libAether::v0::str::from_cstr("<$sum>: <!first:u8> | <?sum> '+' <!next:u8>; {0 => <$sum> ';';}"), s) { return 5; };
+        libAether::v0::apex::MatchResult r = libAether::v0::apex::match_default(a, c, s, libAether::v0::str::from_cstr("1+2+3;"));
+        if !r.found_path || !r.finished || r.end != 6 { return 6; };
+        libAether::v0::apex::SlotValue* first = libAether::v0::apex::result_slot(r, libAether::v0::str::from_cstr("first"));
+        libAether::v0::apex::SlotValue* next = libAether::v0::apex::result_slot(r, libAether::v0::str::from_cstr("next"));
+        if first == null || next == null { return 7; };
+        if !eq_sv(first->raw, "1") || !eq_sv(next->raw, "3") { return 8; };
+    };
+
+    // Mutual left recursion through two definitions.
+    libAether::v0::str::StrView mut_src = libAether::v0::str::from_cstr("<$a>: 'x' | <?b> 'a'; <$b>: 'y' | <?a> 'b'; {0 => <$a> ';';}");
+    if !check_end(a, c, mut_src, libAether::v0::str::from_cstr("xba;"), 4) { return 9; };
+    if !check_end(a, c, mut_src, libAether::v0::str::from_cstr("yaba;"), 5) { return 10; };
+    if !check_fail(a, c, mut_src, libAether::v0::str::from_cstr("xb;")) { return 11; };
+
+    return 0;
+};

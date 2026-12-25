@@ -1,0 +1,149 @@
+@static_include: ["../../include/apex.xpp"];
+bool is_alpha_char(libAether::v0::alloc::Arena* a, libAether::v0::str::StrView v, libAether::v0::apex::Span sp, void* user) {
+    if v.length != 1 { return false; };
+    return v.data[0] >= 'a' && v.data[0] <= 'z';
+};
+bool all_alpha(libAether::v0::alloc::Arena* a, libAether::v0::str::StrView v, libAether::v0::apex::Span sp, void* user) {
+    if v.length == 0 { return false; };
+    usize i = 0;
+    while i < v.length {
+        if v.data[i] < 'a' || v.data[i] > 'z' { return false; };
+        i = i + 1;
+    };
+    return true;
+};
+bool not_empty(libAether::v0::alloc::Arena* a, libAether::v0::str::StrView v, libAether::v0::apex::Span sp, void* user) {
+    return v.length > 0;
+};
+i64 prim_char2(libAether::v0::alloc::Arena* a, libAether::v0::str::StrView v, usize pos, libAether::v0::apex::Span sp, void* user) {
+    if pos + 2 > v.length { return -1; };
+    return 2;
+};
+bool check(libAether::v0::alloc::Arena& a, libAether::v0::apex::ApexContext& c, libAether::v0::str::StrView src, libAether::v0::str::StrView input, usize want) {
+    libAether::v0::apex::ApexProgram s;
+    if !libAether::v0::apex::compile_source(a, c, src, s) {
+        libAether::v0::print::print("compile failed %u: %s\n", s.err.code, s.err.message.data);
+        return false;
+    };
+    libAether::v0::apex::CoreMatch r = libAether::v0::apex::match_root(a, c, s.paths[0].body, input, 0);
+    if !r.ok || r.end != want {
+        libAether::v0::print::print("mismatch ok=%d end=%u want=%u src=%s\n", r.ok, r.end, want, src.data);
+        return false;
+    };
+    return true;
+};
+bool check_fail(libAether::v0::alloc::Arena& a, libAether::v0::apex::ApexContext& c, libAether::v0::str::StrView src, libAether::v0::str::StrView input) {
+    libAether::v0::apex::ApexProgram s;
+    if !libAether::v0::apex::compile_source(a, c, src, s) {
+        libAether::v0::print::print("compile failed %u: %s\n", s.err.code, s.err.message.data);
+        return false;
+    };
+    libAether::v0::apex::CoreMatch r = libAether::v0::apex::match_root(a, c, s.paths[0].body, input, 0);
+    if r.ok {
+        libAether::v0::print::print("unexpected match end=%u src=%s\n", r.end, src.data);
+        return false;
+    };
+    return true;
+};
+i32 main() {
+    libAether::v0::alloc::Arena a = libAether::v0::alloc::arena_new();
+    libAether::v0::apex::ApexContext c = libAether::v0::apex::ctx_default();
+    if !libAether::v0::apex::ctx_add_pred(a, c, libAether::v0::str::from_cstr("is_alpha"), &is_alpha_char, null) { return 1; };
+    if !libAether::v0::apex::ctx_add_pred(a, c, libAether::v0::str::from_cstr("all_alpha"), &all_alpha, null) { return 2; };
+    if !libAether::v0::apex::ctx_add_pred(a, c, libAether::v0::str::from_cstr("not_empty"), &not_empty, null) { return 3; };
+
+    if !check(a, c, libAether::v0::str::from_cstr("'hello';"), libAether::v0::str::from_cstr("hello world"), 5) { return 4; };
+    if !check(a, c, libAether::v0::str::from_cstr("('a' | 'b') ['x'] 'z';"), libAether::v0::str::from_cstr("axz"), 3) { return 5; };
+    if !check(a, c, libAether::v0::str::from_cstr("('a' | 'b') ['x'] 'z';"), libAether::v0::str::from_cstr("bz"), 2) { return 6; };
+    if !check_fail(a, c, libAether::v0::str::from_cstr("('a' | 'b') ['x'] 'z';"), libAether::v0::str::from_cstr("cz")) { return 7; };
+
+    if !check(a, c, libAether::v0::str::from_cstr("('ab' | 'a') 'b';"), libAether::v0::str::from_cstr("ab"), 2) { return 8; };
+
+    if !check(a, c, libAether::v0::str::from_cstr("'a'* 'a';"), libAether::v0::str::from_cstr("aaa"), 1) { return 9; };
+    if !check(a, c, libAether::v0::str::from_cstr("'a'+ 'b';"), libAether::v0::str::from_cstr("aaab"), 4) { return 10; };
+    if !check(a, c, libAether::v0::str::from_cstr("'a'* 'b';"), libAether::v0::str::from_cstr("b"), 1) { return 11; };
+    if !check(a, c, libAether::v0::str::from_cstr("'a'* 'b';"), libAether::v0::str::from_cstr("aaab"), 4) { return 12; };
+    if !check_fail(a, c, libAether::v0::str::from_cstr("'a'+ 'b';"), libAether::v0::str::from_cstr("aaa")) { return 13; };
+
+    if !check(a, c, libAether::v0::str::from_cstr("'a'#2..4;"), libAether::v0::str::from_cstr("aaaaa"), 2) { return 14; };
+    if !check(a, c, libAether::v0::str::from_cstr("'a'#2..4 'a';"), libAether::v0::str::from_cstr("aaaaa"), 3) { return 15; };
+    if !check(a, c, libAether::v0::str::from_cstr("'a'#2..4 'b';"), libAether::v0::str::from_cstr("aaab"), 4) { return 16; };
+    if !check(a, c, libAether::v0::str::from_cstr("'a'#2..* 'b';"), libAether::v0::str::from_cstr("aaab"), 4) { return 17; };
+    if !check(a, c, libAether::v0::str::from_cstr("'a'#3..3;"), libAether::v0::str::from_cstr("aaab"), 3) { return 18; };
+    if !check_fail(a, c, libAether::v0::str::from_cstr("'a'#2..4;"), libAether::v0::str::from_cstr("a")) { return 19; };
+
+    if !check(a, c, libAether::v0::str::from_cstr("'a'...'b';"), libAether::v0::str::from_cstr("aXYZb"), 5) { return 20; };
+    if !check(a, c, libAether::v0::str::from_cstr("'a'...'b';"), libAether::v0::str::from_cstr("ab"), 2) { return 21; };
+    if !check_fail(a, c, libAether::v0::str::from_cstr("'a'...'b';"), libAether::v0::str::from_cstr("aXYZ")) { return 22; };
+    if !check(a, c, libAether::v0::str::from_cstr("'a'...;"), libAether::v0::str::from_cstr("aXYZ"), 4) { return 23; };
+    if !check(a, c, libAether::v0::str::from_cstr("'a'...'b' 'c';"), libAether::v0::str::from_cstr("aXXbc"), 5) { return 24; };
+    if !check_fail(a, c, libAether::v0::str::from_cstr("'a'...'b' 'c';"), libAether::v0::str::from_cstr("aXXbX")) { return 25; };
+
+    if !check(a, c, libAether::v0::str::from_cstr("~'a' 'b';"), libAether::v0::str::from_cstr("xb"), 2) { return 26; };
+    if !check_fail(a, c, libAether::v0::str::from_cstr("~'a' 'b';"), libAether::v0::str::from_cstr("ab")) { return 27; };
+    if !check(a, c, libAether::v0::str::from_cstr("~<$u8>;"), libAether::v0::str::from_cstr("x"), 1) { return 28; };
+    if !check_fail(a, c, libAether::v0::str::from_cstr("~<$u8>;"), libAether::v0::str::from_cstr("7")) { return 29; };
+
+    if !check(a, c, libAether::v0::str::from_cstr("<$u8> && <$u16>;"), libAether::v0::str::from_cstr("42x"), 2) { return 30; };
+    if !check_fail(a, c, libAether::v0::str::from_cstr("<$u32> && 'ab';"), libAether::v0::str::from_cstr("12ab")) { return 31; };
+    if !check(a, c, libAether::v0::str::from_cstr("('a'|'ab') && 'ab';"), libAether::v0::str::from_cstr("ab"), 2) { return 32; };
+
+    if !check(a, c, libAether::v0::str::from_cstr("<!q:char>...<!q>;"), libAether::v0::str::from_cstr("\"hello\""), 7) { return 33; };
+    if !check_fail(a, c, libAether::v0::str::from_cstr("<!q:char>...<!q>;"), libAether::v0::str::from_cstr("\"hello'")) { return 34; };
+    if !check(a, c, libAether::v0::str::from_cstr("<!x:u8> ',' <!x:u8> ',' <!x>;"), libAether::v0::str::from_cstr("12,34,34"), 8) { return 35; };
+    if !check_fail(a, c, libAether::v0::str::from_cstr("<!x:u8> ',' <!x:u8> ',' <!x>;"), libAether::v0::str::from_cstr("12,34,56")) { return 36; };
+    if !check_fail(a, c, libAether::v0::str::from_cstr("<!q>;"), libAether::v0::str::from_cstr("a")) { return 37; };
+    if !check(a, c, libAether::v0::str::from_cstr("<$word>: 'ab'; {0 => <!w:word> '!';}"), libAether::v0::str::from_cstr("ab!"), 3) { return 38; };
+
+    {
+        libAether::v0::apex::ApexProgram s;
+        if !libAether::v0::apex::compile_source(a, c, libAether::v0::str::from_cstr("{ab<!n:u8>};"), s) { return 39; };
+        libAether::v0::apex::CoreMatch r = libAether::v0::apex::match_root(a, c, s.paths[0].body, libAether::v0::str::from_cstr("ab42x"), 0);
+        if !r.ok || r.end != 4 { return 40; };
+        libAether::v0::apex::Binding* b = libAether::v0::apex::env_find(r.env, libAether::v0::str::from_cstr("n"));
+        if b == null { return 41; };
+        if !libAether::v0::apex::val_is_int(b->value) || libAether::v0::apex::val_as_int(b->value) != 42 { return 42; };
+        if b->value.start != 2 || b->value.end != 4 { return 43; };
+        if !libAether::v0::str::eq(b->raw, libAether::v0::str::from_cstr("42")) { return 44; };
+    };
+    {
+        libAether::v0::apex::ApexProgram s;
+        if !libAether::v0::apex::compile_source(a, c, libAether::v0::str::from_cstr("<$word>: 'ab'; {0 => <!w:word> '!';}"), s) { return 45; };
+        libAether::v0::apex::CoreMatch r = libAether::v0::apex::match_root(a, c, s.paths[0].body, libAether::v0::str::from_cstr("ab!"), 0);
+        if !r.ok || r.end != 3 { return 46; };
+        libAether::v0::apex::Binding* b = libAether::v0::apex::env_find(r.env, libAether::v0::str::from_cstr("w"));
+        if b == null || !libAether::v0::apex::val_is_string(b->value) { return 47; };
+        if !libAether::v0::str::eq(b->raw, libAether::v0::str::from_cstr("ab")) { return 48; };
+    };
+
+    if !check(a, c, libAether::v0::str::from_cstr("<&is_alpha()>;"), libAether::v0::str::from_cstr("a1"), 1) { return 49; };
+    if !check_fail(a, c, libAether::v0::str::from_cstr("<&is_alpha()>;"), libAether::v0::str::from_cstr("1x")) { return 50; };
+    if !check(a, c, libAether::v0::str::from_cstr("<$alpha>: <$string> where <&all_alpha(x)>; {0 => <$alpha>;}"), libAether::v0::str::from_cstr("abc"), 3) { return 51; };
+    if !check_fail(a, c, libAether::v0::str::from_cstr("<$alpha>: <$string> where <&all_alpha(x)>; {0 => <$alpha>;}"), libAether::v0::str::from_cstr("ab1")) { return 52; };
+    if !check(a, c, libAether::v0::str::from_cstr("<$alpha>: <$string> where <&all_alpha(x)> & <&not_empty(x)>; {0 => <$alpha>;}"), libAether::v0::str::from_cstr("abc"), 3) { return 53; };
+    if !check_fail(a, c, libAether::v0::str::from_cstr("<$alpha>: <$string> where <&all_alpha(x)> & <&not_empty(x)>; {0 => <$alpha>;}"), libAether::v0::str::from_cstr("")) { return 54; };
+
+    if !check(a, c, libAether::v0::str::from_cstr("<$expr>: <$u8> | '(' <?expr> ')'; {0 => <$expr>;}"), libAether::v0::str::from_cstr("(42)"), 4) { return 55; };
+    if !check(a, c, libAether::v0::str::from_cstr("<$expr>: <$u8> | '(' <?expr> ')'; {0 => <$expr>;}"), libAether::v0::str::from_cstr("((7))"), 5) { return 56; };
+    if !check_fail(a, c, libAether::v0::str::from_cstr("<$expr>: <$u8> | '(' <?expr> ')'; {0 => <$expr>;}"), libAether::v0::str::from_cstr("(x)")) { return 57; };
+
+    if !check(a, c, libAether::v0::str::from_cstr("<$u32>;"), libAether::v0::str::from_cstr("1234abc"), 4) { return 58; };
+    if !check(a, c, libAether::v0::str::from_cstr("<$i16>;"), libAether::v0::str::from_cstr("-42x"), 3) { return 59; };
+    if !check(a, c, libAether::v0::str::from_cstr("<$float>;"), libAether::v0::str::from_cstr("3.5x"), 3) { return 60; };
+    if !check(a, c, libAether::v0::str::from_cstr("<$bool>;"), libAether::v0::str::from_cstr("true!"), 4) { return 61; };
+    if !check(a, c, libAether::v0::str::from_cstr("<$char>;"), libAether::v0::str::from_cstr("x"), 1) { return 62; };
+    if !check(a, c, libAether::v0::str::from_cstr("<$string>;"), libAether::v0::str::from_cstr("abc"), 3) { return 63; };
+    if !check(a, c, libAether::v0::str::from_cstr("<$int>;"), libAether::v0::str::from_cstr("-5x"), 2) { return 64; };
+    if !check(a, c, libAether::v0::str::from_cstr("<$int>;"), libAether::v0::str::from_cstr("7x"), 1) { return 65; };
+    if !check_fail(a, c, libAether::v0::str::from_cstr("<$u8>;"), libAether::v0::str::from_cstr("300")) { return 66; };
+
+    {
+        libAether::v0::alloc::Arena pa = libAether::v0::alloc::arena_new();
+        libAether::v0::apex::ApexContext pc = libAether::v0::apex::ctx_default();
+        if !libAether::v0::apex::ctx_add_prim(pa, pc, libAether::v0::str::from_cstr("char"), &prim_char2, null) { return 67; };
+        if !check(pa, pc, libAether::v0::str::from_cstr("<$char>;"), libAether::v0::str::from_cstr("ab"), 2) { return 68; };
+    };
+    if !check(a, c, libAether::v0::str::from_cstr("<$all>: 'a'... where <&all_alpha(x)>; {0 => <$all>;}"), libAether::v0::str::from_cstr("abc"), 3) { return 69; };
+    if !check_fail(a, c, libAether::v0::str::from_cstr("<$all>: 'a'... where <&all_alpha(x)>; {0 => <$all>;}"), libAether::v0::str::from_cstr("ab1")) { return 70; };
+    return 0;
+};

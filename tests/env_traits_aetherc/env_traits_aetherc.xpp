@@ -1,0 +1,178 @@
+// Forced block trait checks for catpp::Environment.add_symbol (AetherC host).
+// Run from the repository root:
+//   ./build/catpp.exe tests/env_traits_aetherc/env_traits_aetherc.xpp -g AetherC --run
+
+@static_include: [
+    "../../include/libAether/v0.xpp",
+    "../../include/apex.xpp",
+    "../../code/v0/shared/text.xpp",
+    "../../code/v0/shared/cachehash.xpp",
+    "../../code/v0/shared/source.xpp",
+    "../../code/v0/shared/diag.xpp",
+    "../../code/v0/shared/token.xpp",
+    "../../code/v0/shared/lexer.xpp",
+    "../../code/v0/shared/ast.xpp",
+    "../../code/v0/shared/apex_host.xpp",
+    "../../code/v0/shared/typetext.xpp",
+    "../../code/v0/shared/parser/core.xpp", "../../code/v0/shared/parser/types.xpp", "../../code/v0/shared/parser/items.xpp", "../../code/v0/shared/parser/traits.xpp", "../../code/v0/shared/parser/stmts.xpp", "../../code/v0/shared/parser/exprs.xpp",
+    "../../code/v0/compiler/process/program.xpp", "../../code/v0/compiler/process/collect.xpp", "../../code/v0/compiler/process/mono.xpp", "../../code/v0/compiler/process/comptime.xpp", "../../code/v0/compiler/process/operators.xpp", "../../code/v0/compiler/process/prover.xpp", "../../code/v0/compiler/process/globals.xpp",
+    "../../code/v0/generators/aetherc/generator.xpp", "../../code/v0/generators/aetherc/symbols.xpp", "../../code/v0/generators/aetherc/decls.xpp", "../../code/v0/generators/aetherc/types.xpp", "../../code/v0/generators/aetherc/exprs.xpp", "../../code/v0/generators/aetherc/overloads.xpp", "../../code/v0/generators/aetherc/stmts.xpp", "../../code/v0/generators/aetherc/apex_bridge.xpp", "../../code/v0/generators/aetherc/driver.xpp",
+    "../../code/v0/interpreter/interp/runtime.xpp", "../../code/v0/interpreter/interp/objects.xpp", "../../code/v0/interpreter/interp/var.xpp", "../../code/v0/interpreter/interp/apex.xpp", "../../code/v0/interpreter/interp/eval.xpp", "../../code/v0/interpreter/interp/calls.xpp", "../../code/v0/interpreter/interp/exec.xpp", "../../code/v0/interpreter/interp/comptime.xpp", "../../code/v0/interpreter/interp/driver.xpp",
+    "../../code/v0/api/api/types.xpp", "../../code/v0/api/api/cache.xpp", "../../code/v0/api/api/environment.xpp"
+];
+
+pub module env_traits_aetherc {
+    @static_root: true;
+
+i32 failures = 0;
+
+void check(bool cond, c8* name) {
+    if !cond {
+        libAether::v0::print::print("FAIL %s\n", name);
+        failures = failures + 1;
+    };
+};
+
+bool sv_has(libAether::v0::str::StrView hay, c8* needle) {
+    libAether::v0::str::StrView n = libAether::v0::str::from_cstr(needle);
+    if n.length == 0 { return true; };
+    if n.length > hay.length { return false; };
+    for (usize i = 0; i + n.length <= hay.length; i = i + 1) {
+        let ok = true;
+        for (usize k = 0; k < n.length; k = k + 1) {
+            if hay.data[i + k] != n.data[k] { ok = false; break; };
+        };
+        if ok { return true; };
+    };
+    return false;
+};
+
+bool run_src(catpp::Environment& env, c8* src, i32 want) {
+    catpp::Program p;
+    if !env.load_source(libAether::v0::str::from_cstr(src), "memo.xpp", p) { return false; };
+    catpp::Analysis an;
+    if !env.analyze(p, an) { return false; };
+    catpp::Prepared pr;
+    if !env.run_comptime(an, pr) { return false; };
+    catpp::RunResult rr;
+    env.run(pr, catpp::args_none(), rr);
+    if !rr.ok || rr.code != want { return false; };
+    return true;
+};
+
+bool denied_trait(catpp::Environment& env, c8* src, c8* sym, c8* missing, c8* pattern) {
+    catpp::Program p;
+    if !env.load_source(libAether::v0::str::from_cstr(src), "memo.xpp", p) { return false; };
+    catpp::Analysis an;
+    if !env.analyze(p, an) { return false; };
+    catpp::Prepared pr;
+    if !env.run_comptime(an, pr) { return false; };
+    catpp::RunResult rr;
+    env.run(pr, catpp::args_none(), rr);
+    if rr.ok { return false; };
+    libAether::v0::str::StrView text = env.render_diags(rr.diags, pr.prog->sm, false);
+    if !sv_has(text, "requires block trait") { return false; };
+    if !sv_has(text, sym) || !sv_has(text, missing) || !sv_has(text, pattern) { return false; };
+    if !sv_has(text, "R1023") { return false; };
+    return true;
+};
+
+i32 main() {
+    // 1. Direct use: denied without the trait, allowed inside `safe`.
+    c8* direct_src = "u32 f() { return 5; };\npub i32 main() { return i32(f()); };\n";
+    catpp::Environment direct_deny;
+    direct_deny.add_symbol<memo::f, [safe]>();
+    check(denied_trait(direct_deny, direct_src, "memo::f", "`safe`", "add_symbol<memo::f, [safe]>()"), "direct deny names symbol, trait and pattern");
+    catpp::Environment direct_ok;
+    direct_ok.add_symbol<memo::f, [safe]>();
+    c8* direct_safe_src = "u32 f() { return 5; };\npub i32 main() { safe { return i32(f()); }; };\n";
+    check(run_src(direct_ok, direct_safe_src, 5), "direct allowed inside safe block");
+
+    // 2. A `using` alias does not bypass the required trait.
+    catpp::Environment alias_env;
+    alias_env.add_symbol<memo::f, [safe]>();
+    c8* alias_src = "u32 f() { return 5; };\npub i32 main() { using memo::f; return i32(f()); };\n";
+    check(denied_trait(alias_env, alias_src, "memo::f", "`safe`", "add_symbol<memo::f, [safe]>()"), "alias denied");
+    check(run_src(alias_env, "u32 f() { return 5; };\npub i32 main() { using memo::f; safe { return i32(f()); }; };\n", 5), "alias allowed when caller holds trait");
+
+    // 3. Wrapper without the trait is denied, even when the wrapper is a
+    // privileged allowed symbol and even when its caller is inside `safe`.
+    c8* wrap_src = "u32 target() { return 7; };\nu32 wrapper() { return target(); };\npub i32 main() { return i32(wrapper()); };\n";
+    catpp::Environment wrap_env;
+    wrap_env.make_symbol_available<memo::wrapper>();
+    wrap_env.add_symbol<memo::target, [safe]>();
+    check(denied_trait(wrap_env, wrap_src, "memo::target", "`safe`", "add_symbol<memo::target, [safe]>()"), "wrapper without trait denied");
+    c8* wrap_from_safe = "u32 target() { return 7; };\nu32 wrapper() { return target(); };\npub i32 main() { safe { return i32(wrapper()); }; };\n";
+    check(denied_trait(wrap_env, wrap_from_safe, "memo::target", "`safe`", "add_symbol<memo::target, [safe]>()"), "wrapper keeps its own trait set");
+
+    // 4. Allowed through a privileged symbol that itself holds the trait.
+    c8* wrap_safe_src = "u32 target() { return 7; };\nsafe u32 wrapper() { §1: { start: { true; }; }; return target(); };\npub i32 main() { return i32(wrapper()); };\n";
+    catpp::Environment wrap_ok;
+    wrap_ok.make_symbol_available<memo::wrapper>();
+    wrap_ok.add_symbol<memo::target, [safe]>();
+    check(run_src(wrap_ok, wrap_safe_src, 7), "safe privileged wrapper reaches target");
+
+    // 5. Member and free operators do not bypass the requirement.
+    c8* op_member_src = "struct Box { i32 v; Box operator+(const Box& o) { return Box { .v = this->v + o.v }; }; };\npub i32 main() { Box a = Box { .v = 1 }; Box b = Box { .v = 2 }; Box c = a + b; return i32(c.v); };\n";
+    catpp::Environment op_member;
+    op_member.make_symbol_available<memo::Box>();
+    op_member.add_symbol<memo::Box::operator+, [safe]>();
+    check(denied_trait(op_member, op_member_src, "memo::Box::operator+", "`safe`", "add_symbol<memo::Box::operator+, [safe]>()"), "member operator denied");
+    check(run_src(op_member, "struct Box { i32 v; Box operator+(const Box& o) { return Box { .v = this->v + o.v }; }; };\npub i32 main() { Box a = Box { .v = 1 }; Box b = Box { .v = 2 }; safe { Box c = a + b; return i32(c.v); }; return 0; };\n", 3), "member operator allowed in safe");
+
+    c8* op_free_src = "struct Box { i32 v; };\nBox operator+(const Box& a, i32 k) { return Box { .v = a.v + k }; };\npub i32 main() { Box a = Box { .v = 1 }; Box c = a + 2; return i32(c.v); };\n";
+    catpp::Environment op_free;
+    op_free.make_symbol_available<memo::Box>();
+    op_free.add_symbol<memo::operator+, [safe]>();
+    check(denied_trait(op_free, op_free_src, "memo::operator+", "`safe`", "add_symbol<memo::operator+, [safe]>()"), "free operator denied");
+
+    // 6. `operator.` does not bypass the requirement.
+    c8* op_dot_src = "struct Box { i32 real; i32& operator.(c8* name) { return this->real; }; };\npub i32 main() { Box b = Box { .real = 3 }; return i32(b.other); };\n";
+    catpp::Environment op_dot;
+    op_dot.make_symbol_available<memo::Box>();
+    op_dot.add_symbol<memo::Box::operator., [safe]>();
+    check(denied_trait(op_dot, op_dot_src, "memo::Box::operator.", "`safe`", "add_symbol<memo::Box::operator., [safe]>()"), "operator. denied");
+    check(run_src(op_dot, "struct Box { i32 real; i32& operator.(c8* name) { return this->real; }; };\npub i32 main() { Box b = Box { .real = 3 }; safe { return i32(b.other); }; return 0; };\n", 3), "operator. allowed in safe");
+
+    // 7. A specific method pattern is enforced even when a broader type
+    // pattern also matches without traits.
+    c8* method_src = "struct Box { i32 v; i32 get() { return this->v; }; };\npub i32 main() { Box b = Box { .v = 9 }; return i32(b.get()); };\n";
+    catpp::Environment method_env;
+    method_env.make_symbol_available<memo::Box>();
+    method_env.add_symbol<memo::Box::get, [safe]>();
+    check(denied_trait(method_env, method_src, "memo::Box::get", "`safe`", "add_symbol<memo::Box::get, [safe]>()"), "method pattern denied");
+    check(run_src(method_env, "struct Box { i32 v; i32 get() { return this->v; }; };\npub i32 main() { Box b = Box { .v = 9 }; safe { return i32(b.get()); }; return 0; };\n", 9), "method allowed in safe");
+
+    // 8. Constructor calls do not bypass a type pattern's required traits.
+    c8* ctor_src = "struct Box { i32 v; Box(i32 x) { this->v = x; }; };\npub i32 main() { Box b = Box(5); return i32(b.v); };\n";
+    catpp::Environment ctor_env;
+    ctor_env.make_symbol_available<memo::Box>();
+    ctor_env.add_symbol<memo::Box, [safe]>();
+    check(denied_trait(ctor_env, ctor_src, "memo::Box", "`safe`", "add_symbol<memo::Box, [safe]>()"), "constructor denied");
+    check(run_src(ctor_env, "struct Box { i32 v; Box(i32 x) { this->v = x; }; };\npub i32 main() { safe { Box b = Box(5); return i32(b.v); }; return 0; };\n", 5), "constructor allowed in safe");
+
+    // 9. Compose with `lax proof`. Top-level `lax proof` does not hold
+    // `safe`; nested `lax proof` inside `safe` keeps `safe`.
+    c8* lax_src = "u32 f() { return 5; };\npub i32 main() { lax proof(\"reviewed\") { return i32(f()); }; };\n";
+    catpp::Environment lax_safe;
+    lax_safe.add_symbol<memo::f, [safe]>();
+    check(denied_trait(lax_safe, lax_src, "memo::f", "`safe`", "add_symbol<memo::f, [safe]>()"), "lax proof does not grant safe");
+    check(run_src(lax_safe, "u32 f() { return 5; };\npub i32 main() { safe { lax proof(\"reviewed\") { return i32(f()); }; }; };\n", 5), "lax proof keeps enclosing safe");
+
+    catpp::Environment lax_env;
+    lax_env.add_symbol<memo::f, [lax]>();
+    check(run_src(lax_env, lax_src, 5), "lax proof holds lax trait");
+
+    catpp::Environment both_env;
+    both_env.add_symbol<memo::f, [safe, lax]>();
+    check(denied_trait(both_env, "u32 f() { return 5; };\npub i32 main() { safe { return i32(f()); }; };\n", "memo::f", "`lax`", "add_symbol<memo::f, [safe, lax]>()"), "both traits need lax");
+    check(run_src(both_env, "u32 f() { return 5; };\npub i32 main() { safe { lax proof(\"reviewed\") { return i32(f()); }; }; };\n", 5), "both traits held in nested blocks");
+
+    if failures == 0 {
+        libAether::v0::print::print("env_traits_aetherc: ok\n");
+        return 0;
+    };
+    libAether::v0::print::print("env_traits_aetherc: %d failed\n", failures);
+    return 1;
+};
+};

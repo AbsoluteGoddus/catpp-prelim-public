@@ -1,0 +1,143 @@
+// Pointer sandbox checks with libAether::Sandbox::Pointer (AetherC host).
+// Run from the repository root:
+//   ./build/catpp.exe tests/env_pointer_aetherc/env_pointer_aetherc.xpp -g AetherC --run
+
+@static_include: [
+    "../../include/libAether/v0.xpp",
+    "../../include/apex.xpp",
+    "../../code/v0/shared/text.xpp",
+    "../../code/v0/shared/cachehash.xpp",
+    "../../code/v0/shared/source.xpp",
+    "../../code/v0/shared/diag.xpp",
+    "../../code/v0/shared/token.xpp",
+    "../../code/v0/shared/lexer.xpp",
+    "../../code/v0/shared/ast.xpp",
+    "../../code/v0/shared/apex_host.xpp",
+    "../../code/v0/shared/typetext.xpp",
+    "../../code/v0/shared/parser/core.xpp", "../../code/v0/shared/parser/types.xpp", "../../code/v0/shared/parser/items.xpp", "../../code/v0/shared/parser/traits.xpp", "../../code/v0/shared/parser/stmts.xpp", "../../code/v0/shared/parser/exprs.xpp",
+    "../../code/v0/compiler/process/program.xpp", "../../code/v0/compiler/process/collect.xpp", "../../code/v0/compiler/process/mono.xpp", "../../code/v0/compiler/process/comptime.xpp", "../../code/v0/compiler/process/operators.xpp", "../../code/v0/compiler/process/prover.xpp", "../../code/v0/compiler/process/globals.xpp",
+    "../../code/v0/generators/aetherc/generator.xpp", "../../code/v0/generators/aetherc/symbols.xpp", "../../code/v0/generators/aetherc/decls.xpp", "../../code/v0/generators/aetherc/types.xpp", "../../code/v0/generators/aetherc/exprs.xpp", "../../code/v0/generators/aetherc/overloads.xpp", "../../code/v0/generators/aetherc/stmts.xpp", "../../code/v0/generators/aetherc/apex_bridge.xpp", "../../code/v0/generators/aetherc/driver.xpp",
+    "../../code/v0/interpreter/interp/runtime.xpp", "../../code/v0/interpreter/interp/objects.xpp", "../../code/v0/interpreter/interp/var.xpp", "../../code/v0/interpreter/interp/apex.xpp", "../../code/v0/interpreter/interp/eval.xpp", "../../code/v0/interpreter/interp/calls.xpp", "../../code/v0/interpreter/interp/exec.xpp", "../../code/v0/interpreter/interp/comptime.xpp", "../../code/v0/interpreter/interp/driver.xpp",
+    "../../code/v0/api/api/types.xpp", "../../code/v0/api/api/cache.xpp", "../../code/v0/api/api/environment.xpp"
+];
+
+pub module env_pointer_aetherc {
+    @static_root: true;
+
+i32 failures = 0;
+
+void check(bool cond, c8* name) {
+    if !cond {
+        libAether::v0::print::print("FAIL %s\n", name);
+        failures = failures + 1;
+    };
+};
+
+bool sv_has(libAether::v0::str::StrView hay, c8* needle) {
+    libAether::v0::str::StrView n = libAether::v0::str::from_cstr(needle);
+    if n.length == 0 { return true; };
+    if n.length > hay.length { return false; };
+    for (usize i = 0; i + n.length <= hay.length; i = i + 1) {
+        let ok = true;
+        for (usize k = 0; k < n.length; k = k + 1) {
+            if hay.data[i + k] != n.data[k] { ok = false; break; };
+        };
+        if ok { return true; };
+    };
+    return false;
+};
+
+bool run_src(catpp::Environment& env, c8* src, i32 want) {
+    catpp::Program p;
+    if !env.load_source(libAether::v0::str::from_cstr(src), "memo.xpp", p) { return false; };
+    catpp::Analysis an;
+    if !env.analyze(p, an) { return false; };
+    catpp::Prepared pr;
+    if !env.run_comptime(an, pr) { return false; };
+    catpp::RunResult rr;
+    env.run(pr, catpp::args_none(), rr);
+    if !rr.ok || rr.code != want { return false; };
+    return true;
+};
+
+bool denied_ptr(catpp::Environment& env, c8* src, c8* source) {
+    catpp::Program p;
+    if !env.load_source(libAether::v0::str::from_cstr(src), "memo.xpp", p) { return false; };
+    catpp::Analysis an;
+    if !env.analyze(p, an) { return false; };
+    catpp::Prepared pr;
+    if !env.run_comptime(an, pr) { return false; };
+    catpp::RunResult rr;
+    env.run(pr, catpp::args_none(), rr);
+    if rr.ok { return false; };
+    libAether::v0::str::StrView text = env.render_diags(rr.diags, pr.prog->sm, false);
+    if !sv_has(text, "not allowed in a sandbox") { return false; };
+    if !sv_has(text, source) || !sv_has(text, "libAether::Sandbox::Pointer") { return false; };
+    if !sv_has(text, "R1024") { return false; };
+    return true;
+};
+
+void pointer_env(catpp::Environment& env) {
+    env.make_symbol_available<libAether::Sandbox::AllowDirectory<"./include/", _>>();
+    env.make_symbol_available<libAether::Sandbox::Pointer>();
+};
+
+i32 main() {
+    // 1. Taking `&x` into libAether::Sandbox::Pointer is allowed.
+    c8* ptr_ok = "@static_include: [\"include/libAether/Sandbox/Pointer.xpp\"];\npub i32 main() { i32 x = 7; libAether::Sandbox::Pointer<i32> p = libAether::Sandbox::Pointer<i32> { .value = &x }; return i32(*p.value); };\n";
+    catpp::Environment ok_env;
+    pointer_env(ok_env);
+    check(run_src(ok_env, ptr_ok, 7), "address into Pointer allowed");
+
+    // 2. Address-of outside Pointer is rejected.
+    catpp::Environment raw_env;
+    check(denied_ptr(raw_env, "pub i32 main() { i32 x = 7; i32* p = &x; return 0; };\n", "address-of outside libAether::Sandbox::Pointer"), "address-of outside Pointer denied");
+
+    // 3. Integer-to-pointer casts are rejected.
+    catpp::Environment int_env;
+    check(denied_ptr(int_env, "pub i32 main() { i32* p = (i32*)42; return 0; };\n", "integer-to-pointer cast"), "integer-to-pointer cast denied");
+
+    // 4. null is rejected as a pointer source.
+    catpp::Environment null_env;
+    check(denied_ptr(null_env, "pub i32 main() { i32* p = null; return 0; };\n", "null"), "null pointer source denied");
+
+    // 5. Pointer returns from extern("C") are rejected.
+    catpp::Environment ext_env;
+    ext_env.allow_extern_c = true;
+    check(denied_ptr(ext_env, "extern(\"C\") { i32* get_ptr(); };\npub i32 main() { i32* p = get_ptr(); return 0; };\n", "return from extern(\"C\")"), "extern C pointer return denied");
+
+    // 6. Function pointers are rejected.
+    catpp::Environment fn_env;
+    check(denied_ptr(fn_env, "i32 helper(i32 x) { return x; };\npub i32 main() { i32(i32) f = &helper; return 0; };\n", "function pointer"), "function pointer denied");
+
+    // 7. Closures that capture by reference are rejected.
+    catpp::Environment cap_env;
+    check(denied_ptr(cap_env, "pub i32 main() { i32 x = 1; let f = [&x](i32 a) => { x = x + a; return x; }; return 0; };\n", "closure capture &"), "closure capture & denied");
+
+    // 8. Strings and arrays are rejected as pointer sources.
+    catpp::Environment str_env;
+    check(denied_ptr(str_env, "pub i32 main() { c8* s = \"hi\"; return 0; };\n", "string or array as pointer"), "string pointer source denied");
+    catpp::Environment arr_env;
+    check(denied_ptr(arr_env, "pub i32 main() { let nums = [u32(10), u32(20)]; i32* p = nums; return 0; };\n", "string or array as pointer"), "array pointer source denied");
+
+    // 9. Pointers inside structs are rejected.
+    catpp::Environment struct_env;
+    struct_env.make_symbol_available<memo::Holder>();
+    check(denied_ptr(struct_env, "struct Holder { i32* p; };\npub i32 main() { i32 x = 1; Holder h = Holder { .p = &x }; return 0; };\n", "pointer in struct"), "pointer in struct denied");
+    check(denied_ptr(struct_env, "struct Holder { i32* p; };\npub i32 main() { Holder h; return 0; };\n", "pointer in struct"), "default pointer in struct denied");
+
+    // 9b. A user type named Evil::Sandbox::Pointer does not get the real
+    // libAether::Sandbox::Pointer privilege.
+    catpp::Environment spoof_env;
+    spoof_env.make_symbol_available<memo::Evil::Sandbox::Pointer>();
+    c8* spoof_src = "namespace Evil { namespace Sandbox { struct Pointer { i32* value; }; }; };\npub i32 main() { i32 x = 7; Evil::Sandbox::Pointer p = Evil::Sandbox::Pointer { .value = &x }; return i32(*p.value); };\n";
+    check(denied_ptr(spoof_env, spoof_src, "pointer in struct"), "spoofed Sandbox::Pointer denied");
+
+    if failures == 0 {
+        libAether::v0::print::print("env_pointer_aetherc: ok\n");
+        return 0;
+    };
+    libAether::v0::print::print("env_pointer_aetherc: %d failed\n", failures);
+    return 1;
+};
+};

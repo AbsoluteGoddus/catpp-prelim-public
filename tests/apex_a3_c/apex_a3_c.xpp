@@ -1,0 +1,86 @@
+@static_include: ["../../include/apex.xpp"];
+bool is_alpha(libAether::v0::alloc::Arena* a, libAether::v0::str::StrView v, libAether::v0::apex::Span sp, void* user) {
+    if v.length != 1 { return false; };
+    return v.data[0] >= 'a' && v.data[0] <= 'z';
+};
+bool is_safe(libAether::v0::alloc::Arena* a, libAether::v0::str::StrView v, libAether::v0::apex::Span sp, void* user) {
+    if v.length != 1 { return false; };
+    return v.data[0] != 'x';
+};
+void show_err(libAether::v0::apex::ApexProgram& s, libAether::v0::alloc::Arena& a) {
+    libAether::v0::str::StrView h = libAether::v0::apex::error_human(a, s.source, s.err);
+    libAether::v0::io::out_n(h.data, h.length);
+    libAether::v0::str::StrView g = libAether::v0::apex::error_agent(a, s.source, s.err);
+    libAether::v0::io::out_n(g.data, g.length);
+};
+bool compile_ok(libAether::v0::alloc::Arena& a, libAether::v0::apex::ApexContext& c, libAether::v0::str::StrView src, libAether::v0::apex::ApexProgram& s) {
+    return libAether::v0::apex::compile_source(a, c, src, s);
+};
+bool compile_err(libAether::v0::str::StrView src, u32 code, bool show) {
+    libAether::v0::alloc::Arena a = libAether::v0::alloc::arena_new();
+    libAether::v0::apex::ApexContext c = libAether::v0::apex::ctx_default();
+    if !libAether::v0::apex::ctx_add_pred(a, c, libAether::v0::str::from_cstr("is_alpha"), &is_alpha, null) { return false; };
+    libAether::v0::apex::ApexProgram s;
+    if libAether::v0::apex::compile_source(a, c, src, s) { return false; };
+    if s.ok { return false; };
+    if s.err.code != code { return false; };
+    if show { show_err(s, a); };
+    return true;
+};
+i32 main() {
+    libAether::v0::alloc::Arena a = libAether::v0::alloc::arena_new();
+    libAether::v0::apex::ApexContext c = libAether::v0::apex::ctx_default();
+    if !libAether::v0::apex::ctx_add_pred(a, c, libAether::v0::str::from_cstr("is_alpha"), &is_alpha, null) { return 1; };
+    if !libAether::v0::apex::ctx_add_pred(a, c, libAether::v0::str::from_cstr("is_safe"), &is_safe, null) { return 2; };
+    libAether::v0::apex::ApexProgram s;
+
+    // Recursive pattern: <?expr> links back to the same definition.
+    if !compile_ok(a, c, libAether::v0::str::from_cstr("<$expr>: 'x' | '(' <?expr> ')'; {0 => <$expr>;}"), s) { return 3; };
+    if s.defs_len != 1 { return 4; };
+    libAether::v0::apex::ApexNode* body = s.defs[0].body;
+    if body->kind != libAether::v0::apex::ApexNodeKind::Alt { return 5; };
+    libAether::v0::apex::ApexNode* fwd = body->kids[1]->kids[1];
+    if fwd->kind != libAether::v0::apex::ApexNodeKind::Forward { return 6; };
+    if fwd->target != body { return 7; };
+    libAether::v0::apex::ApexNode* pref = s.paths[0].body;
+    if pref->kind != libAether::v0::apex::ApexNodeKind::TypeRef || pref->target != body { return 8; };
+
+    // Mutual recursion A -> B -> A.
+    if !compile_ok(a, c, libAether::v0::str::from_cstr("<$a>: 'a' <?b>; <$b>: 'b' <?a>; {0 => <$a>;}"), s) { return 9; };
+    if s.defs_len != 2 { return 10; };
+    libAether::v0::apex::ApexNode* fa = s.defs[0].body->kids[1];
+    libAether::v0::apex::ApexNode* fb = s.defs[1].body->kids[1];
+    if fa->target != s.defs[1].body { return 11; };
+    if fb->target != s.defs[0].body { return 12; };
+
+    // Typed slots: user type, axiom, int shorthand.
+    if !compile_ok(a, c, libAether::v0::str::from_cstr("<$word>: 'a'; {0 => <!w:word> <!n:u32> <!i:int>;}"), s) { return 13; };
+    libAether::v0::apex::ApexNode* seq = s.paths[0].body;
+    if seq->nkids != 3 { return 14; };
+    if seq->kids[0]->kind != libAether::v0::apex::ApexNodeKind::Slot || seq->kids[0]->is_axiom { return 15; };
+    if seq->kids[0]->target != s.defs[0].body { return 16; };
+    if !seq->kids[1]->is_axiom || seq->kids[1]->axiom != libAether::v0::apex::Axiom::U32 { return 17; };
+    if !seq->kids[2]->is_axiom || seq->kids[2]->axiom != libAether::v0::apex::Axiom::Int { return 18; };
+
+    // Slot definition as a slot type.
+    if !compile_ok(a, c, libAether::v0::str::from_cstr("<!word>: <$u32>; {0 => <!w:word>;}"), s) { return 19; };
+    if s.slot_defs_len != 1 { return 20; };
+    if s.paths[0].body->target != s.slot_defs[0].body { return 21; };
+
+    // where clause and predicate resolution.
+    if !compile_ok(a, c, libAether::v0::str::from_cstr("<$alpha>: <$string> where <&is_alpha(x)> & <&is_safe(x)>; {0 => <$alpha>;}"), s) { return 22; };
+    if s.defs[0].body->kind != libAether::v0::apex::ApexNodeKind::Where { return 23; };
+    libAether::v0::apex::ApexNode* cond = s.defs[0].body->kids[1];
+    if cond->kind != libAether::v0::apex::ApexNodeKind::CondAnd { return 24; };
+    if cond->kids[0]->kind != libAether::v0::apex::ApexNodeKind::Pred { return 25; };
+    if s.paths[0].body->target != s.defs[0].body { return 26; };
+
+    // Parse succeeds before finalization; compile fails on unresolved forward.
+    if !compile_err(libAether::v0::str::from_cstr("<$f>: <?missing>; {0 => <$f>;}"), libAether::v0::apex::ApexCode::Unresolved, true) { return 27; };
+    if !compile_err(libAether::v0::str::from_cstr("{0 => <$nope>;}"), libAether::v0::apex::ApexCode::Unresolved, false) { return 28; };
+    if !compile_err(libAether::v0::str::from_cstr("{0 => <?nope>;}"), libAether::v0::apex::ApexCode::Unresolved, false) { return 29; };
+    if !compile_err(libAether::v0::str::from_cstr("{0 => <!x:nope>;}"), libAether::v0::apex::ApexCode::Unresolved, false) { return 30; };
+    if !compile_err(libAether::v0::str::from_cstr("{0 => <&nope()>;}"), libAether::v0::apex::ApexCode::Predicate, true) { return 31; };
+    if !compile_err(libAether::v0::str::from_cstr("{0 => <&is_alpha(q)>;}"), libAether::v0::apex::ApexCode::Predicate, false) { return 32; };
+    return 0;
+};

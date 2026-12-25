@@ -1,0 +1,398 @@
+@static_include: ["../../include/apex.xpp"];
+
+// A user-defined type in its own module. APEX learns this type only through
+// `extend UserTypes::Point by apex::Axiom` below; the compiler is not edited.
+pub module UserTypes {
+    pub struct Point {
+        public:
+        i64 x;
+        i64 y;
+        public:
+        apex::AxiomMatch axiom_read(libAether::v0::str::StrView input, usize pos) {
+            libAether::TL::Var bad = libAether::TL::Var::table();
+            usize n = input.length;
+            if pos + 5 > n { return apex::AxiomMatch { .finished = false, .end = pos, .slots = bad }; };
+            if input.data[pos] != '(' { return apex::AxiomMatch { .finished = false, .end = pos, .slots = bad }; };
+            usize i = pos + 1;
+            i64 x = 0;
+            let anyx = false;
+            while i < n && input.data[i] >= '0' && input.data[i] <= '9' {
+                x = x * 10 + i64(u8(input.data[i]) - 48);
+                anyx = true;
+                i = i + 1;
+            };
+            if !anyx || i >= n || input.data[i] != ',' {
+                return apex::AxiomMatch { .finished = false, .end = pos, .slots = bad };
+            };
+            i = i + 1;
+            i64 y = 0;
+            let anyy = false;
+            while i < n && input.data[i] >= '0' && input.data[i] <= '9' {
+                y = y * 10 + i64(u8(input.data[i]) - 48);
+                anyy = true;
+                i = i + 1;
+            };
+            if !anyy || i >= n || input.data[i] != ')' {
+                return apex::AxiomMatch { .finished = false, .end = pos, .slots = bad };
+            };
+            i = i + 1;
+            libAether::TL::Var members = libAether::TL::Var::table();
+            members.x = x;
+            members.y = y;
+            return apex::AxiomMatch { .finished = true, .end = i, .slots = members };
+        };
+        libAether::v0::str::StrView axiom_write(libAether::TL::Var slots) {
+            let rx = slots.x.as<i64>();
+            let ry = slots.y.as<i64>();
+            i64 x = 0;
+            i64 y = 0;
+            let okx = false;
+            let oky = false;
+            switch (rx) {
+                Result<i64, libAether::TL::VarError>::Success: { x = rx.val; okx = true; };
+                Result<i64, libAether::TL::VarError>::Error: { };
+            };
+            switch (ry) {
+                Result<i64, libAether::TL::VarError>::Success: { y = ry.val; oky = true; };
+                Result<i64, libAether::TL::VarError>::Error: { };
+            };
+            if !okx || !oky { return libAether::v0::str::from_cstr(""); };
+            c8* out = libAether::APEX::text_join("(", libAether::APEX::text_number(x));
+            out = libAether::APEX::text_join(out, ",");
+            out = libAether::APEX::text_join(out, libAether::APEX::text_number(y));
+            out = libAether::APEX::text_join(out, ")");
+            return libAether::v0::str::from_cstr(out);
+        };
+    };
+};
+
+extend UserTypes::Point by apex::Axiom;
+
+comptime u32 ct_axiom() {
+    c8* p = "(5,6)";
+    apex::Conf<typeof(p)> c = { .source = "<@p>: <!pt:Point>;", .axioms = 0 };
+    let r = libAether::APEX::match<typeof(p)>("p", &c, p);
+    switch (r) {
+        Result<apex::Match, apex::Error>::Success: {
+            if !r.val.finished { return 1; };
+            if r.val.end != 5 { return 2; };
+            let rx = r.val.vars.pt.x.as<i64>();
+            switch (rx) {
+                Result<i64, libAether::TL::VarError>::Success: { if rx.val != 5 { return 3; }; };
+                Result<i64, libAether::TL::VarError>::Error: { return 4; };
+            };
+            r.val.vars.pt.x = 8;
+            let s = libAether::APEX::substitute<typeof(p)>(&c, r.val);
+            switch (s) {
+                Result<c8*, apex::Error>::Success: {
+                    if libAether::v0::str::cstr_len(s.val) != 5 { return 5; };
+                    if s.val[1] != '8' { return 6; };
+                };
+                Result<c8*, apex::Error>::Error: { return 7; };
+            };
+            return 0;
+        };
+        Result<apex::Match, apex::Error>::Error: { return 8; };
+    };
+    return 9;
+};
+comptime u32 CT_AXIOM = ct_axiom();
+
+i32 main() {
+    if CT_AXIOM != 0 { return 900 + i32(CT_AXIOM); };
+    c8* data = "42";
+    apex::Conf<typeof(data)> conf = { .source = "<$digits>: <$u32>;\n<@number>: <$digits>;\n", .axioms = 0 };
+    let r = libAether::APEX::match<typeof(data)>("number", &conf, data);
+    switch (r) {
+        Result<apex::Match, apex::Error>::Success: {
+            if !r.val.finished { return 1; };
+            if r.val.end != 2 { return 2; };
+        };
+        Result<apex::Match, apex::Error>::Error: { return 3; };
+    };
+    c8* data2 = "a,b";
+    apex::Conf<typeof(data2)> conf2 = { .source = "<$word>: 'a' | 'b';\n<@pair>: <!names:word[]> ',' <!names:word[]>;\n", .axioms = 0 };
+    let r2 = libAether::APEX::match<typeof(data2)>("pair", &conf2, data2);
+    switch (r2) {
+        Result<apex::Match, apex::Error>::Success: {
+            if !r2.val.finished { return 10; };
+            c8*[] arr = r2.val.vars.names;
+            if arr.length != 2 { return 11; };
+            if arr.data[0][0] != 'a' || arr.data[1][0] != 'b' { return 12; };
+            let ln = r2.val.vars.names;
+            let ra = ln.as<c8*[]>();
+            switch (ra) {
+                Result<c8*[], libAether::TL::VarError>::Success: {
+                    if ra.val.length != 2 { return 13; };
+                };
+                Result<c8*[], libAether::TL::VarError>::Error: { return 14; };
+            };
+            let miss = r2.val.vars.typo.as<u32>();
+            switch (miss) {
+                Result<u32, libAether::TL::VarError>::Success: { return 15; };
+                Result<u32, libAether::TL::VarError>::Error: {
+                    switch (miss.err) {
+                        libAether::TL::VarError::Missing: { };
+                        default: { return 16; };
+                    };
+                };
+            };
+        };
+        Result<apex::Match, apex::Error>::Error: { return 17; };
+    };
+    c8* data3 = "id=42;";
+    apex::Conf<typeof(data3)> conf3 = { .source = "<@eq>: 'id=' <!n:u32> ';';\n", .axioms = 0 };
+    let r3 = libAether::APEX::match<typeof(data3)>("eq", &conf3, data3);
+    switch (r3) {
+        Result<apex::Match, apex::Error>::Success: {
+            if !r3.val.finished { return 20; };
+            r3.val.vars.n = 7;
+            let rs = libAether::APEX::substitute<typeof(data3)>(&conf3, r3.val);
+            switch (rs) {
+                Result<c8*, apex::Error>::Success: {
+                    if libAether::v0::str::cstr_len(rs.val) != 5 { return 21; };
+                    if rs.val[0] != 'i' || rs.val[1] != 'd' || rs.val[2] != '=' || rs.val[3] != '7' || rs.val[4] != ';' { return 22; };
+                };
+                Result<c8*, apex::Error>::Error: { return 23; };
+            };
+        };
+        Result<apex::Match, apex::Error>::Error: { return 24; };
+    };
+    c8* data4 = "id=;";
+    let r4 = libAether::APEX::match<typeof(data3)>("eq", &conf3, data4);
+    switch (r4) {
+        Result<apex::Match, apex::Error>::Success: {
+            if r4.val.finished { return 30; };
+            let rs4 = libAether::APEX::substitute<typeof(data3)>(&conf3, r4.val);
+            switch (rs4) {
+                Result<c8*, apex::Error>::Success: { return 31; };
+                Result<c8*, apex::Error>::Error: {
+                    switch (rs4.err) {
+                        apex::Error::Unfinished: { };
+                        default: { return 33; };
+                    };
+                };
+            };
+        };
+        Result<apex::Match, apex::Error>::Error: { return 32; };
+    };
+
+    // User-defined axiom: read slots, write back through substitute and format.
+    c8* pt = "(3,4)";
+    apex::Conf<typeof(pt)> cp = { .source = "<@p>: <!pt:Point>;", .axioms = 0 };
+    let rp = libAether::APEX::match<typeof(pt)>("p", &cp, pt);
+    switch (rp) {
+        Result<apex::Match, apex::Error>::Success: {
+            if !rp.val.finished { return 200; };
+            if rp.val.end != 5 { return 201; };
+            let rx = rp.val.vars.pt.x.as<i64>();
+            switch (rx) {
+                Result<i64, libAether::TL::VarError>::Success: { if rx.val != 3 { return 202; }; };
+                Result<i64, libAether::TL::VarError>::Error: { return 203; };
+            };
+            let ry = rp.val.vars.pt.y.as<i64>();
+            switch (ry) {
+                Result<i64, libAether::TL::VarError>::Success: { if ry.val != 4 { return 204; }; };
+                Result<i64, libAether::TL::VarError>::Error: { return 205; };
+            };
+            rp.val.vars.pt.x = 9;
+            let rps = libAether::APEX::substitute<typeof(pt)>(&cp, rp.val);
+            switch (rps) {
+                Result<c8*, apex::Error>::Success: {
+                    if libAether::v0::str::cstr_len(rps.val) != 5 { return 206; };
+                    if rps.val[0] != '(' || rps.val[1] != '9' || rps.val[2] != ',' || rps.val[3] != '4' || rps.val[4] != ')' { return 207; };
+                };
+                Result<c8*, apex::Error>::Error: { return 208; };
+            };
+        };
+        Result<apex::Match, apex::Error>::Error: { return 209; };
+    };
+    apex::Conf<typeof(pt)> cpf = { .source = "'P=' <!pt:Point> ';';", .axioms = 0 };
+    libAether::TL::Var pvals = libAether::TL::Var::table();
+    libAether::TL::Var ptab = libAether::TL::Var::table();
+    ptab.x = 7;
+    ptab.y = 8;
+    pvals.pt = ptab;
+    let rpf = libAether::APEX::format<typeof(pt)>(&cpf, pvals);
+    switch (rpf) {
+        Result<c8*, apex::Error>::Success: {
+            if libAether::v0::str::cstr_len(rpf.val) != 8 { return 210; };
+            if rpf.val[0] != 'P' || rpf.val[1] != '=' || rpf.val[2] != '(' || rpf.val[3] != '7' || rpf.val[4] != ',' || rpf.val[5] != '8' || rpf.val[6] != ')' || rpf.val[7] != ';' { return 211; };
+        };
+        Result<c8*, apex::Error>::Error: { return 212; };
+    };
+
+    // Format: single slot, literal-only multi-branch, value-selected branch.
+    c8* fmtdata = "";
+    apex::Conf<typeof(fmtdata)> conf5 = { .source = "'id=' <!n:u32> ';';\n", .axioms = 0 };
+    libAether::TL::Var vals = libAether::TL::Var::table();
+    vals.n = 9;
+    let rf = libAether::APEX::format<typeof(fmtdata)>(&conf5, vals);
+    switch (rf) {
+        Result<c8*, apex::Error>::Success: {
+            if libAether::v0::str::cstr_len(rf.val) != 5 { return 40; };
+            if rf.val[0] != 'i' || rf.val[1] != 'd' || rf.val[2] != '=' || rf.val[3] != '9' || rf.val[4] != ';' { return 41; };
+        };
+        Result<c8*, apex::Error>::Error: { return 42; };
+    };
+    apex::Conf<typeof(fmtdata)> conf6 = { .source = "'a' | 'b';", .axioms = 0 };
+    let rf2 = libAether::APEX::format<typeof(fmtdata)>(&conf6, vals);
+    switch (rf2) {
+        Result<c8*, apex::Error>::Success: {
+            if libAether::v0::str::cstr_len(rf2.val) != 1 { return 43; };
+            if rf2.val[0] != 'a' { return 44; };
+        };
+        Result<c8*, apex::Error>::Error: { return 45; };
+    };
+    apex::Conf<typeof(fmtdata)> conf7 = { .source = "<!x:u32> 'x' | <!y:u32> 'y' | 'none';", .axioms = 0 };
+    libAether::TL::Var bvals = libAether::TL::Var::table();
+    bvals.y = 7;
+    let rf3 = libAether::APEX::format<typeof(fmtdata)>(&conf7, bvals);
+    switch (rf3) {
+        Result<c8*, apex::Error>::Success: {
+            if libAether::v0::str::cstr_len(rf3.val) != 2 { return 46; };
+            if rf3.val[0] != '7' || rf3.val[1] != 'y' { return 47; };
+        };
+        Result<c8*, apex::Error>::Error: { return 48; };
+    };
+    libAether::TL::Var both = libAether::TL::Var::table();
+    both.x = 1;
+    both.y = 2;
+    let rf4 = libAether::APEX::format<typeof(fmtdata)>(&conf7, both);
+    switch (rf4) {
+        Result<c8*, apex::Error>::Success: {
+            if libAether::v0::str::cstr_len(rf4.val) != 2 { return 49; };
+            if rf4.val[0] != '1' || rf4.val[1] != 'x' { return 50; };
+        };
+        Result<c8*, apex::Error>::Error: { return 51; };
+    };
+    libAether::TL::Var none = libAether::TL::Var::table();
+    let rf5 = libAether::APEX::format<typeof(fmtdata)>(&conf7, none);
+    switch (rf5) {
+        Result<c8*, apex::Error>::Success: {
+            if libAether::v0::str::cstr_len(rf5.val) != 4 { return 52; };
+        };
+        Result<c8*, apex::Error>::Error: { return 53; };
+    };
+
+    // Bare unnamed entry: explicit parameter; named default stays the default.
+    c8* udata = "42!";
+    apex::Conf<typeof(udata)> cub = { .source = "<!n:u32> '!';\n", .axioms = 0 };
+    apex::Conf<typeof(udata)> cun = { .source = "<@named>: 'x';\n", .axioms = 0 };
+    let ru0 = libAether::APEX::match<typeof(udata)>("", &cub, udata);
+    switch (ru0) {
+        Result<apex::Match, apex::Error>::Success: { return 60; };
+        Result<apex::Match, apex::Error>::Error: {
+            switch (ru0.err) {
+                apex::Error::NoEntry: { };
+                default: { return 61; };
+            };
+        };
+    };
+    let ru1 = libAether::APEX::match<typeof(udata)>("", &cub, udata, true);
+    switch (ru1) {
+        Result<apex::Match, apex::Error>::Success: {
+            if !ru1.val.finished { return 62; };
+            if ru1.val.end != 3 { return 63; };
+        };
+        Result<apex::Match, apex::Error>::Error: { return 64; };
+    };
+    c8* ndata = "x";
+    let ru2 = libAether::APEX::match<typeof(ndata)>("named", &cun, ndata);
+    switch (ru2) {
+        Result<apex::Match, apex::Error>::Success: { if !ru2.val.finished { return 65; }; };
+        Result<apex::Match, apex::Error>::Error: { return 66; };
+    };
+
+    // Every apex::Error variant.
+    apex::Conf<typeof(data)>* badc = null;
+    let er1 = libAether::APEX::match<typeof(data)>("number", badc, data);
+    switch (er1) {
+        Result<apex::Match, apex::Error>::Success: { return 70; };
+        Result<apex::Match, apex::Error>::Error: {
+            switch (er1.err) {
+                apex::Error::InvalidArgument: {
+                    c8* d = er1.err.detail;
+                    if d == null || libAether::v0::str::cstr_len(d) == 0 { return 71; };
+                };
+                default: { return 72; };
+            };
+        };
+    };
+    apex::Conf<typeof(data)> badsrc = { .source = "<@x>:", .axioms = 0 };
+    let er2 = libAether::APEX::match<typeof(data)>("x", &badsrc, data);
+    switch (er2) {
+        Result<apex::Match, apex::Error>::Success: { return 73; };
+        Result<apex::Match, apex::Error>::Error: {
+            switch (er2.err) {
+                apex::Error::CompileError: {
+                    c8* m = er2.err.message;
+                    if er2.err.code == 0 || m == null || libAether::v0::str::cstr_len(m) == 0 { return 74; };
+                };
+                default: { return 75; };
+            };
+        };
+    };
+    apex::Conf<typeof(data)> okconf = { .source = "'a';", .axioms = 0 };
+    let er3 = libAether::APEX::match<typeof(data)>("missing", &okconf, data);
+    switch (er3) {
+        Result<apex::Match, apex::Error>::Success: { return 76; };
+        Result<apex::Match, apex::Error>::Error: {
+            switch (er3.err) {
+                apex::Error::NoEntry: {
+                    c8* en = er3.err.entry;
+                    if en == null || libAether::v0::str::cstr_len(en) == 0 { return 77; };
+                };
+                default: { return 78; };
+            };
+        };
+    };
+    libAether::TL::Var empty = libAether::TL::Var::table();
+    let er4 = libAether::APEX::format<typeof(fmtdata)>(&conf5, empty);
+    switch (er4) {
+        Result<c8*, apex::Error>::Success: { return 79; };
+        Result<c8*, apex::Error>::Error: {
+            switch (er4.err) {
+                apex::Error::MissingSlot: {
+                    c8* nm = er4.err.missing;
+                    if nm[0] != 'n' { return 80; };
+                };
+                default: { return 81; };
+            };
+        };
+    };
+    apex::Conf<typeof(fmtdata)> conf8 = { .source = "<!a:u32> | <!b:u32>;", .axioms = 0 };
+    let er5 = libAether::APEX::format<typeof(fmtdata)>(&conf8, empty);
+    switch (er5) {
+        Result<c8*, apex::Error>::Success: { return 82; };
+        Result<c8*, apex::Error>::Error: {
+            switch (er5.err) {
+                apex::Error::NoChoice: { };
+                default: { return 83; };
+            };
+        };
+    };
+    apex::Conf<typeof(fmtdata)> conf9 = { .source = "<@eq>: <!n:u32>;", .axioms = 0 };
+    c8* fdata = "7";
+    let er6 = libAether::APEX::match<typeof(fdata)>("eq", &conf9, fdata);
+    switch (er6) {
+        Result<apex::Match, apex::Error>::Success: {
+            er6.val.vars = libAether::TL::Var::table();
+            let er6s = libAether::APEX::substitute<typeof(fmtdata)>(&conf9, er6.val);
+            switch (er6s) {
+                Result<c8*, apex::Error>::Success: { return 84; };
+                Result<c8*, apex::Error>::Error: {
+                    switch (er6s.err) {
+                        apex::Error::SlotTypo: {
+                            c8* nm = er6s.err.typo;
+                            if nm[0] != 'n' { return 85; };
+                        };
+                        default: { return 86; };
+                    };
+                };
+            };
+        };
+        Result<apex::Match, apex::Error>::Error: { return 87; };
+    };
+    return 0;
+};

@@ -1,0 +1,68 @@
+@static_include: ["../../include/apex.xpp"];
+i64 dummy_prim(libAether::v0::alloc::Arena* a, libAether::v0::str::StrView v, usize pos, libAether::v0::apex::Span sp, void* user) {
+    return -1;
+};
+libAether::v0::apex::Unit mk_unit(c8* text, c8* label, u32 flags) {
+    libAether::v0::apex::Unit u;
+    u.text = libAether::v0::str::from_cstr(text);
+    u.alt = libAether::v0::str::StrView { .data = "", .length = 0 };
+    u.label = libAether::v0::str::from_cstr(label);
+    u.raw = libAether::v0::str::from_cstr(text);
+    u.detail = libAether::v0::str::StrView { .data = "", .length = 0 };
+    u.flags = flags;
+    u.node_id = 0;
+    u.byte_start = 0;
+    u.byte_end = 0;
+    return u;
+};
+bool eq_sv(libAether::v0::str::StrView a, c8* b) {
+    return libAether::v0::str::eq(a, libAether::v0::str::from_cstr(b));
+};
+i32 main() {
+    libAether::v0::alloc::Arena a = libAether::v0::alloc::arena_new();
+    libAether::v0::apex::ApexContext c = libAether::v0::apex::ctx_default();
+    if !libAether::v0::apex::ctx_add_prim(a, c, libAether::v0::str::from_cstr("token"), &dummy_prim, null) { return 1; };
+    if !libAether::v0::apex::ctx_add_prim(a, c, libAether::v0::str::from_cstr("punct"), &dummy_prim, null) { return 1; };
+    if !libAether::v0::apex::ctx_add_prim(a, c, libAether::v0::str::from_cstr("ident"), &dummy_prim, null) { return 1; };
+    libAether::v0::apex::ApexProgram s;
+    if !libAether::v0::apex::compile_source(a, c, libAether::v0::str::from_cstr("{0 => <!name:ident> '=' <!val:u32> ';';} {1 => '=' <!v:u32> ';';} {2 => <!t1:token> <!p:punct> <!t2:token>;}"), s) { return 2; };
+
+    libAether::v0::apex::Unit* u = libAether::v0::alloc::arena_alloc_type<libAether::v0::apex::Unit>(a, 4);
+    if u == null { return 3; };
+    u[0] = mk_unit("foo", "ident", 1);
+    u[1] = mk_unit("=", "punct", 5);
+    u[2] = mk_unit("42", "int", 1);
+    u[3] = mk_unit(";", "punct", 5);
+
+    libAether::v0::apex::MatchResult r = libAether::v0::apex::match_units_path(a, c, s, 0, u, 4);
+    if !r.found_path || !r.finished || r.path_id != 0 { return 4; };
+    if r.start != 0 || r.end != 4 || r.slots_len != 2 { return 5; };
+    libAether::v0::apex::SlotValue* sn = libAether::v0::apex::result_slot(r, libAether::v0::str::from_cstr("name"));
+    libAether::v0::apex::SlotValue* sv = libAether::v0::apex::result_slot(r, libAether::v0::str::from_cstr("val"));
+    if sn == null || sv == null { return 6; };
+    if !eq_sv(sn->raw, "foo") || sn->value.start != 0 || sn->value.end != 1 { return 7; };
+    if !libAether::v0::apex::val_is_int(sv->value) || libAether::v0::apex::val_as_int(sv->value) != 42 { return 8; };
+    if sv->value.start != 2 || sv->value.end != 3 || !eq_sv(sv->raw, "42") { return 9; };
+
+    // Match at an offset (unit index 1).
+    libAether::v0::apex::MatchResult r1 = libAether::v0::apex::match_units_path_at(a, c, s, 1, u, 4, 1);
+    if !r1.found_path || !r1.finished || r1.start != 1 || r1.end != 4 { return 10; };
+    libAether::v0::apex::SlotValue* s1v = libAether::v0::apex::result_slot(r1, libAether::v0::str::from_cstr("v"));
+    if s1v == null || libAether::v0::apex::val_as_int(s1v->value) != 42 || s1v->value.start != 2 { return 11; };
+
+    // Default path is path 0.
+    libAether::v0::apex::MatchResult r2 = libAether::v0::apex::match_units_default(a, c, s, u, 4);
+    if !r2.found_path || !r2.finished || r2.path_id != 0 || r2.end != 4 { return 12; };
+    libAether::v0::apex::MatchResult rp = libAether::v0::apex::match_units_path(a, c, s, 2, u, 4);
+    if !rp.found_path || !rp.finished || rp.end != 3 || rp.slots_len != 3 { return 13; };
+    libAether::v0::apex::SlotValue* st1 = libAether::v0::apex::result_slot(rp, libAether::v0::str::from_cstr("t1"));
+    libAether::v0::apex::SlotValue* spu = libAether::v0::apex::result_slot(rp, libAether::v0::str::from_cstr("p"));
+    libAether::v0::apex::SlotValue* st2 = libAether::v0::apex::result_slot(rp, libAether::v0::str::from_cstr("t2"));
+    if st1 == null || spu == null || st2 == null { return 14; };
+    if !eq_sv(st1->raw, "foo") || !eq_sv(spu->raw, "=") || !eq_sv(st2->raw, "42") { return 15; };
+
+    // Partial match on a short stream.
+    libAether::v0::apex::MatchResult rp2 = libAether::v0::apex::match_units_path(a, c, s, 0, u, 2);
+    if !rp2.found_path || rp2.finished { return 16; };
+    return 0;
+};

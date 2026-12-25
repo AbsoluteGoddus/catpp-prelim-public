@@ -1,0 +1,315 @@
+
+@c_include: ["stdio.h", "stdlib.h", "math.h"];
+@c_link: ["m"];
+
+extern("C") {
+    i32 getchar();
+    i32 printf(c8* fmt, ...);
+
+    void* malloc(usize size);
+    void* realloc(void* ptr, usize size);
+    void free(void* ptr);
+
+    f64 strtod(c8* str, c8** endptr);
+
+    f64 sqrt(f64 value);
+    f64 log(f64 value);
+    f64 pow(f64 base, f64 exponent);
+    f64 fmod(f64 x, f64 y);
+};
+
+bool is_digit(c8 c) {
+    return c >= '0' && c <= '9';
+};
+
+void skip_whitespace(c8* input, usize* pos) {
+    while (input[*pos] == ' ' ||
+           input[*pos] == '\t' ||
+           input[*pos] == '\r' ||
+           input[*pos] == '\n') {
+        *pos += 1;
+    };
+};
+
+f64 parse_primary(c8* input, usize* pos, bool* error) {
+    skip_whitespace(input, pos);
+
+    c8 c = input[*pos];
+
+    if (c == '(') {
+        *pos += 1;
+
+        f64 value = parse_expression(input, pos, error);
+
+        skip_whitespace(input, pos);
+
+        if (input[*pos] != ')') {
+            *error = true;
+            return 0.0;
+        };
+
+        *pos += 1;
+        return value;
+    };
+
+    if (c == 's' &&
+        input[*pos + 1] == 'q' &&
+        input[*pos + 2] == 'r' &&
+        input[*pos + 3] == 't') {
+
+        *pos += 4;
+        skip_whitespace(input, pos);
+
+        if (input[*pos] != '(') {
+            *error = true;
+            return 0.0;
+        };
+
+        *pos += 1;
+
+        f64 value = parse_expression(input, pos, error);
+
+        skip_whitespace(input, pos);
+
+        if (input[*pos] != ')') {
+            *error = true;
+            return 0.0;
+        };
+
+        *pos += 1;
+
+        if (value < 0.0) {
+            *error = true;
+            return 0.0;
+        };
+
+        return sqrt(value);
+    };
+
+    if (c == 'l' &&
+        input[*pos + 1] == 'o' &&
+        input[*pos + 2] == 'g') {
+
+        *pos += 3;
+        skip_whitespace(input, pos);
+
+        if (input[*pos] != '(') {
+            *error = true;
+            return 0.0;
+        };
+
+        *pos += 1;
+
+        f64 value = parse_expression(input, pos, error);
+
+        skip_whitespace(input, pos);
+
+        if (input[*pos] != ')') {
+            *error = true;
+            return 0.0;
+        };
+
+        *pos += 1;
+
+        if (value <= 0.0) {
+            *error = true;
+            return 0.0;
+        };
+
+        return log(value);
+    };
+
+    if (is_digit(c) || c == '.') {
+        c8* start = input + *pos;
+        c8* end = null;
+
+        f64 value = strtod(start, &end);
+
+        if (end == start) {
+            *error = true;
+            return 0.0;
+        };
+
+        while (input + *pos != end) {
+            *pos += 1;
+        };
+
+        return value;
+    };
+
+    *error = true;
+    return 0.0;
+};
+
+f64 parse_unary(c8* input, usize* pos, bool* error) {
+    skip_whitespace(input, pos);
+
+    if (input[*pos] == '+') {
+        *pos += 1;
+        return parse_unary(input, pos, error);
+    };
+
+    if (input[*pos] == '-') {
+        *pos += 1;
+        return -parse_unary(input, pos, error);
+    };
+
+    return parse_power(input, pos, error);
+};
+
+f64 parse_power(c8* input, usize* pos, bool* error) {
+    f64 base = parse_primary(input, pos, error);
+
+    if (*error) {
+        return 0.0;
+    };
+
+    skip_whitespace(input, pos);
+
+    if (input[*pos] == '^') {
+        *pos += 1;
+
+        f64 exponent = parse_unary(input, pos, error);
+
+        if (*error) {
+            return 0.0;
+        };
+
+        return pow(base, exponent);
+    };
+
+    return base;
+};
+
+f64 parse_term(c8* input, usize* pos, bool* error) {
+    f64 value = parse_unary(input, pos, error);
+
+    while (!*error) {
+        skip_whitespace(input, pos);
+
+        c8 op = input[*pos];
+
+        if (op != '*' && op != '/' && op != '%') {
+            break;
+        };
+
+        *pos += 1;
+
+        f64 rhs = parse_unary(input, pos, error);
+
+        if (*error) {
+            return 0.0;
+        };
+
+        if (op == '*') {
+            value *= rhs;
+        }
+        else if (op == '/') {
+            if (rhs == 0.0) {
+                *error = true;
+                return 0.0;
+            };
+
+            value /= rhs;
+        }
+        else {
+            if (rhs == 0.0) {
+                *error = true;
+                return 0.0;
+            };
+
+            value = fmod(value, rhs);
+        };
+    };
+
+    return value;
+};
+
+f64 parse_expression(c8* input, usize* pos, bool* error) {
+    f64 value = parse_term(input, pos, error);
+
+    while (!*error) {
+        skip_whitespace(input, pos);
+
+        c8 op = input[*pos];
+
+        if (op != '+' && op != '-') {
+            break;
+        };
+
+        *pos += 1;
+
+        f64 rhs = parse_term(input, pos, error);
+
+        if (*error) {
+            return 0.0;
+        };
+
+        if (op == '+') {
+            value += rhs;
+        }
+        else {
+            value -= rhs;
+        };
+    };
+
+    return value;
+};
+
+i32 main() {
+    usize capacity = 64;
+    usize length = 0;
+
+    c8* input = malloc(capacity);
+
+    if (input == null) {
+        printf("Error: allocation failed\n");
+        return 1;
+    };
+
+    printf("> ");
+
+    i32 ch = getchar();
+
+    while (ch != '\n' && ch != -1) {
+        if (length + 1 >= capacity) {
+            capacity *= 2;
+
+            c8* grown = realloc(input, capacity);
+
+            if (grown == null) {
+                free(input);
+                printf("Error: allocation failed\n");
+                return 1;
+            };
+
+            input = grown;
+        };
+
+        input[length] = ch;
+        length += 1;
+
+        ch = getchar();
+    };
+
+    input[length] = '\0';
+
+    usize pos = 0;
+    bool error = false;
+
+    f64 result = parse_expression(input, &pos, &error);
+
+    skip_whitespace(input, &pos);
+
+    if (error || pos != length) {
+        printf("Error: invalid expression\n");
+        free(input);
+        return 2;
+    };
+
+    printf("%g\n", result);
+
+    free(input);
+
+    return 0;
+};

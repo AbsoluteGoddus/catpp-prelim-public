@@ -1,0 +1,117 @@
+@static_include: ["../../include/libAether/Net.xpp"];
+
+i32 main() {
+    libAether::Net::Listener l;
+    libAether::v0::alloc::Result<u16, libAether::Net::Error> lr = l.start(0u16);
+    u16 port = 0u16;
+    switch (lr) {
+        libAether::v0::alloc::Result<u16, libAether::Net::Error>::Success: { port = lr.val; };
+        libAether::v0::alloc::Result<u16, libAether::Net::Error>::Error: { return 1; };
+    };
+    if port == 0u16 { return 2; };
+
+    // Accept with no pending connection must time out quickly, not hang.
+    libAether::v0::alloc::Result<libAether::Net::Connection, libAether::Net::Error> lt = l.accept_one(100u32);
+    switch (lt) {
+        libAether::v0::alloc::Result<libAether::Net::Connection, libAether::Net::Error>::Success: { lt.val.close(); return 21; };
+        libAether::v0::alloc::Result<libAether::Net::Connection, libAether::Net::Error>::Error: {
+            switch (lt.err) {
+                libAether::Net::Error::TimedOut: { };
+                default: { return 22; };
+            };
+        };
+    };
+
+    libAether::Net::Connection client;
+    libAether::v0::alloc::Result<bool, libAether::Net::Error> cr = client.connect_loopback(port);
+    switch (cr) {
+        libAether::v0::alloc::Result<bool, libAether::Net::Error>::Success: { if !cr.val { return 3; }; };
+        libAether::v0::alloc::Result<bool, libAether::Net::Error>::Error: { return 4; };
+    };
+
+    libAether::Net::Connection server;
+    libAether::v0::alloc::Result<libAether::Net::Connection, libAether::Net::Error> ar = l.accept_one(2000u32);
+    switch (ar) {
+        libAether::v0::alloc::Result<libAether::Net::Connection, libAether::Net::Error>::Success: { server = ar.val; };
+        libAether::v0::alloc::Result<libAether::Net::Connection, libAether::Net::Error>::Error: { return 5; };
+    };
+
+    // No data yet: a short read timeout must fail loudly, not hang.
+    libAether::v0::alloc::Result<libAether::String, libAether::Net::Error> tr = server.read_up_to(8usize, 100u32);
+    switch (tr) {
+        libAether::v0::alloc::Result<libAether::String, libAether::Net::Error>::Success: { tr.val.destroy(); return 6; };
+        libAether::v0::alloc::Result<libAether::String, libAether::Net::Error>::Error: {
+            switch (tr.err) {
+                libAether::Net::Error::TimedOut: { };
+                default: { return 7; };
+            };
+        };
+    };
+
+    libAether::String request;
+    request.append_cstr("hello");
+    libAether::v0::alloc::Result<usize, libAether::Net::Error> wr = client.write_all(request, 2000u32);
+    switch (wr) {
+        libAether::v0::alloc::Result<usize, libAether::Net::Error>::Success: { if wr.val != 5 { request.destroy(); return 8; }; };
+        libAether::v0::alloc::Result<usize, libAether::Net::Error>::Error: { request.destroy(); return 9; };
+    };
+    request.destroy();
+
+    libAether::v0::alloc::Result<libAether::String, libAether::Net::Error> rr = server.read_up_to(64usize, 2000u32);
+    switch (rr) {
+        libAether::v0::alloc::Result<libAether::String, libAether::Net::Error>::Success: {
+            if !rr.val.equals_cstr("hello") { rr.val.destroy(); return 10; };
+            rr.val.destroy();
+        };
+        libAether::v0::alloc::Result<libAether::String, libAether::Net::Error>::Error: { return 11; };
+    };
+
+    // Reply in the other direction, also through the String API.
+    libAether::String reply;
+    reply.append_cstr("pong!");
+    wr = server.write_all(reply, 2000u32);
+    switch (wr) {
+        libAether::v0::alloc::Result<usize, libAether::Net::Error>::Success: { if wr.val != 5 { reply.destroy(); return 12; }; };
+        libAether::v0::alloc::Result<usize, libAether::Net::Error>::Error: { reply.destroy(); return 13; };
+    };
+    reply.destroy();
+
+    rr = client.read_up_to(64usize, 2000u32);
+    switch (rr) {
+        libAether::v0::alloc::Result<libAether::String, libAether::Net::Error>::Success: {
+            if !rr.val.equals_cstr("pong!") { rr.val.destroy(); return 14; };
+            rr.val.destroy();
+        };
+        libAether::v0::alloc::Result<libAether::String, libAether::Net::Error>::Error: { return 15; };
+    };
+
+    // Binary bytes, including NUL, survive read and write.
+    libAether::String bin;
+    bin.append_byte(u8('a'));
+    bin.append_byte(0);
+    bin.append_byte(u8('b'));
+    wr = client.write_all(bin, 2000u32);
+    switch (wr) {
+        libAether::v0::alloc::Result<usize, libAether::Net::Error>::Success: { if wr.val != 3 { bin.destroy(); return 16; }; };
+        libAether::v0::alloc::Result<usize, libAether::Net::Error>::Error: { bin.destroy(); return 17; };
+    };
+    bin.destroy();
+    rr = server.read_up_to(8usize, 2000u32);
+    switch (rr) {
+        libAether::v0::alloc::Result<libAether::String, libAether::Net::Error>::Success: {
+            if rr.val.length() != 3 { rr.val.destroy(); return 18; };
+            if rr.val.byte_at(0) != u8('a') || rr.val.byte_at(1) != 0 || rr.val.byte_at(2) != u8('b') { rr.val.destroy(); return 19; };
+            rr.val.destroy();
+        };
+        libAether::v0::alloc::Result<libAether::String, libAether::Net::Error>::Error: { return 20; };
+    };
+
+    // Close cleanly; close is safe to call twice.
+    client.close();
+    client.close();
+    server.close();
+    server.close();
+    l.close();
+    l.close();
+    return 0;
+};

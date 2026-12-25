@@ -1,0 +1,82 @@
+@static_include: ["../../include/apex.xpp"];
+bool compile_ok(libAether::v0::alloc::Arena& a, libAether::v0::apex::ApexContext& c, libAether::v0::str::StrView src, libAether::v0::apex::ApexProgram& s) {
+    if !libAether::v0::apex::compile_source(a, c, src, s) {
+        libAether::v0::print::print("compile failed %u: %s\n", s.err.code, s.err.message.data);
+        return false;
+    };
+    return true;
+};
+bool eq_sv(libAether::v0::str::StrView a, c8* b) {
+    return libAether::v0::str::eq(a, libAether::v0::str::from_cstr(b));
+};
+i32 main() {
+    libAether::v0::alloc::Arena a = libAether::v0::alloc::arena_new();
+    libAether::v0::apex::ApexContext c = libAether::v0::apex::ctx_default();
+
+    // Exponential backtracking pattern without a trailing b. Memoization
+    // keeps the number of cached definition states linear in input length.
+    {
+        libAether::v0::apex::ApexProgram s;
+        if !compile_ok(a, c, libAether::v0::str::from_cstr("<$a>: 'a' <$a> | 'a'; {0 => <$a> 'b';}"), s) { return 1; };
+        libAether::v0::apex::MatchResult r = libAether::v0::apex::match_path(a, c, s, 0, libAether::v0::str::from_cstr("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        if !r.found_path || r.finished { return 2; };
+        if r.end != 32 { return 3; };
+        if r.memo_entries < 30 || r.memo_entries > 40 { return 4; };
+    };
+
+    // Recursive pattern with a continuation that forces backtracking.
+    {
+        libAether::v0::apex::ApexProgram s;
+        if !compile_ok(a, c, libAether::v0::str::from_cstr("<$a>: 'a' 'a' <$a> | 'a' <$a> | 'a'; {0 => <$a> 'b';}"), s) { return 5; };
+        libAether::v0::apex::MatchResult r = libAether::v0::apex::match_path(a, c, s, 0, libAether::v0::str::from_cstr("aaaaaab"));
+        if !r.found_path || !r.finished || r.end != 7 { return 6; };
+    };
+
+    // Same definition and position with different slot environments must use
+    // separate cache entries.
+    {
+        libAether::v0::apex::ApexProgram s;
+        if !compile_ok(a, c, libAether::v0::str::from_cstr("<$use>: <!q>; {0 => (<!q:char> 'x' | 'a' <!q:char>) <$use>;}"), s) { return 7; };
+        libAether::v0::apex::MatchResult r = libAether::v0::apex::match_path(a, c, s, 0, libAether::v0::str::from_cstr("axx"));
+        if !r.found_path || !r.finished || r.end != 3 { return 8; };
+    };
+
+    // A cached outcome is reused by a later alternative at the same state.
+    {
+        libAether::v0::apex::ApexProgram s;
+        if !compile_ok(a, c, libAether::v0::str::from_cstr("<$d>: 'a'; {0 => (<$d> 'b') | <$d>;}"), s) { return 9; };
+        libAether::v0::apex::MatchResult r = libAether::v0::apex::match_path(a, c, s, 0, libAether::v0::str::from_cstr("a"));
+        if !r.found_path || !r.finished || r.end != 1 { return 10; };
+        if r.memo_hits != 1 || r.memo_entries != 1 { return 11; };
+    };
+
+    // Typed slot definitions go through the memoized definition path and keep
+    // their raw span.
+    {
+        libAether::v0::apex::ApexProgram s;
+        if !compile_ok(a, c, libAether::v0::str::from_cstr("<$word>: 'a' <$word> | 'a'; {0 => <!w:word> 'b';}"), s) { return 12; };
+        libAether::v0::apex::MatchResult r = libAether::v0::apex::match_path(a, c, s, 0, libAether::v0::str::from_cstr("aaab"));
+        if !r.found_path || !r.finished || r.end != 4 || r.slots_len != 1 { return 13; };
+        libAether::v0::apex::SlotValue* sw = libAether::v0::apex::result_slot(r, libAether::v0::str::from_cstr("w"));
+        if sw == null || !eq_sv(sw->raw, "aaa") { return 14; };
+    };
+
+    // Lazy repetition inside a definition still tries shorter outcomes first.
+    {
+        libAether::v0::apex::ApexProgram s;
+        if !compile_ok(a, c, libAether::v0::str::from_cstr("<$as>: 'a'*; {0 => <$as> 'b';}"), s) { return 15; };
+        libAether::v0::apex::MatchResult r = libAether::v0::apex::match_path(a, c, s, 0, libAether::v0::str::from_cstr("aaab"));
+        if !r.found_path || !r.finished || r.end != 4 { return 16; };
+    };
+
+    // Partial match reporting through a memoized definition still reports the
+    // matched prefix.
+    {
+        libAether::v0::apex::ApexProgram s;
+        if !compile_ok(a, c, libAether::v0::str::from_cstr("<$pair>: 'ab'; {0 => <$pair> 'cd';}"), s) { return 17; };
+        libAether::v0::apex::MatchResult r = libAether::v0::apex::match_path(a, c, s, 0, libAether::v0::str::from_cstr("abXY"));
+        if !r.found_path || r.finished || r.end != 2 { return 18; };
+    };
+
+    return 0;
+};

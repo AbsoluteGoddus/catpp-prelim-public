@@ -1,0 +1,117 @@
+@static_include: ["../../include/apex.xpp"];
+bool compile_ok(libAether::v0::alloc::Arena& a, libAether::v0::apex::ApexContext& c, libAether::v0::str::StrView src, libAether::v0::apex::ApexProgram& s) {
+    if !libAether::v0::apex::compile_source(a, c, src, s) {
+        libAether::v0::print::print("compile failed %u: %s\n", s.err.code, s.err.message.data);
+        return false;
+    };
+    return true;
+};
+bool eq_sv(libAether::v0::str::StrView a, c8* b) {
+    return libAether::v0::str::eq(a, libAether::v0::str::from_cstr(b));
+};
+i32 main() {
+    libAether::v0::alloc::Arena a = libAether::v0::alloc::arena_new();
+    libAether::v0::apex::ApexContext c = libAether::v0::apex::ctx_default();
+    libAether::v0::apex::ApexProgram s;
+    libAether::v0::str::StrView src = libAether::v0::str::from_cstr("<$digit>: '0' | '1' | '2' | '3' | '4' | '5' | '6' | '7' | '8' | '9'; {0 => <$digit>+ ';';} {5 => ' ' <!n:u32> ' ' ';';} {9 => <!x:u8> ',' <!x:u8>;}");
+    if !compile_ok(a, c, src, s) { return 1; };
+    if s.paths_len != 3 { return 2; };
+
+    // Path 0 matches a prefix and finishes.
+    libAether::v0::apex::MatchResult r0 = libAether::v0::apex::match_path(a, c, s, 0, libAether::v0::str::from_cstr("123;"));
+    if !r0.found_path || !r0.finished || r0.path_id != 0 { return 3; };
+    if r0.start != 0 || r0.end != 4 { return 4; };
+    if !eq_sv(r0.text, "123;") || r0.slots_len != 0 { return 5; };
+
+    // Path 5 with a typed slot.
+    libAether::v0::apex::MatchResult r5 = libAether::v0::apex::match_path(a, c, s, 5, libAether::v0::str::from_cstr(" 42 ; extra"));
+    if !r5.found_path || !r5.finished { return 6; };
+    if r5.end != 5 || !eq_sv(r5.text, " 42 ;") { return 7; };
+    if r5.slots_len != 1 { return 8; };
+    libAether::v0::apex::SlotValue* sn = libAether::v0::apex::result_slot(r5, libAether::v0::str::from_cstr("n"));
+    if sn == null { return 9; };
+    if !libAether::v0::apex::val_is_int(sn->value) || libAether::v0::apex::val_as_int(sn->value) != 42 { return 10; };
+    if sn->value.start != 1 || sn->value.end != 3 { return 11; };
+    if !eq_sv(sn->raw, "42") { return 12; };
+
+    // Partial match: finished=false with the portion matched so far and its slot.
+    libAether::v0::apex::MatchResult rpart = libAether::v0::apex::match_path(a, c, s, 5, libAether::v0::str::from_cstr(" 4x ;"));
+    if !rpart.found_path || rpart.finished { return 13; };
+    if rpart.end != 2 || !eq_sv(rpart.text, " 4") { return 14; };
+    if rpart.slots_len != 1 { return 15; };
+    libAether::v0::apex::SlotValue* pn = libAether::v0::apex::result_slot(rpart, libAether::v0::str::from_cstr("n"));
+    if pn == null || !libAether::v0::apex::val_is_int(pn->value) || libAether::v0::apex::val_as_int(pn->value) != 4 { return 16; };
+    if pn->value.start != 1 || pn->value.end != 2 { return 17; };
+
+    // Missing path.
+    libAether::v0::apex::MatchResult rmiss = libAether::v0::apex::match_path(a, c, s, 77, libAether::v0::str::from_cstr("abc"));
+    if rmiss.found_path || rmiss.finished || rmiss.end != 0 || rmiss.slots_len != 0 { return 18; };
+
+    // Default path is 0.
+    libAether::v0::apex::MatchResult rdef = libAether::v0::apex::match_default(a, c, s, libAether::v0::str::from_cstr("45;"));
+    if !rdef.found_path || !rdef.finished || rdef.end != 3 { return 19; };
+
+    // Overwrite keeps the latest slot value and span.
+    libAether::v0::apex::MatchResult r9 = libAether::v0::apex::match_path(a, c, s, 9, libAether::v0::str::from_cstr("12,34"));
+    if !r9.finished || r9.end != 5 || r9.slots_len != 1 { return 20; };
+    libAether::v0::apex::SlotValue* sx = libAether::v0::apex::result_slot(r9, libAether::v0::str::from_cstr("x"));
+    if sx == null || libAether::v0::apex::val_as_int(sx->value) != 34 { return 21; };
+    if sx->value.start != 3 || sx->value.end != 5 || !eq_sv(sx->raw, "34") { return 22; };
+
+    // Distinct slots.
+    {
+        libAether::v0::apex::ApexProgram s2;
+        if !compile_ok(a, c, libAether::v0::str::from_cstr("{0 => <!x:u8> ',' <!y:u8>;}"), s2) { return 23; };
+        libAether::v0::apex::MatchResult rr = libAether::v0::apex::match_default(a, c, s2, libAether::v0::str::from_cstr("12,34"));
+        if !rr.finished || rr.slots_len != 2 { return 24; };
+        libAether::v0::apex::SlotValue* vx = libAether::v0::apex::result_slot(rr, libAether::v0::str::from_cstr("x"));
+        libAether::v0::apex::SlotValue* vy = libAether::v0::apex::result_slot(rr, libAether::v0::str::from_cstr("y"));
+        if vx == null || vy == null { return 25; };
+        if vx->value.start != 0 || vx->value.end != 2 || !eq_sv(vx->raw, "12") { return 26; };
+        if vy->value.start != 3 || vy->value.end != 5 || !eq_sv(vy->raw, "34") { return 27; };
+    };
+
+    // Default path 0 missing when only path 5 exists.
+    {
+        libAether::v0::apex::ApexProgram s3;
+        if !compile_ok(a, c, libAether::v0::str::from_cstr("{5 => 'a';}"), s3) { return 28; };
+        libAether::v0::apex::MatchResult rr = libAether::v0::apex::match_default(a, c, s3, libAether::v0::str::from_cstr("a"));
+        if rr.found_path || rr.finished { return 29; };
+    };
+
+    // Failure at the first atom.
+    libAether::v0::apex::MatchResult rfail = libAether::v0::apex::match_path(a, c, s, 0, libAether::v0::str::from_cstr("x"));
+    if !rfail.found_path || rfail.finished || rfail.end != 0 || rfail.slots_len != 0 { return 30; };
+
+    // Partial literal match.
+    {
+        libAether::v0::apex::ApexProgram s4;
+        if !compile_ok(a, c, libAether::v0::str::from_cstr("{0 => 'ab' 'cd';}"), s4) { return 31; };
+        libAether::v0::apex::MatchResult rr = libAether::v0::apex::match_default(a, c, s4, libAether::v0::str::from_cstr("abXY"));
+        if rr.finished || rr.end != 2 || !eq_sv(rr.text, "ab") { return 32; };
+    };
+
+    // Until failure reports how far it searched.
+    {
+        libAether::v0::apex::ApexProgram s5;
+        if !compile_ok(a, c, libAether::v0::str::from_cstr("{0 => 'a'...'b';}"), s5) { return 33; };
+        libAether::v0::apex::MatchResult rr = libAether::v0::apex::match_default(a, c, s5, libAether::v0::str::from_cstr("aXYZ"));
+        if rr.finished || rr.end != 4 || !eq_sv(rr.text, "aXYZ") { return 34; };
+    };
+
+    // Slot typed by a user definition.
+    {
+        libAether::v0::apex::ApexProgram s6;
+        if !compile_ok(a, c, libAether::v0::str::from_cstr("<$word>: 'ab'; {0 => <!w:word>;}"), s6) { return 35; };
+        libAether::v0::apex::MatchResult rr = libAether::v0::apex::match_default(a, c, s6, libAether::v0::str::from_cstr("abx"));
+        if !rr.finished || rr.end != 2 || rr.slots_len != 1 { return 36; };
+        libAether::v0::apex::SlotValue* sw = libAether::v0::apex::result_slot(rr, libAether::v0::str::from_cstr("w"));
+        if sw == null || !libAether::v0::apex::val_is_string(sw->value) { return 37; };
+        if !eq_sv(sw->raw, "ab") || sw->value.start != 0 || sw->value.end != 2 { return 38; };
+    };
+
+    // Match at an offset.
+    libAether::v0::apex::MatchResult roff = libAether::v0::apex::match_path_at(a, c, s, 0, libAether::v0::str::from_cstr("xx123;"), 2);
+    if !roff.finished || roff.start != 2 || roff.end != 6 || !eq_sv(roff.text, "123;") { return 39; };
+    return 0;
+};

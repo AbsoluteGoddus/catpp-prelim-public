@@ -1,0 +1,84 @@
+@static_include: ["../../../include/libAether/Net.xpp"];
+
+libAether::Net::Response handle_request(libAether::Net::Request req) {
+    libAether::Net::Response resp;
+    let good = req.method.equals_cstr("GET")
+        && req.path.equals_cstr("/")
+        && req.version.equals_cstr("HTTP/1.1")
+        && req.headers.find_cstr("Host: example") >= 0;
+    if !good {
+        resp.status = 400u16;
+        resp.content_type.append_cstr("text/plain");
+        resp.body.append_cstr("bad request");
+        return resp;
+    };
+    resp.status = 200u16;
+    resp.content_type.append_cstr("text/html");
+    libAether::HTML::Builder b;
+    b.open("h1");
+    b.text("Hi & bye");
+    b.close("h1");
+    resp.body = b.build();
+    b.destroy();
+    return resp;
+};
+
+i32 main() {
+    libAether::Net::Server srv;
+    libAether::v0::alloc::Result<u16, libAether::Net::Error> lr = srv.listen(0u16);
+    u16 port = 0u16;
+    switch (lr) {
+        libAether::v0::alloc::Result<u16, libAether::Net::Error>::Success: { port = lr.val; };
+        libAether::v0::alloc::Result<u16, libAether::Net::Error>::Error: { return 1; };
+    };
+    if port == 0u16 { return 2; };
+
+    // Goroutine-free helper: connect first, send the request into the listener
+    // backlog, then let serve_one accept, read, dispatch, and respond.
+    libAether::Net::Connection helper;
+    libAether::v0::alloc::Result<bool, libAether::Net::Error> cr = helper.connect_loopback(port);
+    switch (cr) {
+        libAether::v0::alloc::Result<bool, libAether::Net::Error>::Success: { if !cr.val { return 3; }; };
+        libAether::v0::alloc::Result<bool, libAether::Net::Error>::Error: { return 4; };
+    };
+
+    libAether::String request;
+    request.append_cstr("GET / HTTP/1.1\r\nHost: example\r\n\r\n");
+    libAether::v0::alloc::Result<usize, libAether::Net::Error> req_wr = helper.write_all(request, 2000u32);
+    switch (req_wr) {
+        libAether::v0::alloc::Result<usize, libAether::Net::Error>::Success: { if req_wr.val != request.length() { request.destroy(); return 5; }; };
+        libAether::v0::alloc::Result<usize, libAether::Net::Error>::Error: { request.destroy(); return 6; };
+    };
+    request.destroy();
+
+    libAether::v0::alloc::Result<usize, libAether::Net::Error> served = srv.serve_one(&handle_request);
+    switch (served) {
+        libAether::v0::alloc::Result<usize, libAether::Net::Error>::Success: { if served.val != 104 { srv.close(); return 7; }; };
+        libAether::v0::alloc::Result<usize, libAether::Net::Error>::Error: { srv.close(); return 8; };
+    };
+
+    libAether::String got;
+    let open = true;
+    while open {
+        libAether::v0::alloc::Result<libAether::String, libAether::Net::Error> rr = helper.read_up_to(256usize, 2000u32);
+        switch (rr) {
+            libAether::v0::alloc::Result<libAether::String, libAether::Net::Error>::Success: {
+                if !got.append_string(rr.val) { rr.val.destroy(); got.destroy(); srv.close(); return 9; };
+                rr.val.destroy();
+            };
+            libAether::v0::alloc::Result<libAether::String, libAether::Net::Error>::Error: {
+                switch (rr.err) {
+                    libAether::Net::Error::Closed: { open = false; };
+                    default: { got.destroy(); srv.close(); return 10; };
+                };
+            };
+        };
+    };
+
+    let expected = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 21\r\nConnection: close\r\n\r\n<h1>Hi &amp; bye</h1>";
+    if !got.equals_cstr(expected) { got.destroy(); helper.close(); srv.close(); return 11; };
+    got.destroy();
+    helper.close();
+    srv.close();
+    return 0;
+};

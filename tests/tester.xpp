@@ -1,0 +1,162 @@
+// Catpp v0 test runner.
+// Build root for Catpp (generated C lands in tests/tester.c).
+//   gcc -std=c11 tests/tester.c -o build/tester.exe
+// Usage:
+//   tests/tester.exe <catpp-exe> [tests-dir]
+// tests-dir defaults to "tests". See tests/README.md for the test folder rules.
+
+@c_include: ["../include/csupport.h"];
+
+pub module tester {
+    @static_root: true;
+
+extern("C") {
+    c8* catpp_list_dirs(c8* dir);
+    c8* catpp_list_files(c8* dir);
+    c8* catpp_list_next(c8* list, i32* pos);
+    c8* catpp_path_join(c8* a, c8* b);
+    c8* catpp_path_join_ext(c8* dir, c8* name, c8* ext);
+    c8* catpp_read_trimmed(c8* path);
+    c8* catpp_str_concat3(c8* a, c8* b, c8* c);
+    i32 catpp_str_is_hidden(c8* name);
+    i32 catpp_file_exists(c8* path);
+    i32 catpp_files_equal(c8* a, c8* b);
+    i32 catpp_run_test(c8* exe, c8* xpp, c8* args, c8* in_path, c8* out_path, c8* err_path);
+    i32 catpp_mkdir(c8* dir);
+    i32 catpp_read_expected_exit(c8* path, i32 def);
+    i32 remove(c8* path);
+    void catpp_print(c8* fmt, ...);
+};
+
+// Runs one test folder. Returns 0 on pass, 1 on fail. Prints its own lines.
+i32 run_one(c8* exe, c8* tests_dir, c8* name) {
+    c8* tdir = catpp_path_join(tests_dir, name);
+    c8* xpp = catpp_path_join_ext(tdir, name, ".xpp");
+    if !catpp_file_exists(xpp) {
+        catpp_print("FAIL %s: input file missing: %s\n", name, xpp);
+        return 1;
+    };
+
+    // Optional `cmd` file: arguments for catpp besides the input file.
+    c8* args = catpp_read_trimmed(catpp_path_join(tdir, "cmd"));
+    if args == null { args = ""; };
+
+    // Optional `stdin.txt` file: bytes for the standard input of the run.
+    c8* in_path = catpp_path_join(tdir, "stdin.txt");
+    if !catpp_file_exists(in_path) { in_path = null; };
+
+    c8* expdir = catpp_path_join(tdir, "expected");
+    c8* exp_exit = catpp_path_join(expdir, "exit.txt");
+    i32 want_exit = catpp_read_expected_exit(exp_exit, 0);
+
+    c8* tmpdir = catpp_path_join(tests_dir, ".tester_tmp");
+    catpp_mkdir(tmpdir);
+    c8* out_path = catpp_path_join_ext(tmpdir, name, ".stdout.txt");
+    c8* err_path = catpp_path_join_ext(tmpdir, name, ".stderr.txt");
+
+    i32 rc = catpp_run_test(exe, xpp, args, in_path, out_path, err_path);
+    i32 ok = 1;
+    if rc < 0 {
+        catpp_print("FAIL %s: could not run the command\n", name);
+        ok = 0;
+    } else if rc != want_exit {
+        catpp_print("FAIL %s: exit code %d, expected %d\n", name, rc, want_exit);
+        ok = 0;
+    };
+
+    // stdout: exact compare when expected/stdout.txt exists.
+    c8* exp_out = catpp_path_join(expdir, "stdout.txt");
+    if catpp_file_exists(exp_out) {
+        if catpp_files_equal(out_path, exp_out) != 1 {
+            catpp_print("FAIL %s: stdout differs from expected/stdout.txt\n", name);
+            ok = 0;
+        };
+    };
+
+    // stderr: exact compare when expected/stderr.txt exists.
+    c8* exp_err = catpp_path_join(expdir, "stderr.txt");
+    if catpp_file_exists(exp_err) {
+        if catpp_files_equal(err_path, exp_err) != 1 {
+            catpp_print("FAIL %s: stderr differs from expected/stderr.txt\n", name);
+            ok = 0;
+        };
+    };
+
+    // expected/files/<name>: compared with <test folder>/<name> (an output
+    // file that catpp wrote next to the input file).
+    c8* exp_files = catpp_path_join(expdir, "files");
+    c8* files = catpp_list_files(exp_files);
+    if files != null {
+        i32 fpos = 0;
+        while true {
+            c8* fname = catpp_list_next(files, &fpos);
+            if fname == null { break; };
+            c8* want = catpp_path_join(exp_files, fname);
+            c8* got = catpp_path_join(tdir, fname);
+            if catpp_files_equal(got, want) != 1 {
+                catpp_print("FAIL %s: output file %s differs from expected/files/%s\n", name, fname, fname);
+                ok = 0;
+            };
+        };
+    };
+
+    remove(out_path);
+    remove(err_path);
+
+    if ok == 1 {
+        catpp_print("PASS %s\n", name);
+        return 0;
+    };
+    return 1;
+};
+
+i32 main(i32 argc, c8** argv) {
+    if argc < 2 {
+        catpp_print("usage: tester <catpp-exe> [tests-dir]\n");
+        return 2;
+    };
+    c8* exe = argv[1];
+    c8* dir = "tests";
+    if argc > 2 { dir = argv[2]; };
+
+    c8* names = catpp_list_dirs(dir);
+    if names == null {
+        catpp_print("cannot list tests folder: %s\n", dir);
+        return 2;
+    };
+
+    // No catpp executable yet: every test folder counts as skipped.
+    if !catpp_file_exists(exe) {
+        i32 n = 0;
+        i32 pos = 0;
+        while true {
+            c8* name = catpp_list_next(names, &pos);
+            if name == null { break; };
+            if catpp_str_is_hidden(name) == 0 { n = n + 1; };
+        };
+        catpp_print("catpp executable not found: %s\n", exe);
+        catpp_print("0 passed, 0 failed, %d skipped\n", n);
+        return 0;
+    };
+
+    i32 passed = 0;
+    i32 failed = 0;
+    i32 skipped = 0;
+    i32 pos = 0;
+    while true {
+        c8* name = catpp_list_next(names, &pos);
+        if name == null { break; };
+        if catpp_str_is_hidden(name) != 0 { continue; };
+        i32 rc = run_one(exe, dir, name);
+        if rc == 0 {
+            passed = passed + 1;
+        } else {
+            failed = failed + 1;
+        };
+    };
+
+    catpp_print("%d passed, %d failed, %d skipped\n", passed, failed, skipped);
+    if failed > 0 { return 1; };
+    return 0;
+};
+};

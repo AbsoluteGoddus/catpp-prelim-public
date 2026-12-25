@@ -1,0 +1,248 @@
+// Environment policy checks (AetherC host). Run from the repository root:
+//   ./build/catpp.exe tests/env_policy_aetherc/env_policy_aetherc.xpp -g AetherC --run
+
+@static_include: [
+    "../../include/libAether/v0.xpp",
+    "../../include/apex.xpp",
+    "../../code/v0/shared/text.xpp",
+    "../../code/v0/shared/cachehash.xpp",
+    "../../code/v0/shared/source.xpp",
+    "../../code/v0/shared/diag.xpp",
+    "../../code/v0/shared/token.xpp",
+    "../../code/v0/shared/lexer.xpp",
+    "../../code/v0/shared/ast.xpp",
+    "../../code/v0/shared/apex_host.xpp",
+    "../../code/v0/shared/typetext.xpp",
+    "../../code/v0/shared/parser/core.xpp", "../../code/v0/shared/parser/types.xpp", "../../code/v0/shared/parser/items.xpp", "../../code/v0/shared/parser/traits.xpp", "../../code/v0/shared/parser/stmts.xpp", "../../code/v0/shared/parser/exprs.xpp",
+    "../../code/v0/compiler/process/program.xpp", "../../code/v0/compiler/process/collect.xpp", "../../code/v0/compiler/process/mono.xpp", "../../code/v0/compiler/process/comptime.xpp", "../../code/v0/compiler/process/operators.xpp", "../../code/v0/compiler/process/prover.xpp", "../../code/v0/compiler/process/globals.xpp",
+    "../../code/v0/generators/aetherc/generator.xpp", "../../code/v0/generators/aetherc/symbols.xpp", "../../code/v0/generators/aetherc/decls.xpp", "../../code/v0/generators/aetherc/types.xpp", "../../code/v0/generators/aetherc/exprs.xpp", "../../code/v0/generators/aetherc/overloads.xpp", "../../code/v0/generators/aetherc/stmts.xpp", "../../code/v0/generators/aetherc/apex_bridge.xpp", "../../code/v0/generators/aetherc/driver.xpp",
+    "../../code/v0/interpreter/interp/runtime.xpp", "../../code/v0/interpreter/interp/objects.xpp", "../../code/v0/interpreter/interp/var.xpp", "../../code/v0/interpreter/interp/apex.xpp", "../../code/v0/interpreter/interp/eval.xpp", "../../code/v0/interpreter/interp/calls.xpp", "../../code/v0/interpreter/interp/exec.xpp", "../../code/v0/interpreter/interp/comptime.xpp", "../../code/v0/interpreter/interp/driver.xpp",
+    "../../code/v0/api/api/types.xpp", "../../code/v0/api/api/cache.xpp", "../../code/v0/api/api/environment.xpp"
+];
+
+pub module env_policy_aetherc {
+    @static_root: true;
+
+i32 failures = 0;
+
+void check(bool cond, c8* name) {
+    if !cond {
+        libAether::v0::print::print("FAIL %s\n", name);
+        failures = failures + 1;
+    };
+};
+
+bool sv_has(libAether::v0::str::StrView hay, c8* needle) {
+    libAether::v0::str::StrView n = libAether::v0::str::from_cstr(needle);
+    if n.length == 0 { return true; };
+    if n.length > hay.length { return false; };
+    for (usize i = 0; i + n.length <= hay.length; i = i + 1) {
+        let ok = true;
+        for (usize k = 0; k < n.length; k = k + 1) {
+            if hay.data[i + k] != n.data[k] { ok = false; break; };
+        };
+        if ok { return true; };
+    };
+    return false;
+};
+
+bool run_src(catpp::Environment& env, c8* src, i32 want) {
+    catpp::Program p;
+    if !env.load_source(libAether::v0::str::from_cstr(src), "memo.xpp", p) { return false; };
+    catpp::Analysis an;
+    if !env.analyze(p, an) { return false; };
+    catpp::Prepared pr;
+    if !env.run_comptime(an, pr) { return false; };
+    catpp::RunResult rr;
+    env.run(pr, catpp::args_none(), rr);
+    if !rr.ok || rr.code != want { return false; };
+    return true;
+};
+
+bool run_src_at(catpp::Environment& env, c8* src, c8* path, i32 want) {
+    catpp::Program p;
+    if !env.load_source(libAether::v0::str::from_cstr(src), path, p) { return false; };
+    catpp::Analysis an;
+    if !env.analyze(p, an) { return false; };
+    catpp::Prepared pr;
+    if !env.run_comptime(an, pr) { return false; };
+    catpp::RunResult rr;
+    env.run(pr, catpp::args_none(), rr);
+    if !rr.ok || rr.code != want { return false; };
+    return true;
+};
+
+bool denied_src(catpp::Environment& env, c8* src, c8* sym, c8* pattern) {
+    catpp::Program p;
+    if !env.load_source(libAether::v0::str::from_cstr(src), "memo.xpp", p) { return false; };
+    catpp::Analysis an;
+    if !env.analyze(p, an) { return false; };
+    catpp::Prepared pr;
+    if !env.run_comptime(an, pr) { return false; };
+    catpp::RunResult rr;
+    env.run(pr, catpp::args_none(), rr);
+    if rr.ok { return false; };
+    libAether::v0::str::StrView text = env.render_diags(rr.diags, pr.prog->sm, false);
+    if !sv_has(text, sym) || !sv_has(text, pattern) { return false; };
+    if !sv_has(text, "R1020") { return false; };
+    return true;
+};
+
+i32 main() {
+    c8* add_src = "u32 add(u32 a, u32 b) { return a + b; };\npub i32 main() { return i32(add(2, 3)); };\n";
+
+    // 1. Default deny: fresh Environment has no capabilities.
+    catpp::Environment deny;
+    check(!run_src(deny, add_src, 5), "default denies call");
+    check(denied_src(deny, add_src, "memo::add", "make_symbol_available<memo::add>()"), "deny names symbol and pattern");
+
+    // 2. One granted symbol is enough; its callees are reachable.
+    c8* reach_src = "u32 two() { return 2; };\nu32 one() { return two() + 1; };\npub i32 main() { return i32(one()); };\n";
+    catpp::Environment reach;
+    reach.make_symbol_available<memo::one>();
+    check(run_src(reach, reach_src, 3), "grant one reaches two");
+    catpp::Environment reach2;
+    reach2.make_symbol_available<memo::two>();
+    check(denied_src(reach2, reach_src, "memo::one", "make_symbol_available<memo::one>()"), "grant two does not allow one");
+
+    // 3. Comptime instantiation patterns and `_` wildcard.
+    c8* pick_src = "u32 pick<T: type>() { return 7; };\npub i32 main() { return i32(pick<u32>() + pick<i32>()); };\n";
+    catpp::Environment exact;
+    exact.make_symbol_available<memo::pick<u32>>();
+    check(denied_src(exact, pick_src, "memo::pick<i32>", "make_symbol_available<memo::pick<i32>>()"), "exact instantiation denies other");
+    catpp::Environment wild;
+    wild.make_symbol_available<memo::pick<u32>>();
+    wild.make_symbol_available<memo::pick<i32>>();
+    check(run_src(wild, pick_src, 14), "both instantiations allowed");
+    catpp::Environment under;
+    under.make_symbol_available<memo::pick<_>>();
+    check(run_src(under, pick_src, 14), "wildcard allows all instantiations");
+
+    // 4. Method capability by type pattern.
+    c8* box_src = "struct Box { u32 v; u32 get() { return this->v; } };\npub i32 main() { Box b = Box { .v = 9 }; return i32(b.get()); };\n";
+    catpp::Environment typeok;
+    typeok.make_symbol_available<memo::Box>();
+    check(run_src(typeok, box_src, 9), "type pattern allows method");
+    c8* m_src = "struct Box { u32 v; u32 get() { return this->v; } };\nBox make() { Box b = Box { .v = 9 }; return b; };\npub i32 main() { Box b = make(); return i32(b.get()); };\n";
+    catpp::Environment methodok;
+    methodok.make_symbol_available<memo::make>();
+    methodok.make_symbol_available<memo::Box::get>();
+    check(run_src(methodok, m_src, 9), "method pattern allows method");
+    catpp::Environment nomethod;
+    nomethod.make_symbol_available<memo::make>();
+    check(denied_src(nomethod, m_src, "memo::Box::get", "make_symbol_available<memo::Box::get>()"), "method pattern needed");
+
+    // 4b. Value comptime arguments and `_` wildcard.
+    c8* val_src = "u32 val<N: u32>() { return N; };\npub i32 main() { return i32(val<4>()); };\n";
+    catpp::Environment vwild;
+    vwild.make_symbol_available<memo::val<_>>();
+    check(run_src(vwild, val_src, 4), "value wildcard allows instantiation");
+    catpp::Environment vwrong;
+    vwrong.make_symbol_available<memo::val<5>>();
+    check(denied_src(vwrong, val_src, "memo::val<4>", "make_symbol_available<memo::val<4>>()"), "wrong value instantiation denies");
+
+    // 5. File access: default deny, AllowDirectory grants read.
+    catpp::Environment files;
+    libAether::v0::str::StrView data;
+    check(!files.read_text("tests/env_policy_aetherc/data.txt", data), "default blocks read_text");
+    files.make_symbol_available<libAether::Sandbox::AllowDirectory<"./tests/env_policy_aetherc/", _>>();
+    check(files.read_text("tests/env_policy_aetherc/data.txt", data), "AllowDirectory grants read_text");
+    check(sv_has(data, "hello"), "read grant returns data");
+
+    // 5b. @static_include and apex_file follow the same capability map.
+    c8* minc_src = "@static_include: [\"helper.xpp\"];\npub i32 main() { return i32(helper()); };\n";
+    catpp::Environment noincdir;
+    catpp::Program pni;
+    check(!noincdir.load_source(libAether::v0::str::from_cstr(minc_src), "tests/env_policy_aetherc/main_inc.xpp", pni), "include denied by default");
+    catpp::CheckResult cni;
+    noincdir.check(pni, cni);
+    check(sv_has(cni.rendered, "AllowDirectory") && sv_has(cni.rendered, "helper.xpp"), "include deny names path and pattern");
+    catpp::Environment incdir;
+    incdir.make_symbol_available<libAether::Sandbox::AllowDirectory<"./tests/env_policy_aetherc/", _>>();
+    incdir.make_symbol_available<helper::helper>();
+    check(run_src_at(incdir, minc_src, "tests/env_policy_aetherc/main_inc.xpp", 4), "include allowed by directory pattern");
+
+    c8* ap_src = "comptime c8* Txt = apex_file(\"data.txt\");\ncomptime u32 N = 1;\npub i32 main() { return 0; };\n";
+    catpp::Environment noap;
+    catpp::Program pap;
+    noap.load_source(libAether::v0::str::from_cstr(ap_src), "tests/env_policy_aetherc/main_ap.xpp", pap);
+    catpp::Analysis aan;
+    noap.analyze(pap, aan);
+    catpp::Prepared apr;
+    noap.run_comptime(aan, apr);
+    check(noap.has_error(pap.diags), "apex_file denied by default");
+    catpp::CheckResult capd;
+    noap.check(pap, capd);
+    check(sv_has(capd.rendered, "AllowDirectory") && sv_has(capd.rendered, "data.txt"), "apex_file deny names path and pattern");
+    catpp::Environment okap;
+    okap.make_symbol_available<libAether::Sandbox::AllowDirectory<"./tests/env_policy_aetherc/", _>>();
+    catpp::Program pap2;
+    check(okap.load_source(libAether::v0::str::from_cstr(ap_src), "tests/env_policy_aetherc/main_ap.xpp", pap2), "apex_file source loads");
+    catpp::Analysis aan2;
+    okap.analyze(pap2, aan2);
+    catpp::Prepared apr2;
+    check(okap.run_comptime(aan2, apr2), "apex_file allowed by directory pattern");
+
+    // 6. extern("C") and @c_include need allow_extern_c.
+    c8* ext_src = "extern(\"C\") { i32 print(c8* fmt, ...); };\npub i32 main() { return 0; };\n";
+    catpp::Environment noext;
+    catpp::Program pe;
+    check(!noext.load_source(libAether::v0::str::from_cstr(ext_src), "memo.xpp", pe), "extern denied by default");
+    catpp::CheckResult ce;
+    noext.check(pe, ce);
+    check(sv_has(ce.rendered, "extern(\"C\")") && sv_has(ce.rendered, "allow_extern_c") && sv_has(ce.rendered, "E3010"), "extern diag names flag");
+    noext.allow_extern_c = true;
+    catpp::Program pe2;
+    check(noext.load_source(libAether::v0::str::from_cstr(ext_src), "memo.xpp", pe2), "extern allowed with flag");
+    c8* inc_src = "@c_include: [\"x.h\"];\npub i32 main() { return 0; };\n";
+    catpp::Environment noinc;
+    catpp::Program pi;
+    check(!noinc.load_source(libAether::v0::str::from_cstr(inc_src), "memo.xpp", pi), "c_include denied by default");
+    catpp::CheckResult ci;
+    noinc.check(pi, ci);
+    check(sv_has(ci.rendered, "@c_include") && sv_has(ci.rendered, "allow_extern_c") && sv_has(ci.rendered, "E3010"), "c_include diag names flag");
+    noinc.allow_extern_c = true;
+    catpp::Program pi2;
+    check(noinc.load_source(libAether::v0::str::from_cstr(inc_src), "memo.xpp", pi2), "c_include allowed with flag");
+
+    // 6b. Comptime macro expansion cannot emit an extern block without the flag.
+    c8* emit_ext_src = "comptime u32 hide() { emit { extern(\"C\") { i32 puts(c8* s); }; }; return 0; };\nhide();\npub i32 main() { return 0; };\n";
+    catpp::Environment macro_ext;
+    macro_ext.make_symbol_available<memo::hide>();
+    catpp::Program pme;
+    check(macro_ext.load_source(libAether::v0::str::from_cstr(emit_ext_src), "memo.xpp", pme), "macro extern source loads");
+    catpp::Analysis ame;
+    check(macro_ext.analyze(pme, ame), "macro extern source analyzes");
+    catpp::Prepared prme;
+    check(!macro_ext.run_comptime(ame, prme) && macro_ext.has_error(pme.diags), "macro-emitted extern denied by default");
+    catpp::CheckResult cme;
+    macro_ext.check(pme, cme);
+    check(sv_has(cme.rendered, "extern(\"C\")") && sv_has(cme.rendered, "allow_extern_c") && sv_has(cme.rendered, "E3010"), "macro extern diag names flag");
+
+    // 7. Sessions follow the same capability map.
+    c8* s_src = "u32 two() { return 2; };\nu32 one() { return two() + 1; };\n";
+    catpp::Environment senv;
+    senv.make_symbol_available<memo::one>();
+    catpp::Program sp;
+    senv.load_source(libAether::v0::str::from_cstr(s_src), "memo.xpp", sp);
+    catpp::Analysis sa;
+    senv.analyze(sp, sa);
+    catpp::Prepared spr;
+    senv.run_comptime(sa, spr);
+    catpp::Session sess;
+    check(senv.session(spr, sess), "session ready");
+    catpp::EvalResult ev;
+    senv.eval(sess, "one()", ev);
+    check(ev.ok && ev.val.i == 3, "session allows granted symbol");
+    senv.eval(sess, "two()", ev);
+    check(!ev.ok, "session denies ungranted symbol");
+    check(sv_has(ev.message, "memo::two") || sv_has(ev.message, "make_symbol_available"), "session deny message");
+
+    if failures == 0 {
+        libAether::v0::print::print("env_policy_aetherc: ok\n");
+        return 0;
+    };
+    libAether::v0::print::print("env_policy_aetherc: %d failed\n", failures);
+    return 1;
+};
+};

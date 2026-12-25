@@ -1,0 +1,53 @@
+comptime u32 use_sum() {
+    Pattern p0 = apex_pattern("common", "<$ident_tok>: <!name:ident>; <$num>: <!val:u32>;");
+    if !p0.ok || p0.code != 0 || p0.defs != 2 { return 1; };
+    Pattern p1 = apex_pattern("expr", "<$term>: <?ident_tok> | <?num>; <$sum>: <?term> '+' <?term>;");
+    if !p1.ok || p1.code != 0 || p1.defs != 2 { return 2; };
+    ApexMatch m = match_tokens("{0 => <?sum>;}", host_lex("a + 2"));
+    if m.code != 0 || !m.finished { return 3; };
+    if m.end != 3 { return 4; };
+    // Repeating the same pattern in the same macro uses the cached program.
+    ApexMatch m2 = match_tokens("{0 => <?sum>;}", host_lex("1 + x"));
+    if m2.code != 0 || !m2.finished || m2.end != 3 { return 5; };
+    return 0;
+};
+comptime u32 use_num() {
+    Pattern p0 = apex_pattern("common", "<$ident_tok>: <!name:ident>; <$num>: <!val:u32>;");
+    if !p0.ok || p0.defs != 2 { return 6; };
+    Pattern p1 = apex_pattern("expr", "<$term>: <?ident_tok> | <?num>; <$sum>: <?term> '+' <?term>;");
+    if !p1.ok || p1.defs != 2 { return 7; };
+    ApexMatch m = match_tokens("{0 => <?num>;}", host_lex("42"));
+    if m.code != 0 || !m.finished { return 8; };
+    ApexSlot v = apex_slot(m, "val");
+    if !v.present || v.value != 42 || v.raw != "42" { return 9; };
+    // A cache hit must still match a different input correctly.
+    ApexMatch m2 = match_tokens("{0 => <?num>;}", host_lex("7"));
+    if m2.code != 0 || !m2.finished { return 10; };
+    ApexSlot v2 = apex_slot(m2, "val");
+    if !v2.present || v2.value != 7 || v2.raw != "7" { return 11; };
+    // The same pattern works in the AST unit domain too.
+    ApexMatch am = match_ast("{0 => <?num>;}", host_parse("9"));
+    if am.code != 0 || !am.finished { return 12; };
+    ApexSlot av = apex_slot(am, "val");
+    if !av.present || av.value != 9 || av.raw != "9" { return 13; };
+    return 0;
+};
+comptime u32 use_term() {
+    // Registering in the other order still resolves shared definitions.
+    Pattern p1 = apex_pattern("expr", "<$term>: <?ident_tok> | <?num>; <$sum>: <?term> '+' <?term>;");
+    if !p1.ok || p1.defs != 2 { return 14; };
+    Pattern p0 = apex_pattern("common", "<$ident_tok>: <!name:ident>; <$num>: <!val:u32>;");
+    if !p0.ok || p0.defs != 2 { return 15; };
+    ApexMatch m = match_tokens("{0 => <?term>;}", host_lex("foo"));
+    if m.code != 0 || !m.finished { return 16; };
+    ApexSlot s = apex_slot(m, "name");
+    if !s.present || s.raw != "foo" { return 17; };
+    return 0;
+};
+comptime u32 K = use_sum();
+i32 main() {
+    if K != 0 { return 1; };
+    if use_num() != 0 { return 2; };
+    if use_term() != 0 { return 3; };
+    return 0;
+};

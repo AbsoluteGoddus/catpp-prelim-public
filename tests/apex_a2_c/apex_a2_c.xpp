@@ -1,0 +1,90 @@
+@static_include: ["../../include/apex.xpp"];
+void dump(libAether::v0::apex::ApexNode* n, i32 depth) {
+    i32 i = 0;
+    while i < depth { libAether::v0::print::print("  "); i = i + 1; };
+    libAether::v0::print::print("%s", libAether::v0::apex::node_kind_name(n->kind).data);
+    if n->kind == libAether::v0::apex::ApexNodeKind::Literal {
+        libAether::v0::print::print("(");
+        libAether::v0::io::out_n(n->text.data, n->text.length);
+        libAether::v0::print::print(")");
+    };
+    libAether::v0::print::print("\n");
+    i = 0;
+    while usize(i) < n->nkids {
+        dump(n->kids[i], depth + 1);
+        i = i + 1;
+    };
+};
+
+bool parse_ok(libAether::v0::str::StrView src, libAether::v0::apex::ApexProgram& s) {
+    libAether::v0::alloc::Arena a = libAether::v0::alloc::arena_new();
+    libAether::v0::apex::ApexContext c = libAether::v0::apex::ctx_default();
+    return libAether::v0::apex::parse_source(a, c, src, s);
+};
+
+bool parse_err(libAether::v0::str::StrView src, u32 code, bool show) {
+    libAether::v0::alloc::Arena a = libAether::v0::alloc::arena_new();
+    libAether::v0::apex::ApexContext c = libAether::v0::apex::ctx_default();
+    libAether::v0::apex::ApexProgram s;
+    if libAether::v0::apex::parse_source(a, c, src, s) { return false; };
+    if s.ok { return false; };
+    if s.err.code != code { return false; };
+    if show {
+        libAether::v0::str::StrView h = libAether::v0::apex::error_human(a, s.source, s.err);
+        libAether::v0::io::out_n(h.data, h.length);
+        libAether::v0::str::StrView g = libAether::v0::apex::error_agent(a, s.source, s.err);
+        libAether::v0::io::out_n(g.data, g.length);
+    };
+    return true;
+};
+
+i32 main() {
+    libAether::v0::apex::ApexProgram s;
+    // Precedence: | < && < juxtaposition < ~ < ... < */+ < #a..b
+    if !parse_ok(libAether::v0::str::from_cstr("'a' | 'b' && ~'x' 'c';"), s) { return 1; };
+    dump(s.paths[0].body, 0);
+
+    if !parse_ok(libAether::v0::str::from_cstr("'a'*...'b';"), s) { return 2; };
+    dump(s.paths[0].body, 0);
+    if !parse_ok(libAether::v0::str::from_cstr("'a'#2..5 'y'#3..*;"), s) { return 3; };
+    dump(s.paths[0].body, 0);
+    if s.paths[0].body->kids[0]->min != 2 || s.paths[0].body->kids[0]->max != 5 { return 4; };
+    if s.paths[0].body->kids[0]->has_max != true { return 5; };
+    if s.paths[0].body->kids[1]->min != 3 || s.paths[0].body->kids[1]->has_max != false { return 6; };
+
+    // Raw block with sigil, group, optional, and literal escapes.
+    if !parse_ok(libAether::v0::str::from_cstr("{abc<!n:u8>('d'|'e')['f']<<tag>>((p))[[q]]};"), s) { return 7; };
+    dump(s.paths[0].body, 0);
+
+    // Definitions and explicit match paths.
+    if !parse_ok(libAether::v0::str::from_cstr("<$d>: 'a' | 'b'; {0 => <$d>;}\n{5 => 'z';}"), s) { return 8; };
+    if s.defs_len != 1 || s.paths_len != 2 { return 9; };
+    if s.paths[0].id != 0 || s.paths[1].id != 5 { return 10; };
+    if s.paths[0].body->kind != libAether::v0::apex::ApexNodeKind::TypeRef { return 11; };
+
+    // First duplicate definition wins.
+    if !parse_ok(libAether::v0::str::from_cstr("<$d>: 'a'; <$d>: 'b'; {0 => <$d>;}"), s) { return 12; };
+    if s.defs_len != 1 { return 13; };
+    if !libAether::v0::str::eq(s.defs[0].body->text, libAether::v0::str::from_cstr("a")) { return 14; };
+
+    // where clause with predicate calls.
+    if !parse_ok(libAether::v0::str::from_cstr("<$num>: 'x' where <&is_digit()> | <&is_alpha()>; {0 => <$num>;}"), s) { return 15; };
+    if s.defs[0].body->kind != libAether::v0::apex::ApexNodeKind::Where { return 16; };
+    if s.defs[0].body->kids[1]->kind != libAether::v0::apex::ApexNodeKind::CondOr { return 17; };
+    if s.defs[0].body->kids[1]->kids[1]->kind != libAether::v0::apex::ApexNodeKind::Pred { return 18; };
+
+    // Errors with both views on two of them.
+    if !parse_err(libAether::v0::str::from_cstr("{0 => 'a';}{0 => 'b';}"), libAether::v0::apex::ApexCode::DupPath, true) { return 19; };
+    if !parse_err(libAether::v0::str::from_cstr("'a'; {0 => 'b';}"), libAether::v0::apex::ApexCode::Mixed, true) { return 20; };
+    if !parse_err(libAether::v0::str::from_cstr("<$u32>: 'x';"), libAether::v0::apex::ApexCode::Axiom, false) { return 21; };
+    if !parse_err(libAether::v0::str::from_cstr("'x' | ;"), libAether::v0::apex::ApexCode::Syntax, false) { return 22; };
+    if !parse_err(libAether::v0::str::from_cstr("'x'#5..2;"), libAether::v0::apex::ApexCode::Bounds, false) { return 23; };
+    if !parse_err(libAether::v0::str::from_cstr("<!a:u8<;"), libAether::v0::apex::ApexCode::NestedSigil, false) { return 24; };
+    if !parse_err(libAether::v0::str::from_cstr("'abc;"), libAether::v0::apex::ApexCode::Syntax, false) { return 25; };
+    if !parse_err(libAether::v0::str::from_cstr("<$d>: 'a';"), libAether::v0::apex::ApexCode::NoPath, false) { return 26; };
+    if !parse_err(libAether::v0::str::from_cstr("<!x:>;"), libAether::v0::apex::ApexCode::Syntax, false) { return 27; };
+    if !parse_ok(libAether::v0::str::from_cstr("<!;abc>;"), s) { return 28; };
+    if s.paths[0].body->kind != libAether::v0::apex::ApexNodeKind::Slot || !s.paths[0].body->is_backref { return 29; };
+    if !libAether::v0::str::eq(s.paths[0].body->text, libAether::v0::str::from_cstr(";abc")) { return 30; };
+    return 0;
+};
