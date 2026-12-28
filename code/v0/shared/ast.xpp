@@ -131,14 +131,15 @@ pub enum NodeKind {
     Lambda,
     Capture,
     TraitApply,
-    Contract
+    Contract,
+    Suspend
 };
 
 pub enum struct FoldedValue {
     None { };
     Int { i64 i; };
     Float { f64 f; };
-    Str { libAether::v0::str::StrView s; };
+    Str { libAether::TL::String::View s; };
 };
 
 pub struct NodeFlags {
@@ -164,8 +165,15 @@ pub struct NodeFlags {
     bool conv_marked;
     bool conv_explicit;
     bool is_tag;
+    // The source had parentheses around this node; equality chains do not
+    // look through parentheses.
+    bool is_paren;
     bool is_override;
     bool is_default_variant;
+    // Transient analysis markers; never serialized to the cache.
+    bool proc_ast_done;
+    bool proc_op_walk;
+    bool proc_op_lower;
     // Raw layer code: 0 = no layer, N+1 = layer N (wraps modulo 256).
     u8 layer;
 };
@@ -178,8 +186,8 @@ pub struct AstNode {
     u32 first_child;
     u32 last_child;
     u32 next_sibling;
-    libAether::v0::str::StrView text;
-    libAether::v0::str::StrView text2;
+    libAether::TL::String::View text;
+    libAether::TL::String::View text2;
     // Compact payload for node kinds that carry a number, offset or bit field.
     u64 payload;
     FoldedValue folded;
@@ -194,11 +202,24 @@ pub struct AstNode {
     u32 gen_frame;
 };
 
+pub struct DiagMod {
+        public:
+    u32 target;
+    libAether::TL::String::View id;
+    libAether::TL::String::View reason;
+    u8 level;
+    bool promote;
+    bool checked;
+};
+
 pub struct AstUnit {
         public:
     AstNode* nodes;
     usize len;
     usize cap;
+    DiagMod* diag_mods;
+    usize diag_mods_len;
+    usize diag_mods_cap;
 
         public:
     bool push(libAether::v0::alloc::Arena& a, AstNode node) {
@@ -218,10 +239,26 @@ pub struct AstUnit {
         nodes = null;
         len = 0;
         cap = 0;
+        diag_mods = null;
+        diag_mods_len = 0;
+        diag_mods_cap = 0;
+    };
+
+    bool add_diag_mod(libAether::v0::alloc::Arena& a, u32 target, libAether::TL::String::View id, libAether::TL::String::View reason, u8 level, bool promote) {
+        using this;
+        DiagMod* p = diag_mods;
+        usize l = diag_mods_len;
+        usize c = diag_mods_cap;
+        DiagMod m = DiagMod { .target = target, .id = id, .reason = reason, .level = level, .promote = promote, .checked = false };
+        if !libAether::v0::vec::append<DiagMod>(a, &p, l, c, m, 8) { return false; };
+        diag_mods = p;
+        diag_mods_len = l;
+        diag_mods_cap = c;
+        return true;
     };
 
     // Adds a node and returns its id (1-based).
-    u32 new_node(libAether::v0::alloc::Arena& a, NodeKind kind, source::Span sp, libAether::v0::str::StrView text, libAether::v0::str::StrView text2) {
+    u32 new_node(libAether::v0::alloc::Arena& a, NodeKind kind, source::Span sp, libAether::TL::String::View text, libAether::TL::String::View text2) {
         using this;
         AstNode node = AstNode {
             .kind = kind,
@@ -293,7 +330,7 @@ pub struct AstUnit {
         if n != null { n->payload = v; };
     };
 
-    void set_text2(u32 id, libAether::v0::str::StrView t) {
+    void set_text2(u32 id, libAether::TL::String::View t) {
         AstNode* n = this.get(id);
         if n != null { n->text2 = t; };
     };
@@ -363,8 +400,8 @@ pub struct AstUnit {
     };
 };
 
-pub libAether::v0::str::StrView au_empty() {
-    return libAether::v0::str::StrView { .data = "", .length = 0 };
+pub libAether::TL::String::View au_empty() {
+    return libAether::TL::String::View { .data = "", .length = 0 };
 };
 
 // Adds a node and returns its id (1-based).
@@ -430,7 +467,7 @@ pub f64 folded_get_float(FoldedValue v) {
     return 0.0;
 };
 
-pub libAether::v0::str::StrView folded_get_str(FoldedValue v) {
+pub libAether::TL::String::View folded_get_str(FoldedValue v) {
     switch (v) {
         FoldedValue::Str: { return v.s; };
         default: { return au_empty(); };
@@ -446,7 +483,7 @@ pub void node_set_folded_float(AstNode& n, f64 v) {
     n.folded = FoldedValue::Float { .f = v };
 };
 
-pub void node_set_folded_str(AstNode& n, libAether::v0::str::StrView v) {
+pub void node_set_folded_str(AstNode& n, libAether::TL::String::View v) {
     n.folded = FoldedValue::Str { .s = v };
 };
 
@@ -475,8 +512,12 @@ pub NodeFlags node_flags_empty() {
         .conv_marked = false,
         .conv_explicit = false,
         .is_tag = false,
+        .is_paren = false,
         .is_override = false,
         .is_default_variant = false,
+        .proc_ast_done = false,
+        .proc_op_walk = false,
+        .proc_op_lower = false,
         .layer = 0
     };
 };
@@ -495,7 +536,53 @@ pub u32 ast_node_layer(const AstNode& n) {
     return b - 1;
 };
 
-pub libAether::v0::str::StrView node_kind_name(NodeKind kind) {
+pub libAether::TL::String::View node_kind_name(NodeKind kind) {
     return libAether::v0::str::from_cstr(token::node_name_cstr(kind));
+};
+
+// Applies `#demote`/`#promote` modifiers that target this node or an ancestor.
+// Returns 0 to suppress a warning, 1 for an error, 2 for a warning.
+pub u8 ast_diag_apply(AstUnit& u, u32 target, u32 code, u8 sev) {
+    if u.diag_mods_len == 0 || target == 0 { return sev; };
+    libAether::TL::String::View want = libAether::v0::str::from_cstr(token::diag_code_cstr(code));
+    u32 cur = target;
+    u32 guard = 0;
+    while cur != 0 && guard < 64 {
+        usize i = 0;
+        while i < u.diag_mods_len {
+            DiagMod m = u.diag_mods[i];
+            if m.target == cur && m.promote && libAether::v0::str::eq(m.id, want) {
+                if m.level == 4u8 && sev == 2u8 { sev = 1u8; };
+            };
+            i = i + 1;
+        };
+        AstNode* n = u.get(cur);
+        if n == null { break; };
+        cur = n->parent;
+        guard = guard + 1;
+    };
+    if sev == 1u8 { return sev; };
+    cur = target;
+    guard = 0;
+    while cur != 0 && guard < 64 {
+        usize i = u.diag_mods_len;
+        while i > 0 {
+            i = i - 1;
+            DiagMod m = u.diag_mods[i];
+            if m.target == cur && !m.promote && libAether::v0::str::eq(m.id, want) {
+                let lax_demote = libAether::v0::str::eq(m.id, libAether::v0::str::from_cstr("xpp-lax-proof"));
+                if !lax_demote || cur == target {
+                    if m.level == 1u8 || m.level == 2u8 { return 0u8; };
+                    if m.level == 3u8 { return 2u8; };
+                    if m.level == 4u8 { return 1u8; };
+                };
+            };
+        };
+        AstNode* n = u.get(cur);
+        if n == null { break; };
+        cur = n->parent;
+        guard = guard + 1;
+    };
+    return sev;
 };
 };

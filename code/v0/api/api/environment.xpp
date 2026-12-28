@@ -12,16 +12,23 @@ pub class Environment {
     bool capture_output;
     bool release;
     bool allow_extern_c;
+    // AetherC generation checks referenced bodyless extern("C") symbols
+    // against definitions, local @c_include headers and known C symbols.
+    bool link_mode;
+    bool opt_size;
     bool unrestricted;
     bool read_only;
+    // True for an Environment returned by child(): it may only remove
+    // capabilities, never add more than its parent.
+    bool derived;
     bool cache_enabled;
     bool cache_store;
     c8* cache_dir;
     CacheManifest cache_manifest;
     bool cache_manifest_loaded;
     void(c8*, c8*) overflow_cb;
-    libAether::v0::str::StrView* patterns;
-    libAether::v0::str::StrView* required_traits;
+    libAether::TL::String::View* patterns;
+    libAether::TL::String::View* required_traits;
     usize pattern_count;
     // Frontend stage timings from the last analyze/run_comptime call.
     u64 last_analyze_ms;
@@ -56,13 +63,16 @@ pub class Environment {
         last_prove_ms = 0u64;
         owned = libAether::v0::alloc::arena_new();
         ap = &owned;
-        if limits.max_depth == 0 { limits.max_depth = 256; };
+        if limits.max_depth == 0 { limits.max_depth = 192; };
         if limits.max_steps == 0u64 { limits.max_steps = 10000000u64; };
         if limits.max_read_bytes == 0u64 { limits.max_read_bytes = 67108864u64; };
         if limits.max_write_bytes == 0u64 { limits.max_write_bytes = 67108864u64; };
         if limits.max_output == 0u64 { limits.max_output = 1048576u64; };
         if limits.max_files == 0u32 { limits.max_files = 256u32; };
         capture_output = true;
+        link_mode = true;
+        opt_size = false;
+        derived = false;
     };
 
     // Points reads and diagnostics at a caller-owned arena.
@@ -188,13 +198,13 @@ pub class Environment {
         return interp::session_new(*ap, p.prog, arr, count, p.sm, p.diags, rt);
     };
 
-    void bind_session(interp::Interp& ip, libAether::v0::str::StrView name, interp::Value v) {
+    void bind_session(interp::Interp& ip, libAether::TL::String::View name, interp::Value v) {
         using this;
         ensure();
         interp::session_bind(ip, *ap, name, v);
     };
 
-    u32 eval_session(interp::Interp& ip, libAether::v0::str::StrView text, interp::Value& out, libAether::v0::str::StrView& msg) {
+    u32 eval_session(interp::Interp& ip, libAether::TL::String::View text, interp::Value& out, libAether::TL::String::View& msg) {
         using this;
         ensure();
         return interp::session_eval(ip, *ap, text, out, msg);
@@ -205,24 +215,24 @@ pub class Environment {
     void allow_pattern_traits(c8* pattern, c8* traits) {
         using this;
         ensure();
-        if read_only { return; };
+        if read_only || derived { return; };
         usize need = pattern_count + 1;
-        libAether::v0::str::StrView* arr = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(*ap, need);
-        libAether::v0::str::StrView* tarr = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(*ap, need);
+        libAether::TL::String::View* arr = libAether::v0::alloc::arena_alloc_type<libAether::TL::String::View>(*ap, need);
+        libAether::TL::String::View* tarr = libAether::v0::alloc::arena_alloc_type<libAether::TL::String::View>(*ap, need);
         if arr == null || tarr == null { return; };
         for (usize i = 0; i < pattern_count; i = i + 1) {
             arr[i] = patterns[i];
             if required_traits != null { tarr[i] = required_traits[i]; }
-            else { tarr[i] = libAether::v0::str::StrView { .data = "", .length = 0 }; };
+            else { tarr[i] = libAether::TL::String::View { .data = "", .length = 0 }; };
         };
-        libAether::v0::str::StrView pv = libAether::v0::str::from_cstr(pattern);
+        libAether::TL::String::View pv = libAether::v0::str::from_cstr(pattern);
         c8* copy = cstr_dup(pv, *ap);
         arr[pattern_count] = libAether::v0::str::from_cstr(copy);
         if traits != null {
-            libAether::v0::str::StrView tv = libAether::v0::str::from_cstr(traits);
+            libAether::TL::String::View tv = libAether::v0::str::from_cstr(traits);
             tarr[pattern_count] = libAether::v0::str::from_cstr(cstr_dup(tv, *ap));
         } else {
-            tarr[pattern_count] = libAether::v0::str::StrView { .data = "", .length = 0 };
+            tarr[pattern_count] = libAether::TL::String::View { .data = "", .length = 0 };
         };
         patterns = arr;
         required_traits = tarr;
@@ -232,6 +242,72 @@ pub class Environment {
     void allow_pattern(c8* pattern) {
         using this;
         allow_pattern_traits(pattern, null);
+    };
+
+    // Creates a child environment with the same capabilities and limits.
+    // The child is a subset: it can remove patterns, but cannot add new ones.
+    Environment child() {
+        using this;
+        ensure();
+        Environment c;
+        c.ensure();
+        c.limits = limits;
+        c.capture_output = capture_output;
+        c.release = release;
+        c.allow_extern_c = allow_extern_c;
+        c.link_mode = link_mode;
+        c.unrestricted = unrestricted;
+        c.read_only = read_only;
+        c.derived = true;
+        let pc = this->pattern_count;
+        let srcp = this->patterns;
+        let srct = this->required_traits;
+        let cpa = c.ap;
+        c.pattern_count = pc;
+        if pc > 0 {
+            libAether::TL::String::View* na = libAether::v0::alloc::arena_alloc_type<libAether::TL::String::View>(*cpa, pc);
+            libAether::TL::String::View* nt = libAether::v0::alloc::arena_alloc_type<libAether::TL::String::View>(*cpa, pc);
+            for (usize i = 0; i < pc; i = i + 1) {
+                if na != null { na[i] = libAether::v0::str::from_cstr(cstr_dup(srcp[i], *cpa)); };
+                if nt != null {
+                    if srct != null { nt[i] = libAether::v0::str::from_cstr(cstr_dup(srct[i], *cpa)); }
+                    else { nt[i] = libAether::TL::String::View { .data = "", .length = 0 }; };
+                };
+            };
+            c.patterns = na;
+            c.required_traits = nt;
+        };
+        return c;
+    };
+
+    // Removes one exact pattern (for example `memo::add`). Used to form a
+    // subset of a parent environment or a previously allowed environment.
+    bool remove_pattern(c8* pattern) {
+        using this;
+        ensure();
+        if patterns == null || pattern_count == 0 || pattern == null { return false; };
+        usize keep = 0;
+        for (usize i = 0; i < pattern_count; i = i + 1) {
+            if text::sv_eq_cstr(patterns[i], pattern) { continue; };
+            keep = keep + 1;
+        };
+        if keep == pattern_count { return false; };
+        libAether::TL::String::View* arr = libAether::v0::alloc::arena_alloc_type<libAether::TL::String::View>(*ap, keep);
+        libAether::TL::String::View* tarr = libAether::v0::alloc::arena_alloc_type<libAether::TL::String::View>(*ap, keep);
+        usize j = 0;
+        for (usize i = 0; i < pattern_count; i = i + 1) {
+            if text::sv_eq_cstr(patterns[i], pattern) { continue; };
+            if j < keep {
+                arr[j] = patterns[i];
+                if required_traits != null { tarr[j] = required_traits[i]; }
+                else { tarr[j] = libAether::TL::String::View { .data = "", .length = 0 }; };
+                j = j + 1;
+            };
+        };
+        patterns = arr;
+        required_traits = tarr;
+        pattern_count = keep;
+        return true;
     };
 
     // Makes one symbol, or one comptime instantiation pattern, available to
@@ -281,17 +357,17 @@ pub class Environment {
     };
 
     // Reads a text file through the capability policy and read-size limit.
-    bool read_text(c8* path, libAether::v0::str::StrView& out) {
+    bool read_text(c8* path, libAether::TL::String::View& out) {
         using this;
         if !read_allowed(path) { return false; };
         libAether::v0::io::FileText ft = libAether::v0::io::read_file(path);
         if !ft.ok { return false; };
         if limits.max_read_bytes > 0 && u64(ft.len) > limits.max_read_bytes { return false; };
-        out = libAether::v0::str::StrView { .data = (c8*)ft.data, .length = ft.len };
+        out = libAether::TL::String::View { .data = (c8*)ft.data, .length = ft.len };
         return true;
     };
 
-    bool write_text(c8* path, libAether::v0::str::StrView data) {
+    bool write_text(c8* path, libAether::TL::String::View data) {
         using this;
         if !write_allowed(path) { return false; };
         if limits.max_write_bytes > 0 && u64(data.length) > limits.max_write_bytes { return false; };
@@ -310,7 +386,7 @@ pub class Environment {
                 ast::AstNode* n = &cur.unit.nodes[ni];
                 let bad = false;
                 c8* what = "";
-                if n->kind == ast::NodeKind::ExternBlock { bad = true; what = "extern(\"C\") block"; } else if n->kind == ast::NodeKind::ExternFn { bad = true; what = "extern(\"C\") function"; } else if n->kind == ast::NodeKind::Attribute && text::sv_eq_cstr(n->text, "c_include") { bad = true; what = "@c_include header"; };
+                if n->kind == ast::NodeKind::ExternBlock { bad = true; what = "extern(\"C\") block"; } else if n->kind == ast::NodeKind::ExternFn { bad = true; what = "extern(\"C\") function"; } else if n->kind == ast::NodeKind::Attribute && text::sv_eq_cstr(n->text, "c_include") { bad = true; what = "@c_include header"; } else if n->kind == ast::NodeKind::Attribute && text::sv_eq_cstr(n->text, "c_link") { bad = true; what = "@c_link library"; };
                 if bad {
                     text::TextBuf mb;
                     mb.init();
@@ -329,16 +405,16 @@ pub class Environment {
         return false;
     };
 
-    libAether::v0::str::StrView render_diags(diag::DiagList& d, source::SourceManager& sm, bool agent) {
+    libAether::TL::String::View render_diags(diag::DiagList& d, source::SourceManager& sm, bool agent) {
         using this;
         ensure();
-        if d.len == 0 { return libAether::v0::str::StrView { .data = "", .length = 0 }; };
+        if d.len == 0 { return libAether::TL::String::View { .data = "", .length = 0 }; };
         if agent { return diag::diag_render_agent(d, *ap, sm); };
         return diag::diag_render(d, *ap, sm);
     };
 
     // Parses one source text into a Unit. Does not read other files.
-    bool parse(libAether::v0::str::StrView src, c8* path, Unit& out) {
+    bool parse(libAether::TL::String::View src, c8* path, Unit& out) {
         using this;
         ensure();
         source::SourceManager sm;
@@ -358,7 +434,7 @@ pub class Environment {
 
     bool parse_file(c8* path, Unit& out) {
         using this;
-        libAether::v0::str::StrView src;
+        libAether::TL::String::View src;
         if !read_text(path, src) { return false; };
         return parse(src, path, out);
     };
@@ -368,7 +444,7 @@ pub class Environment {
         p.units.init();
         p.sm.init();
         p.diags.init();
-        process::prog_reset(p.prog);
+        p.prog.reset();
         p.analyzed = false;
         p.comptime_done = false;
         p.main_read_failed = false;
@@ -389,7 +465,7 @@ pub class Environment {
                     if attr == null { break; };
                     u32 next = attr->next_sibling;
                     if attr->kind == ast::NodeKind::Attribute && text::sv_eq_cstr(attr->text, "static_include") {
-                        libAether::v0::str::StrView dir = dir_of(cur.path);
+                        libAether::TL::String::View dir = dir_of(cur.path);
                         u32 sc = attr->first_child;
                         while sc != 0 {
                             ast::AstNode* s = cur.unit.get(sc);
@@ -448,7 +524,7 @@ pub class Environment {
                                     if limits.max_files > 0 && p.units.len >= usize(limits.max_files) {
                                         p.diags.error(*ap, 3003, attr->span, libAether::v0::str::from_cstr("too many included files"), libAether::v0::str::from_cstr("raise the include limit or reduce @static_include files"));
                                     } else {
-                                        libAether::v0::str::StrView text_in;
+                                        libAether::TL::String::View text_in;
                                         let stamp_ok = false;
                                         u64 cs = 0u64;
                                         u64 cm = 0u64;
@@ -564,7 +640,7 @@ pub class Environment {
             rec.mtime = up->cache_mtime;
             rec.hash = up->cache_hash;
             if rec.hash == null {
-                libAether::v0::str::StrView empty_sv = libAether::v0::str::StrView { .data = "", .length = 0 };
+                libAether::TL::String::View empty_sv = libAether::TL::String::View { .data = "", .length = 0 };
                 rec.hash = cache_io.hash_text(*ap, empty_sv);
                 up->cache_hash = rec.hash;
             };
@@ -670,7 +746,7 @@ pub class Environment {
     };
 
     // Loads main source text plus its includes. Does not analyze.
-    bool load_source(libAether::v0::str::StrView src, c8* path, Program& p) {
+    bool load_source(libAether::TL::String::View src, c8* path, Program& p) {
         using this;
         Cache cache_io;
         ensure();
@@ -744,7 +820,7 @@ pub class Environment {
                 };
             };
         };
-        libAether::v0::str::StrView src;
+        libAether::TL::String::View src;
         if !read_text(path, src) {
             p.main_read_failed = true;
             if !read_allowed(path) {
@@ -857,18 +933,18 @@ pub class Environment {
         return run_comptime(an, out);
     };
 
-    bool emit_c(Prepared& pr, libAether::v0::str::StrView generator, EmitResult& out) {
+    bool emit_c(Prepared& pr, libAether::TL::String::View generator, EmitResult& out) {
         return emit_c_to(pr, generator, libAether::v0::str::from_cstr("."), out);
     };
 
-    bool emit_c_to(Prepared& pr, libAether::v0::str::StrView generator, libAether::v0::str::StrView out_dir, EmitResult& out) {
+    bool emit_c_to(Prepared& pr, libAether::TL::String::View generator, libAether::TL::String::View out_dir, EmitResult& out) {
         using this;
         ensure();
         out.diags.init();
         out.ok = false;
         out.has_error = false;
-        out.error = libAether::v0::str::StrView { .data = "", .length = 0 };
-        out.c = libAether::v0::str::StrView { .data = "", .length = 0 };
+        out.error = libAether::TL::String::View { .data = "", .length = 0 };
+        out.c = libAether::TL::String::View { .data = "", .length = 0 };
         if pr.prog == null {
             out.error = libAether::v0::str::from_cstr("no prepared program");
             out.has_error = true;
@@ -887,24 +963,24 @@ pub class Environment {
             out.has_error = true;
             return false;
         };
-        out.c = aetherc::generate_units_to(p.prog, arr, count, p.sm, *ap, out.diags, out_dir);
+        out.c = aetherc::generate_units_to_mode(p.prog, arr, count, p.sm, *ap, out.diags, out_dir, link_mode, opt_size);
         out.has_error = has_error(out.diags);
         out.ok = !out.has_error;
         return out.ok;
     };
 
-    bool emit_c_split(Prepared& pr, libAether::v0::str::StrView generator, EmitSplitResult& out) {
+    bool emit_c_split(Prepared& pr, libAether::TL::String::View generator, EmitSplitResult& out) {
         return emit_c_split_to(pr, generator, libAether::v0::str::from_cstr("."), out);
     };
 
-    bool emit_c_split_to(Prepared& pr, libAether::v0::str::StrView generator, libAether::v0::str::StrView out_dir, EmitSplitResult& out) {
+    bool emit_c_split_to(Prepared& pr, libAether::TL::String::View generator, libAether::TL::String::View out_dir, EmitSplitResult& out) {
         using this;
         ensure();
         out.diags.init();
         out.ok = false;
         out.has_error = false;
-        out.error = libAether::v0::str::StrView { .data = "", .length = 0 };
-        out.split.header = libAether::v0::str::StrView { .data = "", .length = 0 };
+        out.error = libAether::TL::String::View { .data = "", .length = 0 };
+        out.split.header = libAether::TL::String::View { .data = "", .length = 0 };
         out.split.units = null;
         out.split.count = 0;
         out.split.combined = false;
@@ -926,7 +1002,7 @@ pub class Environment {
             out.has_error = true;
             return false;
         };
-        out.split = aetherc::generate_split_units_to(p.prog, arr, count, p.sm, *ap, out.diags, out_dir);
+        out.split = aetherc::generate_split_units_to_mode(p.prog, arr, count, p.sm, *ap, out.diags, out_dir, link_mode, opt_size);
         out.has_error = has_error(out.diags);
         out.ok = !out.has_error;
         return out.ok;
@@ -941,7 +1017,7 @@ pub class Environment {
         out.has_error = false;
         text::TextBuf cap;
         cap.init();
-        out.output = libAether::v0::str::StrView { .data = "", .length = 0 };
+        out.output = libAether::TL::String::View { .data = "", .length = 0 };
         if pr.prog == null {
             out.has_error = true;
             out.output = cap.view();
@@ -1055,20 +1131,20 @@ pub class Environment {
         out.has_error = true;
         out.code = 1007u32;
         out.val = value_void();
-        out.message = libAether::v0::str::StrView { .data = "", .length = 0 };
-        out.output = libAether::v0::str::StrView { .data = "", .length = 0 };
+        out.message = libAether::TL::String::View { .data = "", .length = 0 };
+        out.output = libAether::TL::String::View { .data = "", .length = 0 };
         if !s.ready || s.ip == null {
             out.message = libAether::v0::str::from_cstr("session is not ready");
             return false;
         };
         s.output.init();
         interp::Value iv = interp::val_void();
-        libAether::v0::str::StrView msg;
+        libAether::TL::String::View msg;
         u32 code = eval_session(*s.ip, libAether::v0::str::from_cstr(text), iv, msg);
         out.code = code;
         out.ok = code == 0;
         out.has_error = code != 0;
-        out.val = from_interp(iv);
+        out.val = from_interp(iv, *ap);
         out.message = msg;
         out.output = s.output.view();
         return out.ok;

@@ -81,10 +81,10 @@ pub ProcSection proc_section_from_code(u32 code) {
 pub struct ProcSym {
         public:
     ProcKind kind;
-    libAether::v0::str::StrView name;
-    libAether::v0::str::StrView qname;
+    libAether::TL::String::View name;
+    libAether::TL::String::View qname;
     // Return type (functions), field type (fields), target text (extend).
-    libAether::v0::str::StrView type_text;
+    libAether::TL::String::View type_text;
     u32 unit;     // unit index (0 = main file)
     u32 node;     // AST node id in that unit
     u32 owner;    // index+1 of the owning sym (struct / extension / module) or 0
@@ -99,8 +99,8 @@ pub struct ExtBind {
         public:
     u32 target_sym;
     u32 ext_sym;
-    libAether::v0::str::StrView target_qname;
-    libAether::v0::str::StrView ext_qname;
+    libAether::TL::String::View target_qname;
+    libAether::TL::String::View ext_qname;
 };
 
 // One level of a macro origin chain: the macro definition, the emit scope (or
@@ -114,11 +114,11 @@ pub struct GenFrame {
     source::Span emit;
     source::Span call;
     source::Span site;
-    libAether::v0::str::StrView name;
+    libAether::TL::String::View name;
     u32 parent;
 };
 
-u64 proc_hash_q(libAether::v0::str::StrView s) {
+u64 proc_hash_q(libAether::TL::String::View s) {
     u64 h = u64(1469598103934665603);
     usize i = 0;
     while i < s.length {
@@ -265,6 +265,7 @@ pub class Program {
         sym_key_len = 0;
         sym_key_ready = false;
         release = false;
+        this.type_pattern.init();
     };
 
     void reset() {
@@ -272,7 +273,7 @@ pub class Program {
         this.init();
     };
 
-    void bind_ext(libAether::v0::alloc::Arena& a, u32 target_sym, u32 ext_sym, libAether::v0::str::StrView target_qname, libAether::v0::str::StrView ext_qname) {
+    void bind_ext(libAether::v0::alloc::Arena& a, u32 target_sym, u32 ext_sym, libAether::TL::String::View target_qname, libAether::TL::String::View ext_qname) {
         using this;
         for (usize i = 0; i < ext_len; i = i + 1) {
             if ext_binds[i].target_sym == target_sym && ext_binds[i].ext_sym == ext_sym { return; };
@@ -286,7 +287,7 @@ pub class Program {
         return this.push_sym(a, s);
     };
 
-    u32 gen_frame_add(libAether::v0::alloc::Arena& a, source::Span macro, source::Span emit_scope, source::Span call, source::Span site, libAether::v0::str::StrView name, u32 parent) {
+    u32 gen_frame_add(libAether::v0::alloc::Arena& a, source::Span macro, source::Span emit_scope, source::Span call, source::Span site, libAether::TL::String::View name, u32 parent) {
         using this;
         GenFrame gf = GenFrame { .macro = macro, .emit = emit_scope, .call = call, .site = site, .name = name, .parent = parent };
         return this.push_gen_frame(a, gf);
@@ -349,7 +350,7 @@ pub class Program {
         };
     };
 
-    libAether::v0::str::StrView type_base(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView t) {
+    libAether::TL::String::View type_base(libAether::v0::alloc::Arena& a, libAether::TL::String::View t) {
     t = typetext::tt_strip_safe(t);
     if tf_plain_name(t) && !text::sv_eq_cstr(t, "method") && !text::sv_eq_cstr(t, "typeof") { return t; };
     typetext::TypeText tt;
@@ -398,7 +399,7 @@ pub class Program {
     this.sym_key_ready = true;
 };
 
-    void sym_index_add_node(u32* heads, u32* tails, u32* next, usize cap, libAether::v0::str::StrView key, u32 node) {
+    void sym_index_add_node(u32* heads, u32* tails, u32* next, usize cap, libAether::TL::String::View key, u32 node) {
     usize b = usize(proc_hash_q(key) & u64(cap - 1));
     if heads[b] == 0 { heads[b] = node; }
     else { next[usize(tails[b] - 1)] = node; };
@@ -409,19 +410,491 @@ pub class Program {
     return u32(zero_based + 1);
 };
 
+    // ---------------------------------------------------------------- entry signature
+
+    // True when a type text is exactly `i32`.
+    bool main_type_is_i32(libAether::v0::alloc::Arena& a, libAether::TL::String::View t) {
+        using this;
+        typetext::TypeText tt;
+        if !typetext::parse(this.type_pattern, a, t, tt) { return false; };
+        if tt.is_method || tt.is_typeof || tt.is_tuple || tt.is_callable || tt.has_generic { return false; };
+        if tt.is_const || tt.is_ptr || tt.is_ref || tt.ptr_count != 0 || tt.ref_count != 0 { return false; };
+        if tt.array_suffix_count != 0 || tt.has_array_index || tt.has_pack { return false; };
+        return text::sv_eq_cstr(tt.path, "i32");
+    };
+
+    // True when a type text is `str[]` (equivalently `const c8[][]`).
+    bool main_param_is_str_array(libAether::v0::alloc::Arena& a, libAether::TL::String::View t) {
+        using this;
+        typetext::TypeText tt;
+        if !typetext::parse(this.type_pattern, a, t, tt) { return false; };
+        if tt.is_method || tt.is_typeof || tt.is_tuple || tt.is_callable || tt.has_generic { return false; };
+        if tt.is_ptr || tt.is_ref || tt.ptr_count != 0 || tt.ref_count != 0 || tt.has_array_index || tt.has_pack { return false; };
+        if text::sv_eq_cstr(tt.path, "str") { return tt.array_suffix_count == 1; };
+        if text::sv_eq_cstr(tt.path, "c8") { return tt.is_const && tt.array_suffix_count == 2; };
+        return false;
+    };
+
+    // True when a type text is `i32`.
+    bool main_param_is_i32(libAether::v0::alloc::Arena& a, libAether::TL::String::View t) {
+        using this;
+        return this.main_type_is_i32(a, t);
+    };
+
+    // True when a type text is `c8**` (the argv parameter).
+    bool main_param_is_argv(libAether::v0::alloc::Arena& a, libAether::TL::String::View t) {
+        using this;
+        typetext::TypeText tt;
+        if !typetext::parse(this.type_pattern, a, t, tt) { return false; };
+        if tt.is_method || tt.is_typeof || tt.is_tuple || tt.is_callable || tt.has_generic { return false; };
+        if tt.is_const || tt.ref_count != 0 || tt.has_array_index || tt.has_pack { return false; };
+        if tt.array_suffix_count != 0 || tt.ptr_count != 2 { return false; };
+        return text::sv_eq_cstr(tt.path, "c8");
+    };
+
+    // ---------------------------------------------------------------- diagnostics
+
+    // Attaches the frame chain of `idx` to diagnostic `diag_idx` (0-based).
+    void gen_diag_attach(libAether::v0::alloc::Arena& a, diag::DiagList& diags, usize diag_idx, u32 idx) {
+        using this;
+        usize n = this.gen_frame_count(idx);
+        if n == 0 { return; };
+        diag::OriginFrame* arr = libAether::v0::alloc::arena_alloc_type<diag::OriginFrame>(a, n);
+        if arr == null { return; };
+        this.gen_frame_fill(idx, arr);
+        diags.set_origin_list(diag_idx, arr, n);
+    };
+
+    // Attaches a one-frame chain for an expansion attempt that failed before a
+    // frame was recorded (parse error, recursion, misplaced call), followed by
+    // the parent frames of `parent`.
+    void gen_diag_synth(libAether::v0::alloc::Arena& a, diag::DiagList& diags, usize diag_idx, source::Span macro, source::Span emit_scope, source::Span call, libAether::TL::String::View name, u32 parent) {
+        using this;
+        usize pn = this.gen_frame_count(parent);
+        if pn > 63 { pn = 63; };
+        usize total = pn + 1;
+        diag::OriginFrame* arr = libAether::v0::alloc::arena_alloc_type<diag::OriginFrame>(a, total);
+        if arr == null { return; };
+        arr[0] = diag::OriginFrame { .macro = macro, .emit = emit_scope, .call = call, .name = name };
+        u32 cur = parent;
+        usize i = 1;
+        while cur != 0 && i < total {
+            GenFrame* f = this.gen_frame_at(cur);
+            if f == null { break; };
+            arr[i] = diag::OriginFrame { .macro = f->macro, .emit = f->emit, .call = f->call, .name = f->name };
+            i = i + 1;
+            cur = f->parent;
+        };
+        diags.set_origin_list(diag_idx, arr, total);
+    };
+
+    // Builds the name/qname lookup chains for the current symbol table. Each
+    // symbol is added under its name and, when different, under its qname; chains
+    // keep symbol order. Returns silently when allocation fails (callers fall back
+    // to linear scans).
+    u32 sym_bucket_head(libAether::TL::String::View key) {
+        using this;
+        if !this.sym_key_ready { return 0; };
+        usize b = usize(proc_hash_q(key) & u64(this.sym_key_cap - 1));
+        return this.sym_key_buckets[b];
+    };
+
+    u32 sym_next_in_bucket(u32 node) {
+        using this;
+        if node == 0 || usize(node) > this.sym_key_len * 2 { return 0; };
+        return this.sym_key_next[usize(node - 1)];
+    };
+
+
+    void collect_one(libAether::v0::alloc::Arena& a, ast::AstUnit& u, u32 uid, u32 node_id, libAether::TL::String::View scope, u32 owner) {
+        ast::AstNode* n = u.get(node_id);
+        if n == null { return; };
+        ProcSym s;
+        s.name = n->text;
+        s.qname = n->text;
+        s.type_text = n->text2;
+        s.unit = uid;
+        s.node = node_id;
+        s.owner = owner;
+        s.params = 0;
+        s.section = ProcSection::PSPlain;
+        s.flags = proc_flags_from_node(n->flags);
+    
+        switch (n->kind) {
+            ast::NodeKind::Module: {
+                s.kind = ProcKind::PKModule;
+                s.qname = qualify(a, scope, n->text);
+                s.name = last_segment(s.qname);
+                this.add(a, s);
+                this.collect_children(a, u, uid, node_id, s.qname, 0);
+                return;
+            };
+            ast::NodeKind::Namespace: {
+                s.kind = ProcKind::PKModule;
+                s.qname = qualify(a, scope, n->text);
+                s.name = last_segment(s.qname);
+                // A namespace: its members need no `pub` in the same file.
+                s.flags.is_namespace = true;
+                this.add(a, s);
+                this.collect_children(a, u, uid, node_id, s.qname, 0);
+                return;
+            };
+            ast::NodeKind::Struct: {
+                s.kind = ProcKind::PKStruct;
+                s.qname = qualify(a, scope, n->text);
+                s.owner = owner;
+                this.add(a, s);
+                u32 idx = this.sym_index(this.len - 1);
+                // Members live in the struct's own scope.
+                ast::AstNode* sn = u.get(node_id);
+                if sn == null { return; };
+                u32 c = sn->first_child;
+                while c != 0 {
+                    ast::AstNode* cn = u.get(c);
+                    if cn == null { break; };
+                    if cn->kind == ast::NodeKind::Field || cn->kind == ast::NodeKind::Function {
+                        this.collect_one(a, u, uid, c, s.qname, idx);
+                    } else if cn->kind == ast::NodeKind::Struct {
+                        this.collect_one(a, u, uid, c, s.qname, 0);
+                    };
+                    c = cn->next_sibling;
+                };
+                return;
+            };
+            ast::NodeKind::Field: {
+                s.kind = ProcKind::PKField;
+                s.qname = qualify(a, scope, n->text);
+                s.type_text = n->text2;
+                this.add(a, s);
+                return;
+            };
+            ast::NodeKind::EnumDecl: {
+                s.kind = ProcKind::PKEnum;
+                s.qname = qualify(a, scope, n->text);
+                this.add(a, s);
+                u32 idx = this.sym_index(this.len - 1);
+                ast::AstNode* en = u.get(node_id);
+                if en == null { return; };
+                u32 c = en->first_child;
+                while c != 0 {
+                    ast::AstNode* cn = u.get(c);
+                    if cn == null { break; };
+                    if cn->kind == ast::NodeKind::Variant { this.collect_one(a, u, uid, c, s.qname, idx); };
+                    c = cn->next_sibling;
+                };
+                return;
+            };
+            ast::NodeKind::EnumStruct: {
+                s.kind = ProcKind::PKEnumStruct;
+                s.qname = qualify(a, scope, n->text);
+                this.add(a, s);
+                u32 idx = this.sym_index(this.len - 1);
+                ast::AstNode* en = u.get(node_id);
+                if en == null { return; };
+                u32 c = en->first_child;
+                while c != 0 {
+                    ast::AstNode* cn = u.get(c);
+                    if cn == null { break; };
+                    if cn->kind == ast::NodeKind::Variant || cn->kind == ast::NodeKind::Field || cn->kind == ast::NodeKind::Function {
+                        this.collect_one(a, u, uid, c, s.qname, idx);
+                    };
+                    c = cn->next_sibling;
+                };
+                return;
+            };
+            ast::NodeKind::Variant: {
+                s.kind = ProcKind::PKVariant;
+                s.qname = qualify(a, scope, n->text);
+                this.add(a, s);
+                u32 idx = this.sym_index(this.len - 1);
+                ast::AstNode* vn = u.get(node_id);
+                if vn == null { return; };
+                u32 c = vn->first_child;
+                while c != 0 {
+                    ast::AstNode* cn = u.get(c);
+                    if cn == null { break; };
+                    if cn->kind == ast::NodeKind::Field || cn->kind == ast::NodeKind::Function { this.collect_one(a, u, uid, c, s.qname, idx); };
+                    c = cn->next_sibling;
+                };
+                return;
+            };
+            ast::NodeKind::Extension: {
+                s.kind = ProcKind::PKExtension;
+                s.qname = qualify(a, scope, n->text);
+                this.add(a, s);
+                u32 idx = this.sym_index(this.len - 1);
+                ast::AstNode* en = u.get(node_id);
+                if en == null { return; };
+                u32 c = en->first_child;
+                while c != 0 {
+                    ast::AstNode* cn = u.get(c);
+                    if cn == null { break; };
+                    if cn->kind == ast::NodeKind::Function { this.collect_one(a, u, uid, c, s.qname, idx); };
+                    c = cn->next_sibling;
+                };
+                return;
+            };
+            ast::NodeKind::Extend: {
+                s.kind = ProcKind::PKExtend;
+                // qname = `<scope>#extend:<target>`; the scope is recovered later.
+                s.qname = sv_cat3(a, scope, sv_lit("#extend:"), n->text);
+                s.name = n->text;
+                s.flags = proc_flags_empty();
+                this.add(a, s);
+                return;
+            };
+            ast::NodeKind::ExternFn: {
+                s.kind = ProcKind::PKExternFn;
+                s.qname = qualify(a, scope, n->text);
+                s.params = child_count_kind(u, node_id, ast::NodeKind::Param);
+                this.add(a, s);
+                return;
+            };
+            ast::NodeKind::Function: {
+                s.kind = ProcKind::PKFunction;
+                s.qname = qualify(a, scope, n->text);
+                s.params = child_count_kind(u, node_id, ast::NodeKind::Param);
+                s.section = proc_section_from_code(u32(n->payload));
+                this.add(a, s);
+                u32 ch = n->first_child;
+                while ch != 0 {
+                    ast::AstNode* cn = u.get(ch);
+                    if cn == null { break; };
+                    if cn->kind == ast::NodeKind::TypeAlias { this.collect_one(a, u, uid, ch, scope, owner); };
+                    ch = cn->next_sibling;
+                };
+                return;
+            };
+            ast::NodeKind::TypeAlias: {
+                s.kind = ProcKind::PKTypeAlias;
+                s.qname = qualify(a, scope, n->text);
+                s.name = n->text;
+                s.type_text = n->text2;
+                s.owner = owner;
+                ast::AstNode* par = u.get(n->parent);
+                if par != null && par->flags.is_pub { s.flags.is_pub = true; };
+                this.add(a, s);
+                return;
+            };
+            ast::NodeKind::Global: {
+                s.kind = ProcKind::PKGlobal;
+                s.qname = qualify(a, scope, n->text);
+                s.type_text = n->text2;
+                this.add(a, s);
+                return;
+            };
+            ast::NodeKind::Let: {
+                s.kind = ProcKind::PKGlobal;
+                s.qname = qualify(a, scope, n->text);
+                s.type_text = n->text2;
+                this.add(a, s);
+                return;
+            };
+            ast::NodeKind::ExternBlock: {
+                this.collect_children(a, u, uid, node_id, scope, 0);
+                return;
+            };
+            ast::NodeKind::Attribute: {
+                return;
+            };
+            ast::NodeKind::Error: {
+                return;
+            };
+            default: {
+                return;
+            };
+        };
+    };
+
+    void collect_children(libAether::v0::alloc::Arena& a, ast::AstUnit& u, u32 uid, u32 parent_node, libAether::TL::String::View scope, u32 owner) {
+        ast::AstNode* pn = u.get(parent_node);
+        if pn == null { return; };
+        u32 c = pn->first_child;
+        while c != 0 {
+            ast::AstNode* cn = u.get(c);
+            if cn == null { break; };
+            this.collect_one(a, u, uid, c, scope, owner);
+            c = cn->next_sibling;
+        };
+    };
+
+    // Collects all units. Each unit's root node (id 1) is its implicit module.
+    // A top-level module with `@static_root: true` (value 2, set by the parser)
+    // replaces it as the root of its module path; items outside it stay in the
+    // implicit file module.
+    void collect_unit(libAether::v0::alloc::Arena& a, ast::AstUnit& u, u32 uid) {
+        ast::AstNode* root = u.get(u32(1));
+        if root == null { return; };
+        if root->kind != ast::NodeKind::Module {
+            this.collect_children(a, u, uid, u32(1), sv_empty(), 0);
+            return;
+        };
+        u32 marked = 0;
+        u32 c = root->first_child;
+        while c != 0 {
+            ast::AstNode* cn = u.get(c);
+            if cn == null { break; };
+            if cn->kind == ast::NodeKind::Module && cn->payload == 2 { marked = c; break; };
+            c = cn->next_sibling;
+        };
+        if marked == 0 {
+            this.collect_one(a, u, uid, u32(1), sv_empty(), 0);
+            return;
+        };
+        libAether::TL::String::View file_scope = root->text;
+        c = root->first_child;
+        while c != 0 {
+            ast::AstNode* cn = u.get(c);
+            if cn == null { break; };
+            if c == marked {
+                this.collect_one(a, u, uid, c, sv_empty(), 0);
+            } else if cn->kind != ast::NodeKind::Attribute {
+                this.collect_one(a, u, uid, c, file_scope, 0);
+            };
+            c = cn->next_sibling;
+        };
+    };
+
+    i32 find_exact(libAether::TL::String::View q) {
+        if this.sym_buckets_cap > 0 {
+            usize bi = usize(proc_hash_q(q) & u64(this.sym_buckets_cap - 1));
+            while true {
+                u32 slot = this.sym_buckets[bi];
+                if slot == 0 { return 0; };
+                if libAether::v0::str::eq(this.syms[usize(slot - 1)].qname, q) { return i32(slot); };
+                bi = (bi + 1) & (this.sym_buckets_cap - 1);
+            };
+        };
+        for (usize i = 0; i < this.len; i = i + 1) {
+            if libAether::v0::str::eq(this.syms[i].qname, q) { return i32(i + 1); };
+        };
+        return 0;
+    };
+
+    // Exact qname lookup for `scope::name` without building the joined string.
+    i32 find_exact_join(libAether::TL::String::View scope, libAether::TL::String::View name) {
+        if scope.length == 0 { return this.find_exact(name); };
+        if this.sym_buckets_cap > 0 {
+            u64 h = proc_hash_join(scope, name);
+            usize bi = usize(h & u64(this.sym_buckets_cap - 1));
+            while true {
+                u32 slot = this.sym_buckets[bi];
+                if slot == 0 { return 0; };
+                if qname_eq_join(this.syms[usize(slot - 1)].qname, scope, name) { return i32(slot); };
+                bi = (bi + 1) & (this.sym_buckets_cap - 1);
+            };
+        };
+        for (usize i = 0; i < this.len; i = i + 1) {
+            if qname_eq_join(this.syms[i].qname, scope, name) { return i32(i + 1); };
+        };
+        return 0;
+    };
+
+    // Resolves `name` written inside `scope` with C++-like scope candidates.
+    i32 resolve_name(libAether::v0::alloc::Arena& a, libAether::TL::String::View scope, libAether::TL::String::View name) {
+        libAether::TL::String::View cur = scope;
+        while true {
+            i32 hit = this.find_exact_join(cur, name);
+            if hit != 0 { return hit; };
+            if cur.length == 0 { break; };
+            cur = trim_scope(cur);
+        };
+        if text::sv_eq_cstr(name, "Result") {
+            i32 hit = this.find_exact_join(sv_lit("libAether::v0::alloc"), name);
+            if hit != 0 { return hit; };
+        };
+        return 0;
+    };
+
+    bool owner_is_namespace(libAether::TL::String::View owner_mod) {
+        if this.sym_key_ready {
+            u32 si = this.sym_bucket_head(owner_mod);
+            while si != 0 {
+                u32 sidx = sym_node_idx(si);
+                ProcSym s = this.syms[usize(sidx - 1)];
+                if s.kind == ProcKind::PKModule && s.flags.is_namespace && libAether::v0::str::eq(s.qname, owner_mod) { return true; };
+                si = this.sym_next_in_bucket(si);
+            };
+            return false;
+        };
+        for (usize i = 0; i < this.len; i = i + 1) {
+            ProcSym s = this.syms[i];
+            if s.kind == ProcKind::PKModule && s.flags.is_namespace && libAether::v0::str::eq(s.qname, owner_mod) { return true; };
+        };
+        return false;
+    };
+
+    // True when a use inside `use_scope` may name symbol `sym_idx` (module privacy).
+    bool visible_from(u32 sym_idx, libAether::TL::String::View use_scope, u32 use_unit) {
+        ProcSym s = this.syms[usize(sym_idx - 1)];
+        if (s.kind == ProcKind::PKModule) { return true; };
+        if (s.kind == ProcKind::PKExtend) { return true; };
+        if (s.kind == ProcKind::PKExternFn) { return true; };
+        if (s.kind == ProcKind::PKVariant || s.kind == ProcKind::PKField) { return true; };
+        if s.flags.is_pub { return true; };
+        libAether::TL::String::View owner_mod = module_of(s.qname);
+        // The file's unit root module is not recorded as a module symbol scope for
+        // privacy; qnames always include it.
+        if owner_mod.length == 0 { return true; };
+        if (libAether::v0::str::eq(use_scope, owner_mod)) { return true; };
+        if libAether::v0::str::starts_with(use_scope, owner_mod) {
+            if (use_scope.length > owner_mod.length && u8(use_scope.data[owner_mod.length]) == 58 && u8(use_scope.data[owner_mod.length + 1]) == 58) { return true; };
+        };
+        // Namespace members need no `pub` in the file that declares the namespace.
+        if s.unit == use_unit && this.owner_is_namespace(owner_mod) { return true; };
+        // A type's methods and fields may be named from the file that declares it
+        // (for example `&Other::add` inside the same module).
+        if s.unit == use_unit && (s.kind == ProcKind::PKField || (s.kind == ProcKind::PKFunction && s.owner != 0)) { return true; };
+        // A unit's root module owns items in the same unit root (same module name).
+        return false;
+    };
+
+    void check_private(diag::DiagList& diags, libAether::v0::alloc::Arena& a, i32 sym_idx, libAether::TL::String::View use_scope, u32 use_unit, source::Span sp) {
+        if sym_idx == 0 { return; };
+        ProcSym s = this.syms[usize(sym_idx - 1)];
+        if this.visible_from(u32(sym_idx), use_scope, use_unit) { return; };
+        libAether::TL::String::View owner_mod = module_of(s.qname);
+        libAether::TL::String::View msg = sv_cat3(a, sv_lit("`"), s.qname, sv_lit("` is private to its module; mark it `pub`"));
+        libAether::TL::String::View help = sv_cat3(a, sv_lit("add `pub` before `"), last_segment(s.qname), sv_lit("` or move the use inside the same module"));
+        proc_err(diags, a, 3002, sp, msg, help);
+    };
+
+    u32 find_method_on(u32 owner_idx, libAether::TL::String::View name, u32 params, bool match_params) {
+        if this.sym_key_ready {
+            u32 si = this.sym_bucket_head(name);
+            while si != 0 {
+                u32 sidx = sym_node_idx(si);
+                ProcSym s = this.syms[usize(sidx - 1)];
+                if s.kind == ProcKind::PKFunction && s.owner == owner_idx && s.section == ProcSection::PSPlain && libAether::v0::str::eq(s.name, name) && (!match_params || s.params == params) { return sidx; };
+                si = this.sym_next_in_bucket(si);
+            };
+            return 0;
+        };
+        for (usize i = 0; i < this.len; i = i + 1) {
+            ProcSym s = this.syms[i];
+            if s.kind != ProcKind::PKFunction { continue; };
+            if s.owner != owner_idx { continue; };
+            if s.section != ProcSection::PSPlain { continue; };
+            if !libAether::v0::str::eq(s.name, name) { continue; };
+            if match_params && s.params != params { continue; };
+            return u32(i + 1);
+        };
+        return 0;
+    };
+
 };
 
 // ---------------------------------------------------------------- small string helpers
 
-libAether::v0::str::StrView sv_lit(c8* s) {
+libAether::TL::String::View sv_lit(c8* s) {
     return libAether::v0::str::from_cstr(s);
 };
 
-libAether::v0::str::StrView sv_empty() {
-    return libAether::v0::str::StrView { .data = "", .length = 0 };
+libAether::TL::String::View sv_empty() {
+    return libAether::TL::String::View { .data = "", .length = 0 };
 };
 
-libAether::v0::str::StrView sv_cat(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView x, libAether::v0::str::StrView y) {
+libAether::TL::String::View sv_cat(libAether::v0::alloc::Arena& a, libAether::TL::String::View x, libAether::TL::String::View y) {
     text::TextBuf b;
     b.init();
     b.view_add(a, x);
@@ -429,7 +902,7 @@ libAether::v0::str::StrView sv_cat(libAether::v0::alloc::Arena& a, libAether::v0
     return b.view();
 };
 
-libAether::v0::str::StrView sv_cat3(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView x, libAether::v0::str::StrView y, libAether::v0::str::StrView z) {
+libAether::TL::String::View sv_cat3(libAether::v0::alloc::Arena& a, libAether::TL::String::View x, libAether::TL::String::View y, libAether::TL::String::View z) {
     text::TextBuf b;
     b.init();
     b.view_add(a, x);
@@ -439,13 +912,13 @@ libAether::v0::str::StrView sv_cat3(libAether::v0::alloc::Arena& a, libAether::v
 };
 
 // Qualified name of `name` inside `scope` (scope may be empty).
-libAether::v0::str::StrView qualify(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView scope, libAether::v0::str::StrView name) {
+libAether::TL::String::View qualify(libAether::v0::alloc::Arena& a, libAether::TL::String::View scope, libAether::TL::String::View name) {
     if scope.length == 0 { return name; };
     return sv_cat3(a, scope, sv_lit("::"), name);
 };
 
 // Module part of a qualified name (`a::b::c` -> `a::b`; `c` -> empty).
-libAether::v0::str::StrView module_of(libAether::v0::str::StrView q) {
+libAether::TL::String::View module_of(libAether::TL::String::View q) {
     i32 last = -1;
     for (usize i = 0; i < q.length; i = i + 1) {
         if u8(q.data[i]) == 58 {
@@ -457,7 +930,7 @@ libAether::v0::str::StrView module_of(libAether::v0::str::StrView q) {
 };
 
 // Last segment of a qualified name.
-libAether::v0::str::StrView last_segment(libAether::v0::str::StrView q) {
+libAether::TL::String::View last_segment(libAether::TL::String::View q) {
     i32 last = -1;
     for (usize i = 0; i < q.length; i = i + 1) {
         if u8(q.data[i]) == 58 { last = i32(i); };
@@ -467,7 +940,7 @@ libAether::v0::str::StrView last_segment(libAether::v0::str::StrView q) {
 };
 
 // `a::b::c` -> `a::b` (outer scope of a qualified name).
-libAether::v0::str::StrView outer_scope(libAether::v0::str::StrView q) {
+libAether::TL::String::View outer_scope(libAether::TL::String::View q) {
     i32 last = -1;
     for (usize i = 0; i < q.length; i = i + 1) {
         if u8(q.data[i]) == 58 { last = i32(i); };
@@ -476,7 +949,7 @@ libAether::v0::str::StrView outer_scope(libAether::v0::str::StrView q) {
     return libAether::v0::str::slice(q, 0, usize(last));
 };
 
-libAether::v0::str::StrView trim_scope(libAether::v0::str::StrView scope) {
+libAether::TL::String::View trim_scope(libAether::TL::String::View scope) {
     // Drop the last `::` segment.
     i32 last = -1;
     for (usize i = 0; i < scope.length; i = i + 1) {
@@ -496,7 +969,7 @@ bool is_ident_char(u8 c) {
     return false;
 };
 
-bool tf_plain_name(libAether::v0::str::StrView t) {
+bool tf_plain_name(libAether::TL::String::View t) {
     if t.length == 0 { return false; };
     for (usize i = 0; i < t.length; i = i + 1) {
         u8 c = u8(t.data[i]);
@@ -506,7 +979,7 @@ bool tf_plain_name(libAether::v0::str::StrView t) {
 };
 
 // True when the last non-space byte of type text equals `want`.
-bool tf_last_char_is(libAether::v0::str::StrView t, u8 want) {
+bool tf_last_char_is(libAether::TL::String::View t, u8 want) {
     usize b = t.length;
     while b > 0 {
         u8 c = u8(t.data[b - 1]);
@@ -518,7 +991,7 @@ bool tf_last_char_is(libAether::v0::str::StrView t, u8 want) {
 
 // Base type name of a type text: `const Point*` -> `Point`, `Box<u32>` -> `Box`.
 // True when `name` is one of the `;`-separated type parameter names in `gen`.
-bool gen_has(libAether::v0::str::StrView gen, libAether::v0::str::StrView name) {
+bool gen_has(libAether::TL::String::View gen, libAether::TL::String::View name) {
     if gen.length == 0 || name.length == 0 { return false; };
     usize start = 0;
     for (usize i = 0; i <= gen.length; i = i + 1) {
@@ -531,7 +1004,7 @@ bool gen_has(libAether::v0::str::StrView gen, libAether::v0::str::StrView name) 
 };
 
 // Collects type parameter names from a generic text like `<T: type, A: type>`.
-libAether::v0::str::StrView add_gen_names(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView gen, libAether::v0::str::StrView generic_text) {
+libAether::TL::String::View add_gen_names(libAether::v0::alloc::Arena& a, libAether::TL::String::View gen, libAether::TL::String::View generic_text) {
     text::TextBuf b;
     b.init();
     b.view_add(a, gen);
@@ -556,7 +1029,7 @@ libAether::v0::str::StrView add_gen_names(libAether::v0::alloc::Arena& a, libAet
     return b.view();
 };
 
-bool is_builtin_type(libAether::v0::str::StrView t) {
+bool is_builtin_type(libAether::TL::String::View t) {
     usize n = t.length;
     if n == 0 { return false; };
     u8 c = u8(t.data[0]);
@@ -569,7 +1042,8 @@ bool is_builtin_type(libAether::v0::str::StrView t) {
         else if c == 105 { if text::sv_eq_cstr(t, "i16") || text::sv_eq_cstr(t, "i32") || text::sv_eq_cstr(t, "i64") { return true; } }
         else if c == 102 { if text::sv_eq_cstr(t, "f32") || text::sv_eq_cstr(t, "f64") { return true; } }
         else if c == 99 { if text::sv_eq_cstr(t, "c32") { return true; } }
-        else if c == 115 { if text::sv_eq_cstr(t, "str") { return true; } };
+        else if c == 115 { if text::sv_eq_cstr(t, "str") { return true; } }
+        else if c == 86 { return text::sv_eq_cstr(t, "Var"); };
         return false;
     };
     if n == 4 {
@@ -585,7 +1059,6 @@ bool is_builtin_type(libAether::v0::str::StrView t) {
         return false;
     };
     if n == 7 { return c == 80 && text::sv_eq_cstr(t, "Pattern"); };
-    if n == 8 { return c == 65 && text::sv_eq_cstr(t, "ApexSlot"); };
     if n == 9 {
         if c == 84 { return text::sv_eq_cstr(t, "TokenList"); };
         if c == 65 { return text::sv_eq_cstr(t, "ApexMatch"); };
@@ -593,197 +1066,18 @@ bool is_builtin_type(libAether::v0::str::StrView t) {
     };
     if n == 10 {
         if c == 69 { return text::sv_eq_cstr(t, "ExecResult"); };
-        if c == 65 { return text::sv_eq_cstr(t, "ApexResult"); };
         return false;
     };
     if n == 14 { return c == 65 && text::sv_eq_cstr(t, "ApexCacheStats"); };
     return false;
 };
 
-// ---------------------------------------------------------------- entry signature
-
-// True when a type text is exactly `i32`.
-pub bool main_type_is_i32(Program& prog, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView t) {
-    typetext::TypeText tt;
-    if !typetext::parse(prog.type_pattern, a, t, tt) { return false; };
-    if tt.is_method || tt.is_typeof || tt.is_tuple || tt.is_callable || tt.has_generic { return false; };
-    if tt.is_const || tt.is_ptr || tt.is_ref || tt.ptr_count != 0 || tt.ref_count != 0 { return false; };
-    if tt.array_suffix_count != 0 || tt.has_array_index || tt.has_pack { return false; };
-    return text::sv_eq_cstr(tt.path, "i32");
-};
-
-// True when a type text is `str[]` (equivalently `const c8[][]`).
-pub bool main_param_is_str_array(Program& prog, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView t) {
-    typetext::TypeText tt;
-    if !typetext::parse(prog.type_pattern, a, t, tt) { return false; };
-    if tt.is_method || tt.is_typeof || tt.is_tuple || tt.is_callable || tt.has_generic { return false; };
-    if tt.is_ptr || tt.is_ref || tt.ptr_count != 0 || tt.ref_count != 0 || tt.has_array_index || tt.has_pack { return false; };
-    if text::sv_eq_cstr(tt.path, "str") { return tt.array_suffix_count == 1; };
-    if text::sv_eq_cstr(tt.path, "c8") { return tt.is_const && tt.array_suffix_count == 2; };
-    return false;
-};
-
-// True when a type text is `i32`.
-pub bool main_param_is_i32(Program& prog, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView t) {
-    return main_type_is_i32(prog, a, t);
-};
-
-// True when a type text is `c8**` (the argv parameter).
-pub bool main_param_is_argv(Program& prog, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView t) {
-    typetext::TypeText tt;
-    if !typetext::parse(prog.type_pattern, a, t, tt) { return false; };
-    if tt.is_method || tt.is_typeof || tt.is_tuple || tt.is_callable || tt.has_generic { return false; };
-    if tt.is_const || tt.ref_count != 0 || tt.has_array_index || tt.has_pack { return false; };
-    if tt.array_suffix_count != 0 || tt.ptr_count != 2 { return false; };
-    return text::sv_eq_cstr(tt.path, "c8");
-};
-
 // ---------------------------------------------------------------- symbol table
-
-void prog_init(Program& p) {
-    p.syms = null;
-    p.len = 0;
-    p.cap = 0;
-    p.sym_buckets = null;
-    p.sym_buckets_cap = 0;
-    p.ext_binds = null;
-    p.ext_len = 0;
-    p.ext_cap = 0;
-    p.ct_done = false;
-    p.typeof_done = false;
-    p.gen_frames = null;
-    p.gen_frames_len = 0;
-    p.gen_frames_cap = 0;
-    p.type_fn_syms = null;
-    p.type_fn_len = 0;
-    p.type_fn_cap = 0;
-    p.type_fn_ready = false;
-    p.sym_key_buckets = null;
-    p.sym_key_tails = null;
-    p.sym_key_next = null;
-    p.sym_key_cap = 0;
-    p.sym_key_len = 0;
-    p.sym_key_ready = false;
-    p.release = false;
-    p.type_pattern.init();
-};
 
 // ---------------------------------------------------------------- macro origin frames
 
 bool gen_span_eq(source::Span x, source::Span y) {
     return x.file == y.file && x.start == y.start && x.end == y.end;
-};
-
-// Adds one origin frame and returns its 1-based index (0 on failure).
-pub u32 gen_frame_add(Program& prog, libAether::v0::alloc::Arena& a, source::Span macro, source::Span emit_scope, source::Span call, source::Span site, libAether::v0::str::StrView name, u32 parent) {
-    GenFrame gf = GenFrame { .macro = macro, .emit = emit_scope, .call = call, .site = site, .name = name, .parent = parent };
-    return prog.push_gen_frame(a, gf);
-};
-
-pub GenFrame* gen_frame_at(Program& prog, u32 idx) {
-    if idx == 0 || usize(idx) > prog.gen_frames_len { return null; };
-    return &prog.gen_frames[usize(idx - 1)];
-};
-
-// True when the frame chain starting at `idx` contains a frame for `macro`.
-pub bool gen_frame_in_chain(Program& prog, u32 idx, source::Span macro) {
-    u32 cur = idx;
-    u32 guard = 0;
-    while cur != 0 && guard < 64 {
-        GenFrame* f = gen_frame_at(prog, cur);
-        if f == null { return false; };
-        if gen_span_eq(f->macro, macro) { return true; };
-        cur = f->parent;
-        guard = guard + 1;
-    };
-    return false;
-};
-
-// Innermost frame whose generated-node call site is `site`, or 0.
-pub u32 gen_frame_find_site(Program& prog, source::Span site) {
-    u32 hit = 0;
-    for (usize i = 0; i < prog.gen_frames_len; i = i + 1) {
-        if gen_span_eq(prog.gen_frames[i].site, site) { hit = u32(i + 1); };
-    };
-    return hit;
-};
-
-// Number of frames in the origin chain of `idx`.
-pub usize gen_frame_count(Program& prog, u32 idx) {
-    if idx == 0 || usize(idx) > prog.gen_frames_len { return 0; };
-    usize n = 0;
-    u32 cur = idx;
-    while cur != 0 && n < 64 {
-        GenFrame* f = gen_frame_at(prog, cur);
-        if f == null { break; };
-        n = n + 1;
-        cur = f->parent;
-    };
-    return n;
-};
-
-// Fills `out` with the origin chain of `idx` (innermost first).
-pub void gen_frame_fill(Program& prog, u32 idx, diag::OriginFrame* out) {
-    if out == null { return; };
-    u32 cur = idx;
-    usize i = 0;
-    while cur != 0 && i < 64 {
-        GenFrame* f = gen_frame_at(prog, cur);
-        if f == null { break; };
-        out[i] = diag::OriginFrame { .macro = f->macro, .emit = f->emit, .call = f->call, .name = f->name };
-        i = i + 1;
-        cur = f->parent;
-    };
-};
-
-// Attaches the frame chain of `idx` to diagnostic `diag_idx` (0-based).
-pub void gen_diag_attach(Program& prog, libAether::v0::alloc::Arena& a, diag::DiagList& diags, usize diag_idx, u32 idx) {
-    usize n = gen_frame_count(prog, idx);
-    if n == 0 { return; };
-    diag::OriginFrame* arr = libAether::v0::alloc::arena_alloc_type<diag::OriginFrame>(a, n);
-    if arr == null { return; };
-    gen_frame_fill(prog, idx, arr);
-    diags.set_origin_list(diag_idx, arr, n);
-};
-
-// Attaches a one-frame chain for an expansion attempt that failed before a
-// frame was recorded (parse error, recursion, misplaced call), followed by the
-// parent frames of `parent`.
-pub void gen_diag_synth(Program& prog, libAether::v0::alloc::Arena& a, diag::DiagList& diags, usize diag_idx, source::Span macro, source::Span emit_scope, source::Span call, libAether::v0::str::StrView name, u32 parent) {
-    usize pn = gen_frame_count(prog, parent);
-    if pn > 63 { pn = 63; };
-    usize total = pn + 1;
-    diag::OriginFrame* arr = libAether::v0::alloc::arena_alloc_type<diag::OriginFrame>(a, total);
-    if arr == null { return; };
-    arr[0] = diag::OriginFrame { .macro = macro, .emit = emit_scope, .call = call, .name = name };
-    u32 cur = parent;
-    usize i = 1;
-    while cur != 0 && i < total {
-        GenFrame* f = gen_frame_at(prog, cur);
-        if f == null { break; };
-        arr[i] = diag::OriginFrame { .macro = f->macro, .emit = f->emit, .call = f->call, .name = f->name };
-        i = i + 1;
-        cur = f->parent;
-    };
-    diags.set_origin_list(diag_idx, arr, total);
-};
-
-// Clears the symbol and extension tables of a Program (for callers that build
-// a Program value by hand, for example single-unit wrappers).
-pub void prog_reset(Program& p) {
-    prog_init(p);
-};
-
-pub void prog_bind_ext(Program& p, libAether::v0::alloc::Arena& a, u32 target_sym, u32 ext_sym, libAether::v0::str::StrView target_qname, libAether::v0::str::StrView ext_qname) {
-    for (usize i = 0; i < p.ext_len; i = i + 1) {
-        if p.ext_binds[i].target_sym == target_sym && p.ext_binds[i].ext_sym == ext_sym { return; };
-    };
-    ExtBind rec = ExtBind { .target_sym = target_sym, .ext_sym = ext_sym, .target_qname = target_qname, .ext_qname = ext_qname };
-    p.push_ext_bind(a, rec);
-};
-
-void prog_add(Program& p, libAether::v0::alloc::Arena& a, ProcSym s) {
-    p.push_sym(a, s);
 };
 
 // Chain nodes: symbol i (1-based) has a name node `2*(i-1)+1` and an optional
@@ -792,21 +1086,6 @@ void prog_add(Program& p, libAether::v0::alloc::Arena& a, ProcSym s) {
 u32 sym_node_idx(u32 node) {
     if node == 0 { return 0; };
     return u32((usize(node) - 1) / 2 + 1);
-};
-
-// Builds the name/qname lookup chains for the current symbol table. Each
-// symbol is added under its name and, when different, under its qname; chains
-// keep symbol order. Returns silently when allocation fails (callers fall back
-// to linear scans).
-u32 sym_bucket_head(Program& prog, libAether::v0::str::StrView key) {
-    if !prog.sym_key_ready { return 0; };
-    usize b = usize(proc_hash_q(key) & u64(prog.sym_key_cap - 1));
-    return prog.sym_key_buckets[b];
-};
-
-u32 sym_next_in_bucket(Program& prog, u32 node) {
-    if node == 0 || usize(node) > prog.sym_key_len * 2 { return 0; };
-    return prog.sym_key_next[usize(node - 1)];
 };
 
 u32 child_count_kind(ast::AstUnit& u, u32 node, ast::NodeKind want) {

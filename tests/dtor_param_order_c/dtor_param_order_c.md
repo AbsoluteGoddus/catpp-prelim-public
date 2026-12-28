@@ -1,0 +1,1 @@
+Success test: by-value parameters with destructors are destroyed at function exit, after body locals and in reverse declaration order. Moved arguments are destroyed once; reference parameters are not destroyed by the callee.

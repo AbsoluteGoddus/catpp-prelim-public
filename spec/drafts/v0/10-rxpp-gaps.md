@@ -3,7 +3,7 @@
 Historical note: rXPP is retired and is no longer part of the build or tests.
 The probe results below are kept as history.
 
-Date: 2026-12-19. rXPP used: `rXPP`,
+Date: 2026-12-19. rXPP used: `C:/Users/absol/RustroverProjects/rXPP`,
 branch `parser-rewrite`, binary `target/debug/rXPP.exe`.
 
 All probe programs are in `probes/`. Run one from that folder with

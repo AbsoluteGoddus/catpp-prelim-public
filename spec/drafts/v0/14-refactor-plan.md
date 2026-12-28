@@ -24,7 +24,7 @@ stage 3 C identical.
 - No behavior changes. Keep diagnostics, spans, dump bytes, generated C
   behavior and runtime results the same. Each step must pass the full gate.
 - When a step changes `code/` or `include/`, update the bootstrap binary in
-  `catpp_binaries` after the Catpp commit, following the current store
+  `E:/Dev/catpp_binaries` after the Catpp commit, following the current store
   rule. Never push.
 - Mark the step done in this note in the same commit, or in a small follow-up
   note commit if the step commit must stay code-only. Prefer the same commit.
@@ -159,7 +159,7 @@ payload fields where they are not overloaded tags.
 |---|---|---|
 | `ValueTag` enum plus one `Value` struct with `i`, `f`, `str/len`, `ptr`, `obj`, `type_id`, `handle` and 161 tag checks | `code/v0/interpreter/interp.xpp` | Proper `enum struct Value` variants with typed payloads and small constructor/accessor helpers; update in scalar and aggregate slices |
 | `AstNode.flags` magic bits (pub, comptime, folded int/float/string, layer, generated, extern) | `shared/ast.xpp`, parser, process, interpreter, generator, dump | `NodeFlags` struct with named fields and helpers; remove raw bit masks |
-| Folded values stored in `value`, `fvalue`, `svalue` and flag bits 4/8/16 | `shared/ast.xpp`, interpreter comptime pass, generator | `enum struct FoldedValue { None, Int(i64), Float(f64), Str(StrView) }` with set/get helpers |
+| Folded values stored in `value`, `fvalue`, `svalue` and flag bits 4/8/16 | `shared/ast.xpp`, interpreter comptime pass, generator | `enum struct FoldedValue { None, Int(i64), Float(f64), Str(String::View) }` with set/get helpers |
 | `ast::au_size`, `au_align`, `au_from_raw` and raw `arena_alloc_bytes(sizeof(Type)*n, alignof(Type))` casts | `shared/ast.xpp`, `cli.xpp`, `aetherc.xpp`, `interp.xpp` | `arena_alloc_type<T>` and generic allocation helpers; delete `au_*` after all callers move |
 | 38 hand-written grow loops (`while next <= len ... copy ...`) | `text`, `token`, `ast`, `diag`, `source`, `apex_host`, `process`, `interp`, `aetherc`, `cli`, libraries | Generic `reserve`/`push` helpers in `libAether::v0::vec`; use `Vec<T>` where it does not change public data layout |
 | `TypeEntry.kind` as `u8` magic values; `ProcSym.section`/`flags` magic values; `aetherc::Sym.flags` bit meanings | `interp.xpp`, `process.xpp`, `aetherc.xpp` | Real enums and flag structs/helpers for the disjoint fields; keep the indexed symbol table shape where passes need uniform lookup |

@@ -34,9 +34,9 @@ project, not a quick hack. Plan first, build later.
 - rXPP: branch `parser-rewrite`, HEAD `ccfbcbe`. No rXPP files were changed
   by this chat. Working tree clean except untracked `.idea/`, `dump/`,
   `FREEBUFF_CHAT_CONTINUATION_2.md`.
-- rXPP language spec: `rXPP\stddoc\language-spec.md`
+- rXPP language spec: `C:\Users\absol\RustroverProjects\rXPP\stddoc\language-spec.md`
   (read §3.8 type checking and §9 feature register).
-- rXPP state notes: `rXPP\FREEBUFF_CHAT_CONTINUATION_2.md`.
+- rXPP state notes: `C:\Users\absol\RustroverProjects\rXPP\FREEBUFF_CHAT_CONTINUATION_2.md`.
 - APEX spec: `C:\Claude-Memory\projects\apex-spec.md` (typed PEG-like
   pattern system, compiled APEX program, forward refs, `where`, raw blocks; future
   library, not in v0).
@@ -404,7 +404,7 @@ Remaining (M7 and polish):
 
 ## Update — implementation progress 10 (merge demo-gaps)
 
-- Merged branch `demo-gaps` from Catpp-demos (commits c5dd472..b10eec5) into
+- Merged branch `demo-gaps` from E:/Dev/Catpp-demos (commits c5dd472..b10eec5) into
   main. Conflicts were only in parser.xpp: kept `typeof(...)` type scanning and
   the worker's mixed path/generic segment loop; `foreach` now uses
   `parse_foreach` and local `comptime`/`lax` prefixes still set flag 2.

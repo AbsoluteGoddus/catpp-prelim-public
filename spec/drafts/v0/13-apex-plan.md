@@ -16,7 +16,7 @@ the next feature to build before that macro work starts.
 ## Scope for v0
 
 - Module: `libAether::v0::apex` (single module first; split later if needed).
-- Input: APEX source text as `c8*` / `StrView`, plus a context.
+- Input: APEX source text as `c8*` / `String::View`, plus a context.
 - Output: a compiled APEX program, reused across matches.
 - Match: `match(program, path_id, input, &finished)` returns a result with the
   matched span and the named-slot values.
@@ -26,7 +26,7 @@ the next feature to build before that macro work starts.
 ## Data model
 
 - `ApexValue`: tagged value for slots: int (`i64`), float (`f64`), string
-  (`StrView` slice of the input), char, bool, plus a source span.
+  (`String::View` slice of the input), char, bool, plus a source span.
   Typed matching uses the axiom types (`char`, `bool`, `u8..u64`, `i8..i64`,
   `float`, `string`); `int` maps to `umax`/`imax` by sign.
 - `ApexNode`: kind + children + optional saved-slot name/type + span in the
@@ -41,7 +41,7 @@ the next feature to build before that macro work starts.
 - `ApexContext`: axioms (built in, not overwritable), context header
   definitions (prepended before user source), and a table of predicate
   bindings: name -> host function pointer with the signature
-  `bool fn(Arena&, StrView value, Span sp)`. No closures; a bound function
+  `bool fn(Arena&, String::View value, Span sp)`. No closures; a bound function
   pointer plus an opaque `void*` user data pointer covers context.
 
 ## Compile pipeline
@@ -94,7 +94,7 @@ the next feature to build before that macro work starts.
   axioms map token/AST literal units to typed values (u32, bool, string, ...).
 - APEX compile errors record the APEX code/message/line/col and attach the
   macro origin chain (macro definition, APEX call span inside the macro, macro
-  call site, parent frames) with `process::gen_diag_synth`, so both human and
+  call site, parent frames) with `Program::gen_diag_synth`, so both human and
   agent views show the full chain. Nested generated calls inherit the parent
   chain.
 - The interpreter does not execute raw libAether arena code: the host
@@ -259,7 +259,7 @@ the next feature to build before that macro work starts.
 ## Program dump (A13)
 
 - Library: `program_dump_human(Arena&, ApexProgram&)`, `program_dump_agent(Arena&,
-  ApexProgram&)` and `program_dump(Arena&, ApexProgram&, bool agent)` return `StrView`.
+  ApexProgram&)` and `program_dump(Arena&, ApexProgram&, bool agent)` return `String::View`.
   The human view is a readable indented tree with node ids, spans, slot and
   predicate text, repetition bounds, axiom/primitive/back-reference flags and
   resolved target node ids. The agent view is JSON Lines with one binding

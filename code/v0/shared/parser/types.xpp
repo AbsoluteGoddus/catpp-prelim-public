@@ -4,11 +4,11 @@ pub module parser {
 
 // ---------------------------------------------------------------- type scanning
 
-bool is_type_keyword(libAether::v0::str::StrView s) {
+bool is_type_keyword(libAether::TL::String::View s) {
     return token::token_is_type_keyword(s);
 };
 
-bool sv_has_char(libAether::v0::str::StrView s, u8 ch) {
+bool sv_has_char(libAether::TL::String::View s, u8 ch) {
     for (usize i = 0; i < s.length; i = i + 1) {
         if u8(s.data[i]) == ch { return true; };
     };
@@ -23,13 +23,14 @@ usize scan_angles(Parser& p) {
     usize depth = 0;
     usize pdepth = 0;
     usize bdepth = 0;
+    usize sdepth = 0;
     usize i = p.pos;
     usize guard = 0;
     while i < p.tokens->len && guard < 2000 {
         token::TokenKind k = p.tokens->items[i].kind;
         if k == token::TokenKind::Eof { return 0; };
-        if k == token::TokenKind::Lt { depth = depth + 1; }
-        else if k == token::TokenKind::Gt && pdepth == 0 {
+        if k == token::TokenKind::Lt && pdepth == 0 && bdepth == 0 && sdepth == 0 { depth = depth + 1; }
+        else if k == token::TokenKind::Gt && pdepth == 0 && bdepth == 0 && sdepth == 0 {
             depth = depth - 1;
             if depth == 0 { return i + 1; };
         }
@@ -44,6 +45,11 @@ usize scan_angles(Parser& p) {
             if bdepth == 0 { return 0; };
             bdepth = bdepth - 1;
         }
+        else if k == token::TokenKind::LBracket { sdepth = sdepth + 1; }
+        else if k == token::TokenKind::RBracket {
+            if sdepth == 0 { return 0; };
+            sdepth = sdepth - 1;
+        }
         else if k == token::TokenKind::Semi {
             return 0;
         }
@@ -51,8 +57,17 @@ usize scan_angles(Parser& p) {
             || k == token::TokenKind::Star || k == token::TokenKind::Amp || k == token::TokenKind::Int
             || k == token::TokenKind::Float
             || k == token::TokenKind::String || k == token::TokenKind::Char || k == token::TokenKind::Minus
-            || k == token::TokenKind::Plus || k == token::TokenKind::Dot             || k == token::TokenKind::LBracket || k == token::TokenKind::RBracket || k == token::TokenKind::Colon
-            || k == token::TokenKind::Assign || k == token::TokenKind::DotDot {
+            || k == token::TokenKind::Plus || k == token::TokenKind::Dot || k == token::TokenKind::Colon
+            || k == token::TokenKind::Assign || k == token::TokenKind::DotDot
+            || k == token::TokenKind::Lt || k == token::TokenKind::Gt || k == token::TokenKind::Eq
+            || k == token::TokenKind::Ne || k == token::TokenKind::Le || k == token::TokenKind::Ge
+            || k == token::TokenKind::Slash || k == token::TokenKind::Percent || k == token::TokenKind::Bang
+            || k == token::TokenKind::Tilde || k == token::TokenKind::AmpAmp || k == token::TokenKind::Pipe
+            || k == token::TokenKind::PipePipe || k == token::TokenKind::Caret || k == token::TokenKind::PlusEq
+            || k == token::TokenKind::MinusEq || k == token::TokenKind::StarEq || k == token::TokenKind::SlashEq
+            || k == token::TokenKind::PercentEq || k == token::TokenKind::AmpEq || k == token::TokenKind::PipeEq
+            || k == token::TokenKind::CaretEq || k == token::TokenKind::Question || k == token::TokenKind::PlusPlus
+            || k == token::TokenKind::MinusMinus || k == token::TokenKind::Arrow || k == token::TokenKind::FatArrow {
             // allowed token kinds
         } else {
             return 0;
@@ -72,7 +87,7 @@ bool empty_init_boundary(Parser& p, usize off) {
 // Scans a type starting at the cursor. On success moves the cursor past the
 // type and returns the new position; on failure leaves the cursor unchanged
 // and returns the old position.
-bool parser_type_safe(libAether::v0::str::StrView t) {
+bool parser_type_safe(libAether::TL::String::View t) {
     return typetext::tt_has_safe(t);
 };
 
@@ -163,13 +178,13 @@ u32 parse_type_node(Parser& p) {
         return p.error_node("expected a type");
     };
     source::Span sp = p.span_between(start, end);
-    libAether::v0::str::StrView t = p.text_between(start, end);
+    libAether::TL::String::View t = p.text_between(start, end);
     return p.mk_node(ast::NodeKind::TypeRef, sp, t, empty_sv());
 };
 
 // Parses a plain path `a::b::c` at the cursor into `text`; returns empty on
 // failure without moving the cursor.
-libAether::v0::str::StrView parse_path_text(Parser& p) {
+libAether::TL::String::View parse_path_text(Parser& p) {
     usize start = p.pos;
     if p.kind() != token::TokenKind::Ident { return empty_sv(); };
     p.adv();
@@ -185,6 +200,39 @@ bool scan_generics_flag(Parser& p) {
     return scan_angles(p) != 0;
 };
 
+// Scans a generic parameter bound starting at the cursor. Bounds can combine
+// traits with `+` (and), `|` (or) and parentheses, so scanning stops only at a
+// top-level `,`, `>` or statement boundary.
+usize scan_bound_constraint(Parser& p) {
+    usize start = p.pos;
+    i32 pdepth = 0;
+    i32 adepth = 0;
+    i32 sdepth = 0;
+    while !p.is_eof() {
+        token::TokenKind k = p.kind();
+        if pdepth == 0 && adepth == 0 && sdepth == 0 && (k == token::TokenKind::Comma || k == token::TokenKind::Gt) { break; };
+        if k == token::TokenKind::Semi || k == token::TokenKind::LBrace || k == token::TokenKind::RBrace { break; };
+        if k == token::TokenKind::LParen { pdepth = pdepth + 1; }
+        else if k == token::TokenKind::RParen {
+            if pdepth == 0 { break; };
+            pdepth = pdepth - 1;
+        }
+        else if k == token::TokenKind::Lt { adepth = adepth + 1; }
+        else if k == token::TokenKind::Gt {
+            if adepth == 0 { break; };
+            adepth = adepth - 1;
+        }
+        else if k == token::TokenKind::LBracket { sdepth = sdepth + 1; }
+        else if k == token::TokenKind::RBracket {
+            if sdepth == 0 { break; };
+            sdepth = sdepth - 1;
+        };
+        p.adv();
+    };
+    if p.pos == start || pdepth != 0 || adepth != 0 || sdepth != 0 { p.pos = start; return start; };
+    return p.pos;
+};
+
 // Parses `<T: type, N: u32>` into TypeParam children of `fn_id`.
 void parse_type_params(Parser& p, u32 fn_id) {
     if p.kind() != token::TokenKind::Lt { return; };
@@ -198,9 +246,9 @@ void parse_type_params(Parser& p, u32 fn_id) {
             skip_angles(p);
             return;
         };
-        libAether::v0::str::StrView name = p.cur().text;
+        libAether::TL::String::View name = p.cur().text;
         p.adv();
-        libAether::v0::str::StrView constraint = empty_sv();
+        libAether::TL::String::View constraint = empty_sv();
         if p.kind() == token::TokenKind::Colon {
             p.adv();
             usize cs = p.pos;
@@ -214,7 +262,7 @@ void parse_type_params(Parser& p, u32 fn_id) {
                 };
                 ok = true;
             } else {
-                usize ce = scan_type(p);
+                usize ce = scan_bound_constraint(p);
                 if ce > cs { ok = true; };
             };
             if ok { constraint = p.text_between(cs, p.pos); };

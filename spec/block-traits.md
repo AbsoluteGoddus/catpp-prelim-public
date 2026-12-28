@@ -113,6 +113,34 @@ A wrong count reports `E4020` at the trait tag.
   split form and must be the last angle-bracket parameter. The unified
   angle-only form is for fixed parameters; use the split form with a type array.
 
+**Nested trait applications (decided wave 12).** Outer trait parameters are
+visible inside nested angle arguments. A nested trait application inside a trait
+body resolves names in the enclosing outer trait scope first, then binds the
+nested trait's own parameters. An argument expression is evaluated in the outer
+scope before the nested parameters exist, so a name shared by both scopes reads
+the outer parameter in the argument. Inside the nested trait body, a name in both
+scopes resolves to the nested trait's own parameter. This works to two and three
+levels (`outer` -> `inner`, and `lvl1` -> `lvl2` -> `lvl3`).
+
+**Nested trait `emit` hoisting (decided wave 13).** An `emit` inside a nested
+trait body is hoisted to the enclosing trait's body at its expansion point. The
+hoisted emit is placed at the point where the nested trait application appears
+in the enclosing trait body, in the order the traits were written, then in
+declaration order inside one body. Inner parameters are substituted before the
+outer parameters and the enclosing target context is used to parse and emit the
+code. This works for two and three levels. A hoisted emit that would land before
+a declaration it names is a compile error with one clear code in both backends
+(not a cascade); reorder the traits or emits so the declaration comes first.
+
+**Operators in angle arguments (decided wave 10).** Parentheses are required
+around an operator expression inside a trait angle argument. The accepted form
+is `pick<(Box { .v = 2u32 } + Box { .v = 3u32 }).v>`; operators inside more
+complex parenthesized expressions, including comparison `>` such as
+`pick<(3u32 > 2u32)>`, stay inside the parentheses. An unparenthesized operator
+expression in an angle argument is rejected with `E4014`; the message says to
+wrap the operator expression in parentheses. Angle arguments do not use full
+expression parsing, so `>` disambiguation inside `<...>` is not attempted.
+
 **Targets.** Arguments belong to the trait application, not to the target.
 Binding, evaluation and errors are the same for every target: a block, struct,
 class, namespace, module or bare type. Each trait in a stack has its own argument
@@ -126,9 +154,38 @@ read the value arguments directly:
 - `trait_arg_count()` returns the number of value arguments supplied to the
   current trait. Type arguments are skipped.
 - `trait_args(index)` returns the value argument at 0-based `index` in
-  declaration order (types skipped). A negative or too-large index, or a
-  non-integer index, is error `E4033` and stops the trait. A trait must not read
-  an argument it was not given.
+  declaration order (types skipped). A string argument keeps its bytes. A typed
+  value argument is rendered by its value the same way string conversion
+  renders it elsewhere: `i32 42` gives `"42"`, `-7` gives `"-7"`, `true` gives
+  `"true"`, and a large `u64` gives its decimal digits. A negative or too-large
+  index, or a non-integer index, is error `E4033` and stops the trait. A trait
+  must not read an argument it was not given. This Var text conversion is
+  intended for all value kinds, including struct, table and object values:
+
+```xpp
+struct Point { i32 x; };
+comptime trait describe_struct(Point v) {
+    // trait_args(0) is "<Point>".
+};
+comptime trait describe_table(libAether::TL::Var v) {
+    // trait_args(0) is "{a=1}" for a table with entry a = 1, or "{}" when empty.
+};
+comptime trait describe_object(libAether::TL::Var v) {
+    // trait_args(0) is "<Point>" for a Var object holding Point.
+};
+comptime libAether::TL::Var make_table() {
+    libAether::TL::Var t = libAether::TL::Var::table();
+    t.a = 1;
+    return t;
+};
+comptime libAether::TL::Var make_point() {
+    libAether::TL::Var v = Point { .x = 4 };
+    return v;
+};
+describe_struct<Point { .x = 4 }> module struct_target { };
+describe_table<make_table()> module table_target { };
+describe_object<make_point()> module object_target { };
+```
 
 **Arguments and emitted code.** Value parameters are visible to emitted code by
 name substitution, the same way as comptime macros: writing `s` in `emit { ... };`
@@ -270,6 +327,7 @@ round.
 | `E4019` | Block trait recursion or expansion depth limit reached |
 | `E4020` | Bad block trait application: unknown trait, wrong argument count or type, non-constant argument, comptime failure or emit parse error |
 | `E4033` | Trait read an argument it was not given (`trait_args` index out of range) |
+| `E4014` | Operator expression in a trait angle argument is not parenthesized; wrap it in `( ... )` |
 
 ## Implementation order used
 
@@ -289,16 +347,16 @@ round.
 
 ## Not supported yet
 
-- `safe` overflow checks, literal rules and `§` contracts are out of scope; `safe`
-  remains a name only.
-- Trait application on an expression, enum/class declaration form other than a
-  struct/class/namespace/module target or a bare type name is not supported.
+- Trait application on an expression, or directly on an enum declaration, is
+  not supported. Supported declaration targets are a block, a struct, a class,
+  a namespace, a module, and a bare type name for a struct, class or generic
+  struct. A bare enum struct name still fails with `E4020`; use the declaration
+  form `tag enum struct Name { ... };` only when enum declaration targets are
+  supported.
 - A trait tag directly before a function declaration (`tag f() { ... };`) is not
   supported; use a block inside the function body.
 - Dynamic trait bodies cannot build new statements from strings; emitted text is
   static source with parameter and type-argument substitution.
-- Trait declarations are not exported through `use` path resolution beyond the
-  last-segment lookup used for a tag.
 
 ## Tests
 

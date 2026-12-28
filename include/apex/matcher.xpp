@@ -7,15 +7,15 @@ pub module libAether {
             // ---------------------------------------------------------------- matcher
             pub struct Binding {
                 public:
-                libAether::v0::str::StrView name;
+                libAether::TL::String::View name;
                 ApexValue value;
-                libAether::v0::str::StrView raw;
+                libAether::TL::String::View raw;
                 usize ustart;
                 usize uend;
                 Binding* next;
             };
 
-            pub Binding* env_find(Binding* b, libAether::v0::str::StrView name) {
+            pub Binding* env_find(Binding* b, libAether::TL::String::View name) {
                 Binding* cur = b;
                 while cur != null {
                     if libAether::v0::str::eq(cur->name, name) { return cur; };
@@ -53,11 +53,11 @@ pub module libAether {
             // (field/param type, function return type).
             pub struct Unit {
                 public:
-                libAether::v0::str::StrView text;
-                libAether::v0::str::StrView alt;
-                libAether::v0::str::StrView label;
-                libAether::v0::str::StrView raw;
-                libAether::v0::str::StrView detail;
+                libAether::TL::String::View text;
+                libAether::TL::String::View alt;
+                libAether::TL::String::View label;
+                libAether::TL::String::View raw;
+                libAether::TL::String::View detail;
                 u32 flags;
                 u32 node_id;
                 u32 byte_start;
@@ -67,7 +67,7 @@ pub module libAether {
             pub struct MatchCtx {
                 public:
                 ApexContext ctx;
-                libAether::v0::str::StrView input;
+                libAether::TL::String::View input;
                 Binding* env;
                 usize steps;
                 usize max_steps;
@@ -86,7 +86,7 @@ pub module libAether {
                 u32 max_depth;
             };
 
-            pub void match_ctx_init(MatchCtx& m, ApexContext& ctx, libAether::v0::str::StrView input) {
+            pub void match_ctx_init(MatchCtx& m, ApexContext& ctx, libAether::TL::String::View input) {
                 m.ctx = ctx;
                 m.input = input;
                 m.env = null;
@@ -108,7 +108,7 @@ pub module libAether {
             };
 
             pub void match_ctx_init_units(MatchCtx& m, ApexContext& ctx, Unit* units, usize unit_count) {
-                match_ctx_init(m, ctx, libAether::v0::str::StrView { .data = "", .length = 0 });
+                match_ctx_init(m, ctx, libAether::TL::String::View { .data = "", .length = 0 });
                 m.units_mode = true;
                 m.units = units;
                 m.units_len = unit_count;
@@ -121,16 +121,16 @@ pub module libAether {
 
             // Matched text for a span: a byte slice for text input, or unit raw
             // text joined by single spaces for token/AST input.
-            pub libAether::v0::str::StrView in_slice(libAether::v0::alloc::Arena& a, MatchCtx& m, usize start, usize end) {
+            pub libAether::TL::String::View in_slice(libAether::v0::alloc::Arena& a, MatchCtx& m, usize start, usize end) {
                 if !m.units_mode { return libAether::v0::str::slice(m.input, start, end); };
-                if start >= end { return libAether::v0::str::StrView { .data = "", .length = 0 }; };
+                if start >= end { return libAether::TL::String::View { .data = "", .length = 0 }; };
                 Buf b;
                 buf_init(b);
                 usize i = start;
                 while i < end && i < m.units_len {
                     Unit u = m.units[i];
                     if i > start { buf_putc(a, b, 32); };
-                    libAether::v0::str::StrView part = u.raw;
+                    libAether::TL::String::View part = u.raw;
                     if part.length == 0 { part = u.text; };
                     if part.length == 0 { part = u.label; };
                     buf_add(a, b, part);
@@ -139,7 +139,7 @@ pub module libAether {
                 return buf_view(b);
             };
 
-            pub bool match_unit_literal(MatchCtx& m, libAether::v0::str::StrView want, usize pos) {
+            pub bool match_unit_literal(MatchCtx& m, libAether::TL::String::View want, usize pos) {
                 if pos >= m.units_len { return false; };
                 Unit u = m.units[pos];
                 if libAether::v0::str::eq(u.text, want) { return true; };
@@ -155,7 +155,7 @@ pub module libAether {
             };
 
             pub bool match_unit_axiom(Unit u, u32 axiom, usize pos, ApexValue& out) {
-                libAether::v0::str::StrView raw = u.raw;
+                libAether::TL::String::View raw = u.raw;
                 if raw.length == 0 { raw = u.text; };
                 if raw.length == 0 { raw = u.label; };
                 if axiom == Axiom::Char {
@@ -193,44 +193,14 @@ pub module libAether {
                 bool oki = libAether::v0::str::eq(u.label, libAether::v0::str::from_cstr("int"));
                 if libAether::v0::str::eq(u.label, libAether::v0::str::from_cstr("int_lit")) { oki = true; };
                 if !oki { return false; };
-                bool is_signed = axiom == Axiom::I8 || axiom == Axiom::I16 || axiom == Axiom::I32 || axiom == Axiom::I64 || axiom == Axiom::IMax;
-                bool is_unsigned = axiom == Axiom::U8 || axiom == Axiom::U16 || axiom == Axiom::U32 || axiom == Axiom::U64 || axiom == Axiom::UMax || axiom == Axiom::Int;
-                if !is_unsigned && !is_signed { return false; };
-                if axiom == Axiom::Int {
-                    bool neg = false;
-                    u64 mag = 0;
-                    usize e = 0;
-                    if !parse_s64_prefix(raw, 0, neg, mag, e) || e != raw.length { return false; };
-                    if mag > u64(9223372036854775807) { return false; };
-                    if neg { out = val_int(i64(0) - i64(mag), pos, pos + 1); } else { out = val_int(i64(mag), pos, pos + 1); };
-                    return true;
-                };
-                if is_unsigned {
-                    u64 val = 0;
-                    usize e = 0;
-                    if !parse_u64_prefix(raw, 0, val, e) || e != raw.length { return false; };
-                    if axiom == Axiom::U8 && val > u64(255) { return false; };
-                    if axiom == Axiom::U16 && val > u64(65535) { return false; };
-                    if axiom == Axiom::U32 && val > u64(4294967295) { return false; };
-                    out = val_int(i64(val), pos, pos + 1);
-                    return true;
-                };
-                bool neg = false;
-                u64 mag = 0;
                 usize e = 0;
-                if !parse_s64_prefix(raw, 0, neg, mag, e) || e != raw.length { return false; };
-                u64 lim = u64(9223372036854775807);
-                if axiom == Axiom::I8 { lim = u64(127); };
-                if axiom == Axiom::I16 { lim = u64(32767); };
-                if axiom == Axiom::I32 { lim = u64(2147483647); };
-                if mag > lim { return false; };
-                i64 sv = i64(mag);
-                if neg { sv = i64(0) - sv; };
-                out = val_int(sv, pos, pos + 1);
+                i64 iv = 0;
+                if !axiom_parse_number(axiom, raw, 0, e, iv) || e != raw.length { return false; };
+                out = val_int(iv, pos, pos + 1);
                 return true;
             };
 
-            pub bool match_unit_prim(MatchCtx& m, libAether::v0::str::StrView name, usize pos, usize& end) {
+            pub bool match_unit_prim(MatchCtx& m, libAether::TL::String::View name, usize pos, usize& end) {
                 if libAether::v0::str::eq(name, libAether::v0::str::from_cstr("eof")) {
                     if pos == m.units_len { end = pos; return true; };
                     return false;
@@ -261,7 +231,7 @@ pub module libAether {
                 return false;
             };
 
-            pub bool match_named_prim(libAether::v0::alloc::Arena& a, MatchCtx& m, libAether::v0::str::StrView name, usize pos, Span sp, usize& end) {
+            pub bool match_named_prim(libAether::v0::alloc::Arena& a, MatchCtx& m, libAether::TL::String::View name, usize pos, Span sp, usize& end) {
                 if m.units_mode { return match_unit_prim(m, name, pos, end); };
                 PrimBinding* pb = ctx_find_prim(m.ctx, name);
                 if pb == null { return false; };
@@ -384,7 +354,7 @@ pub module libAether {
                 return c;
             };
 
-            pub libAether::v0::str::StrView axiom_name(u32 id) {
+            pub libAether::TL::String::View axiom_name(u32 id) {
                 if id == Axiom::Char { return libAether::v0::str::from_cstr("char"); };
                 if id == Axiom::Bool { return libAether::v0::str::from_cstr("bool"); };
                 if id == Axiom::U8 { return libAether::v0::str::from_cstr("u8"); };
@@ -403,7 +373,7 @@ pub module libAether {
                 return libAether::v0::str::from_cstr("");
             };
 
-            pub usize cp_len_at(libAether::v0::str::StrView input, usize pos) {
+            pub usize cp_len_at(libAether::TL::String::View input, usize pos) {
                 if pos >= input.length { return 0; };
                 u8 c = u8(input.data[pos]);
                 if c < 128 { return 1; };
@@ -413,7 +383,7 @@ pub module libAether {
                 return 1;
             };
 
-            pub bool match_prefix(libAether::v0::str::StrView text, libAether::v0::str::StrView input, usize pos) {
+            pub bool match_prefix(libAether::TL::String::View text, libAether::TL::String::View input, usize pos) {
                 if pos + text.length > input.length { return false; };
                 usize i = 0;
                 while i < text.length {
@@ -423,7 +393,7 @@ pub module libAether {
                 return true;
             };
 
-            pub bool parse_u64_prefix(libAether::v0::str::StrView input, usize pos, u64& val, usize& end) {
+            pub bool parse_u64_prefix(libAether::TL::String::View input, usize pos, u64& val, usize& end) {
                 if pos >= input.length || !apex_digit(u8(input.data[pos])) { return false; };
                 u64 v = 0;
                 usize i = pos;
@@ -439,7 +409,7 @@ pub module libAether {
                 return true;
             };
 
-            pub bool parse_s64_prefix(libAether::v0::str::StrView input, usize pos, bool& neg, u64& mag, usize& end) {
+            pub bool parse_s64_prefix(libAether::TL::String::View input, usize pos, bool& neg, u64& mag, usize& end) {
                 usize i = pos;
                 neg = false;
                 if i < input.length && u8(input.data[i]) == 45 {
@@ -451,7 +421,7 @@ pub module libAether {
                 while i < input.length && apex_digit(u8(input.data[i])) {
                     u64 d = u64(u8(input.data[i]) - 48);
                     if v > u64(922337203685477580) { return false; };
-                    if v == u64(922337203685477580) && d > u64(7) { return false; };
+                    if v == u64(922337203685477580) && d > u64(8) { return false; };
                     v = v * 10 + d;
                     i = i + 1;
                 };
@@ -460,7 +430,7 @@ pub module libAether {
                 return true;
             };
 
-            pub bool parse_float_prefix(libAether::v0::str::StrView input, usize pos, f64& fv, usize& end) {
+            pub bool parse_float_prefix(libAether::TL::String::View input, usize pos, f64& fv, usize& end) {
                 usize i = pos;
                 let neg = false;
                 if i < input.length && u8(input.data[i]) == 45 { neg = true; i = i + 1; };
@@ -486,7 +456,156 @@ pub module libAether {
                 return true;
             };
 
-            pub bool axiom_value_slice(u32 axiom, libAether::v0::str::StrView raw, usize start, usize end, ApexValue& out) {
+            pub u64 signed_abs_limit(u32 axiom, bool neg) {
+                u64 lim = u64(9223372036854775807);
+                if axiom == Axiom::I8 { lim = u64(127); };
+                if axiom == Axiom::I16 { lim = u64(32767); };
+                if axiom == Axiom::I32 { lim = u64(2147483647); };
+                if neg { return lim + u64(1); };
+                return lim;
+            };
+
+            pub i64 signed_value(bool neg, u64 mag) {
+                if !neg { return i64(mag); };
+                if mag == u64(9223372036854775808) {
+                    return i64(-9223372036854775807) - i64(1);
+                };
+                return i64(0) - i64(mag);
+            };
+
+            // Parses one complete numeric token for an integer axiom. Non-negative
+            // `int` uses the full umax range; negative `int` uses the imax range.
+            pub bool axiom_parse_number(u32 axiom, libAether::TL::String::View input, usize pos, usize& end, i64& outv) {
+                bool is_signed = axiom == Axiom::I8 || axiom == Axiom::I16 || axiom == Axiom::I32 || axiom == Axiom::I64 || axiom == Axiom::IMax;
+                bool is_unsigned = axiom == Axiom::U8 || axiom == Axiom::U16 || axiom == Axiom::U32 || axiom == Axiom::U64 || axiom == Axiom::UMax || axiom == Axiom::Int;
+                if !is_signed && !is_unsigned { return false; };
+                if is_unsigned && (axiom != Axiom::Int || pos >= input.length || u8(input.data[pos]) != 45) {
+                    u64 val = 0;
+                    usize e = 0;
+                    if !parse_u64_prefix(input, pos, val, e) { return false; };
+                    if axiom == Axiom::U8 && val > u64(255) { return false; };
+                    if axiom == Axiom::U16 && val > u64(65535) { return false; };
+                    if axiom == Axiom::U32 && val > u64(4294967295) { return false; };
+                    end = e;
+                    outv = i64(val);
+                    return true;
+                };
+                bool neg = false;
+                u64 mag = 0;
+                usize e = 0;
+                if !parse_s64_prefix(input, pos, neg, mag, e) { return false; };
+                if is_signed {
+                    if mag > signed_abs_limit(axiom, neg) { return false; };
+                    end = e;
+                    outv = signed_value(neg, mag);
+                    return true;
+                };
+                if axiom == Axiom::Int {
+                    if !neg || mag > u64(9223372036854775808) { return false; };
+                    end = e;
+                    outv = signed_value(true, mag);
+                    return true;
+                };
+                return false;
+            };
+
+            pub usize numeric_span_len(MatchCtx& m, usize pos, bool is_float) {
+                if pos >= in_len(m) { return 0; };
+                if m.units_mode { return 1; };
+                usize i = pos;
+                if i < m.input.length && u8(m.input.data[i]) == 45 { i = i + 1; };
+                if i >= m.input.length || !apex_digit(u8(m.input.data[i])) { return 0; };
+                while i < m.input.length && apex_digit(u8(m.input.data[i])) { i = i + 1; };
+                if is_float && i + 1 < m.input.length && u8(m.input.data[i]) == 46 && apex_digit(u8(m.input.data[i + 1])) {
+                    i = i + 1;
+                    while i < m.input.length && apex_digit(u8(m.input.data[i])) { i = i + 1; };
+                };
+                return i - pos;
+            };
+
+            pub bool is_numeric_axiom(u32 axiom) {
+                if axiom == Axiom::U8 || axiom == Axiom::U16 || axiom == Axiom::U32 || axiom == Axiom::U64 || axiom == Axiom::UMax { return true; };
+                if axiom == Axiom::I8 || axiom == Axiom::I16 || axiom == Axiom::I32 || axiom == Axiom::I64 || axiom == Axiom::IMax { return true; };
+                return axiom == Axiom::Int || axiom == Axiom::Float;
+            };
+
+            // Returns the span length the operand's syntax determines at pos.
+            // Variable-width constructs are not fixed; negation then falls back
+            // to one character/unit.
+            pub bool node_fixed_span(MatchCtx& m, ApexNode* n, usize pos, usize& out, u32 depth) {
+                if n == null || depth > 64 { return false; };
+                if n->kind == ApexNodeKind::Literal {
+                    if m.units_mode { out = 1; } else { out = n->text.length; };
+                    return true;
+                };
+                if n->kind == ApexNodeKind::Sequence || n->kind == ApexNodeKind::Raw {
+                    usize total = 0;
+                    usize i = 0;
+                    while i < n->nkids {
+                        usize part = 0;
+                        if !node_fixed_span(m, n->kids[i], pos + total, part, depth + 1) { return false; };
+                        total = total + part;
+                        i = i + 1;
+                    };
+                    out = total;
+                    return true;
+                };
+                if n->kind == ApexNodeKind::Alt {
+                    usize a = 0;
+                    usize b = 0;
+                    if n->nkids < 2 { return false; };
+                    if !node_fixed_span(m, n->kids[0], pos, a, depth + 1) { return false; };
+                    if !node_fixed_span(m, n->kids[1], pos, b, depth + 1) { return false; };
+                    if a != b { return false; };
+                    out = a;
+                    return true;
+                };
+                if n->kind == ApexNodeKind::Neg {
+                    if n->nkids < 1 { return false; };
+                    return node_fixed_span(m, n->kids[0], pos, out, depth + 1);
+                };
+                if n->kind == ApexNodeKind::Pred {
+                    if m.units_mode { if pos >= m.units_len { return false; }; out = 1; }
+                    else { out = cp_len_at(m.input, pos); if out == 0 { return false; }; };
+                    return true;
+                };
+                if n->kind == ApexNodeKind::Forward && n->target != null {
+                    return node_fixed_span(m, n->target, pos, out, depth + 1);
+                };
+                if n->kind == ApexNodeKind::TypeRef {
+                    if n->target != null { return node_fixed_span(m, n->target, pos, out, depth + 1); };
+                    if n->is_axiom && n->axiom == Axiom::Char {
+                        if m.units_mode { if pos >= m.units_len { return false; }; out = 1; }
+                        else { out = cp_len_at(m.input, pos); if out == 0 { return false; }; };
+                        return true;
+                    };
+                    if n->is_axiom && n->axiom == Axiom::String {
+                        out = in_len(m) - pos;
+                        return true;
+                    };
+                    if n->is_axiom && is_numeric_axiom(n->axiom) {
+                        out = numeric_span_len(m, pos, n->axiom == Axiom::Float);
+                        return out > 0;
+                    };
+                    return false;
+                };
+                if n->kind == ApexNodeKind::Slot {
+                    if n->target != null { return node_fixed_span(m, n->target, pos, out, depth + 1); };
+                    if n->is_axiom && n->axiom == Axiom::Char {
+                        if m.units_mode { if pos >= m.units_len { return false; }; out = 1; }
+                        else { out = cp_len_at(m.input, pos); if out == 0 { return false; }; };
+                        return true;
+                    };
+                    if n->is_axiom && is_numeric_axiom(n->axiom) {
+                        out = numeric_span_len(m, pos, n->axiom == Axiom::Float);
+                        return out > 0;
+                    };
+                    return false;
+                };
+                return false;
+            };
+
+            pub bool axiom_value_slice(u32 axiom, libAether::TL::String::View raw, usize start, usize end, ApexValue& out) {
                 if axiom == Axiom::Char {
                     if raw.length == 0 { return false; };
                     out = val_char(raw, start, end);
@@ -509,49 +628,14 @@ pub module libAether {
                     out = val_float(fv, start, end);
                     return true;
                 };
-                bool is_signed = axiom == Axiom::I8 || axiom == Axiom::I16 || axiom == Axiom::I32 || axiom == Axiom::I64 || axiom == Axiom::IMax;
-                bool is_unsigned = axiom == Axiom::U8 || axiom == Axiom::U16 || axiom == Axiom::U32 || axiom == Axiom::U64 || axiom == Axiom::UMax || axiom == Axiom::Int;
-                if !is_signed && !is_unsigned { return false; };
-                if axiom == Axiom::Int {
-                    bool neg = false;
-                    u64 mag = 0;
-                    usize e = 0;
-                    if !parse_s64_prefix(raw, 0, neg, mag, e) || e != raw.length { return false; };
-                    if neg {
-                        if mag > u64(9223372036854775807) { return false; };
-                        out = val_int(i64(0) - i64(mag), start, end);
-                        return true;
-                    };
-                    if mag > u64(9223372036854775807) { return false; };
-                    out = val_int(i64(mag), start, end);
-                    return true;
-                };
-                if is_unsigned {
-                    u64 val = 0;
-                    usize e = 0;
-                    if !parse_u64_prefix(raw, 0, val, e) || e != raw.length { return false; };
-                    if axiom == Axiom::U8 && val > u64(255) { return false; };
-                    if axiom == Axiom::U16 && val > u64(65535) { return false; };
-                    if axiom == Axiom::U32 && val > u64(4294967295) { return false; };
-                    out = val_int(i64(val), start, end);
-                    return true;
-                };
-                bool neg = false;
-                u64 mag = 0;
                 usize e = 0;
-                if !parse_s64_prefix(raw, 0, neg, mag, e) || e != raw.length { return false; };
-                u64 lim = u64(9223372036854775807);
-                if axiom == Axiom::I8 { lim = u64(127); };
-                if axiom == Axiom::I16 { lim = u64(32767); };
-                if axiom == Axiom::I32 { lim = u64(2147483647); };
-                if mag > lim { return false; };
-                i64 sv = i64(mag);
-                if neg { sv = i64(0) - sv; };
-                out = val_int(sv, start, end);
+                i64 iv = 0;
+                if !axiom_parse_number(axiom, raw, 0, e, iv) || e != raw.length { return false; };
+                out = val_int(iv, start, end);
                 return true;
             };
 
-            pub bool match_axiom_default(u32 axiom, libAether::v0::str::StrView input, usize pos, usize& end, ApexValue& out) {
+            pub bool match_axiom_default(u32 axiom, libAether::TL::String::View input, usize pos, usize& end, ApexValue& out) {
                 if pos > input.length { return false; };
                 usize s = pos;
                 if axiom == Axiom::Char {
@@ -579,51 +663,15 @@ pub module libAether {
                     out = val_float(fv, s, end);
                     return true;
                 };
-                bool is_signed = axiom == Axiom::I8 || axiom == Axiom::I16 || axiom == Axiom::I32 || axiom == Axiom::I64 || axiom == Axiom::IMax;
-                if axiom == Axiom::Int {
-                    bool neg = false;
-                    u64 mag = 0;
-                    usize e = 0;
-                    if !parse_s64_prefix(input, s, neg, mag, e) { return false; };
-                    if neg {
-                        if mag > u64(9223372036854775807) { return false; };
-                        end = e;
-                        out = val_int(i64(0) - i64(mag), s, end);
-                        return true;
-                    };
-                    if mag > u64(9223372036854775807) { return false; };
-                    end = e;
-                    out = val_int(i64(mag), s, end);
-                    return true;
-                };
-                if is_signed {
-                    bool neg = false;
-                    u64 mag = 0;
-                    usize e = 0;
-                    if !parse_s64_prefix(input, s, neg, mag, e) { return false; };
-                    u64 lim = u64(9223372036854775807);
-                    if axiom == Axiom::I8 { lim = u64(127); };
-                    if axiom == Axiom::I16 { lim = u64(32767); };
-                    if axiom == Axiom::I32 { lim = u64(2147483647); };
-                    if mag > lim { return false; };
-                    i64 sv = i64(mag);
-                    if neg { sv = i64(0) - sv; };
-                    end = e;
-                    out = val_int(sv, s, end);
-                    return true;
-                };
-                u64 val = 0;
                 usize e = 0;
-                if !parse_u64_prefix(input, s, val, e) { return false; };
-                if axiom == Axiom::U8 && val > u64(255) { return false; };
-                if axiom == Axiom::U16 && val > u64(65535) { return false; };
-                if axiom == Axiom::U32 && val > u64(4294967295) { return false; };
+                i64 iv = 0;
+                if !axiom_parse_number(axiom, input, s, e, iv) { return false; };
                 end = e;
-                out = val_int(i64(val), s, end);
+                out = val_int(iv, s, end);
                 return true;
             };
 
-            pub bool match_custom_axiom(libAether::v0::alloc::Arena& a, ApexContext& ctx, libAether::v0::str::StrView name, libAether::v0::str::StrView input, usize pos, usize& end, ApexValue& out) {
+            pub bool match_custom_axiom(libAether::v0::alloc::Arena& a, ApexContext& ctx, libAether::TL::String::View name, libAether::TL::String::View input, usize pos, usize& end, ApexValue& out) {
                 CustomAxiom* cp = ctx_find_axiom(ctx, name);
                 if cp == null { return false; };
                 CustomAxiom ca = *cp;
@@ -636,9 +684,9 @@ pub module libAether {
                 return true;
             };
 
-            pub bool match_axiom(libAether::v0::alloc::Arena& a, ApexContext& ctx, u32 axiom, libAether::v0::str::StrView input, usize pos, Span sp, usize& end, ApexValue& out) {
+            pub bool match_axiom(libAether::v0::alloc::Arena& a, ApexContext& ctx, u32 axiom, libAether::TL::String::View input, usize pos, Span sp, usize& end, ApexValue& out) {
                 if pos > input.length { return false; };
-                libAether::v0::str::StrView name = axiom_name(axiom);
+                libAether::TL::String::View name = axiom_name(axiom);
                 PrimBinding* pb = ctx_find_prim(ctx, name);
                 if pb != null {
                     PrimBinding b = *pb;
@@ -647,7 +695,7 @@ pub module libAether {
                     usize n = usize(got);
                     if pos + n > input.length { n = input.length - pos; };
                     end = pos + n;
-                    libAether::v0::str::StrView raw = libAether::v0::str::slice(input, pos, end);
+                    libAether::TL::String::View raw = libAether::v0::str::slice(input, pos, end);
                     ApexValue v;
                     if axiom_value_slice(axiom, raw, pos, end, v) {
                         out = v;
@@ -659,7 +707,7 @@ pub module libAether {
                 return match_axiom_default(axiom, input, pos, end, out);
             };
 
-            pub bool bind_value(libAether::v0::alloc::Arena& a, MatchCtx& m, libAether::v0::str::StrView name, ApexValue value, libAether::v0::str::StrView raw, usize ustart, usize uend) {
+            pub bool bind_value(libAether::v0::alloc::Arena& a, MatchCtx& m, libAether::TL::String::View name, ApexValue value, libAether::TL::String::View raw, usize ustart, usize uend) {
                 Binding* b = libAether::v0::alloc::arena_alloc_type<Binding>(a, 1);
                 if b == null { return false; };
                 b->name = name;
@@ -672,7 +720,7 @@ pub module libAether {
                 return true;
             };
 
-            pub libAether::v0::str::StrView join_list_raw(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView prev, libAether::v0::str::StrView add) {
+            pub libAether::TL::String::View join_list_raw(libAether::v0::alloc::Arena& a, libAether::TL::String::View prev, libAether::TL::String::View add) {
                 Buf b;
                 buf_init(b);
                 buf_add(a, b, prev);
@@ -681,7 +729,7 @@ pub module libAether {
                 return buf_view(b);
             };
 
-            pub bool bind_slot_node(libAether::v0::alloc::Arena& a, MatchCtx& m, ApexNode* n, ApexValue value, libAether::v0::str::StrView raw, usize ustart, usize uend) {
+            pub bool bind_slot_node(libAether::v0::alloc::Arena& a, MatchCtx& m, ApexNode* n, ApexValue value, libAether::TL::String::View raw, usize ustart, usize uend) {
                 if n == null || !n->is_list {
                     return bind_value(a, m, n->text, value, raw, ustart, uend);
                 };
@@ -689,11 +737,11 @@ pub module libAether {
                 if prev == null {
                     return bind_value(a, m, n->text, val_string(raw, ustart, uend), raw, ustart, uend);
                 };
-                libAether::v0::str::StrView joined = join_list_raw(a, prev->raw, raw);
+                libAether::TL::String::View joined = join_list_raw(a, prev->raw, raw);
                 return bind_value(a, m, n->text, val_string(joined, prev->ustart, uend), joined, prev->ustart, uend);
             };
 
-            pub bool eval_cond(libAether::v0::alloc::Arena& a, ApexContext& ctx, ApexNode* c, libAether::v0::str::StrView value, Span sp) {
+            pub bool eval_cond(libAether::v0::alloc::Arena& a, ApexContext& ctx, ApexNode* c, libAether::TL::String::View value, Span sp) {
                 if c == null { return false; };
                 if c->kind == ApexNodeKind::Pred {
                     PredBinding* pb = ctx_find_pred(ctx, c->text);
@@ -992,7 +1040,7 @@ pub module libAether {
                     return false;
                 };
                 if k->kind == ContKind::BindSlot {
-                    libAether::v0::str::StrView raw = in_slice(a, m, k->start, pos);
+                    libAether::TL::String::View raw = in_slice(a, m, k->start, pos);
                     if !bind_slot_node(a, m, k->node, val_string(raw, k->start, pos), raw, k->start, pos) {
                         m.env = saved;
                         return false;
@@ -1003,7 +1051,7 @@ pub module libAether {
                     return false;
                 };
                 if k->kind == ContKind::WhereCheck {
-                    libAether::v0::str::StrView val = in_slice(a, m, k->start, pos);
+                    libAether::TL::String::View val = in_slice(a, m, k->start, pos);
                     if !eval_cond(a, m.ctx, k->node->kids[1], val, span_make(k->start, pos)) {
                         m.env = saved;
                         return false;
@@ -1081,8 +1129,14 @@ pub module libAether {
                     m.env = e0;
                     if opok { m.env = saved; return false; };
                     usize cp = 0;
-                    if m.units_mode { if pos < m.units_len { cp = 1; }; }
-                    else { cp = cp_len_at(m.input, pos); };
+                    usize fixed = 0;
+                    if node_fixed_span(m, n->kids[0], pos, fixed, 0) {
+                        if pos + fixed > in_len(m) { m.env = saved; return false; };
+                        cp = fixed;
+                    } else {
+                        if m.units_mode { if pos < m.units_len { cp = 1; }; }
+                        else { cp = cp_len_at(m.input, pos); };
+                    };
                     if cp == 0 { m.env = saved; return false; };
                     note_progress(m, pos + cp);
                     if match_cont(a, m, k, pos + cp, out) { return true; };
@@ -1140,7 +1194,7 @@ pub module libAether {
                         } else {
                             if !match_axiom(a, m.ctx, n->axiom, m.input, pos, n->span, end, v) { m.env = saved; return false; };
                         };
-                        libAether::v0::str::StrView raw = in_slice(a, m, pos, end);
+                        libAether::TL::String::View raw = in_slice(a, m, pos, end);
                         if !bind_slot_node(a, m, n, v, raw, pos, end) { m.env = saved; return false; };
                         note_progress(m, end);
                         if match_cont(a, m, k, end, out) { return true; };
@@ -1152,7 +1206,7 @@ pub module libAether {
                         usize end = 0;
                         ApexValue v;
                         if !match_custom_axiom(a, m.ctx, n->text2, m.input, pos, end, v) { m.env = saved; return false; };
-                        libAether::v0::str::StrView raw = in_slice(a, m, pos, end);
+                        libAether::TL::String::View raw = in_slice(a, m, pos, end);
                         if !bind_slot_node(a, m, n, v, raw, pos, end) { m.env = saved; return false; };
                         note_progress(m, end);
                         if match_cont(a, m, k, end, out) { return true; };
@@ -1162,7 +1216,7 @@ pub module libAether {
                     if n->is_prim {
                         usize end = 0;
                         if !match_named_prim(a, m, n->text2, pos, n->span, end) { m.env = saved; return false; };
-                        libAether::v0::str::StrView raw = in_slice(a, m, pos, end);
+                        libAether::TL::String::View raw = in_slice(a, m, pos, end);
                         if !bind_slot_node(a, m, n, val_string(raw, pos, end), raw, pos, end) { m.env = saved; return false; };
                         note_progress(m, end);
                         if match_cont(a, m, k, end, out) { return true; };
@@ -1228,7 +1282,7 @@ pub module libAether {
                     if m.units_mode { if pos < m.units_len { cp = 1; }; }
                     else { cp = cp_len_at(m.input, pos); };
                     if cp == 0 { m.env = saved; return false; };
-                    libAether::v0::str::StrView cand = in_slice(a, m, pos, pos + cp);
+                    libAether::TL::String::View cand = in_slice(a, m, pos, pos + cp);
                     PredBinding* pb = ctx_find_pred(m.ctx, n->text);
                     if pb == null { m.env = saved; return false; };
                     PredBinding b = *pb;
@@ -1261,7 +1315,7 @@ pub module libAether {
                 usize memo_entries;
             };
 
-            pub CoreMatch match_root(libAether::v0::alloc::Arena& a, ApexContext& ctx, ApexNode* root, libAether::v0::str::StrView input, usize start) {
+            pub CoreMatch match_root(libAether::v0::alloc::Arena& a, ApexContext& ctx, ApexNode* root, libAether::TL::String::View input, usize start) {
                 MatchCtx m;
                 match_ctx_init(m, ctx, input);
                 m.progress = start;

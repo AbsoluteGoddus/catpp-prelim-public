@@ -6,7 +6,7 @@ The 20 required demo sources now live in `demos/` in this repository, with
 expected outputs in `demos/expected/`. rXPP is no longer part of the build or
 tests.
 
-Original source: `rXPP` (branch `parser-rewrite`).
+Original source: `C:\Users\absol\RustroverProjects\rXPP` (branch `parser-rewrite`).
 Scanner note: a scan of `E:\Dev` found **no** `demo*.xpp` files. All demos are in the rXPP repo.
 
 Rule for Catpp v0: v0 must compile every original `demo*.xpp` that rXPP can compile,
@@ -27,10 +27,10 @@ demo7.xpp   47    demo14.xpp 174    demo21.xpp  76
 ```
 
 There is no `demo1.xpp`; `demo.xpp` is the first file.
-`demo6.xpp` includes `rXPP\test_include.xpp`
+`demo6.xpp` includes `C:\Users\absol\RustroverProjects\rXPP\test_include.xpp`
 (3 lines: `u32 add(u32 a, u32 b) { return a + b; };`).
 
-Copies in `rxpp-check\demo6.xpp`, `demo7.xpp` and
+Copies in `C:\Users\absol\Documents\Codex\rxpp-check\demo6.xpp`, `demo7.xpp` and
 `demo8.xpp` are byte-identical to the repo files (checked with `diff -q`).
 
 ---

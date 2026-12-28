@@ -5,9 +5,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+extern int catpp_trap_active;
 #include <stdlib.h>
 
 
+int catpp_trap_active = 0;
 
 int32_t _ZN26narrow_u32_compact_aetherc4mainEv();
 uint8_t* _ZN6aether7backend5alloc6mallocEm(size_t size);
@@ -15,6 +17,11 @@ uint8_t* _ZN6aether7backend5alloc6callocEmm(size_t num, size_t size);
 void _ZN6aether7backend5alloc4freeEPh(uint8_t* ptr);
 
 static void __catpp_init_globals(void) {
+}
+static int __catpp_globals_destroyed = 0;
+static void __catpp_destroy_globals(void) {
+  if (__catpp_globals_destroyed || catpp_trap_active) { return; }
+  __catpp_globals_destroyed = 1;
 }
 
 int32_t _ZN26narrow_u32_compact_aetherc4mainEv() {
@@ -44,5 +51,6 @@ void _ZN6aether7backend5alloc4freeEPh(uint8_t* ptr) {
 
 int main(int argc, char** argv) {
   __catpp_init_globals();
+  atexit(__catpp_destroy_globals);
   return (int)_ZN26narrow_u32_compact_aetherc4mainEv();
 }

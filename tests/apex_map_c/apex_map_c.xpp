@@ -1,0 +1,145 @@
+@static_include: ["../../include/apex.xpp"];
+
+// One axiom type whose slots contain all supported scalar kinds and a nested
+// map. APEX returns the axiom members as a Var table inside vars.
+pub module MapTypes {
+    pub struct Bundle {
+        public:
+        apex::AxiomMatch axiom_read(libAether::TL::String::View input, usize pos) {
+            libAether::TL::Var empty = libAether::TL::Var::table();
+            if pos + 2 > input.length { return apex::AxiomMatch { .finished = false, .end = pos, .slots = empty }; };
+            if input.data[pos] != '[' || input.data[pos + 1] != ']' {
+                return apex::AxiomMatch { .finished = false, .end = pos, .slots = empty };
+            };
+            libAether::TL::Var members = libAether::TL::Var::table();
+            members.s = "hi";
+            members.i = 42;
+            members.f = 1.5;
+            members.b = true;
+            libAether::TL::Var inner = libAether::TL::Var::table();
+            inner.x = 7;
+            inner.y = "deep";
+            members.inner = inner;
+            return apex::AxiomMatch { .finished = true, .end = pos + 2, .slots = members };
+        };
+        libAether::TL::String::View axiom_write(libAether::TL::Var slots) {
+            return libAether::v0::str::from_cstr("[]");
+        };
+    };
+};
+
+extend MapTypes::Bundle by apex::Axiom;
+
+i32 main() {
+    c8* data = "[] hello";
+    apex::Conf<typeof(data)> conf = { .source = "<$word>: 'hello';
+<@all>: <!k:Bundle> ' ' <!w:word>;", .axioms = 0 };
+    let r = libAether::APEX::match<typeof(data)>("all", &conf, data);
+    switch (r) {
+        Result<apex::Match, apex::Error>::Success: {
+            if !r.val.finished { return 1; };
+            if r.val.end != 8 { return 2; };
+            if !r.val.vars.is_table() { return 3; };
+
+            let rs = r.val.vars.k.s.as<c8*>();
+            switch (rs) {
+                Result<c8*, libAether::TL::VarError>::Success: {
+                    if libAether::v0::str::cstr_len(rs.val) != 2 { return 4; };
+                    if rs.val[0] != 'h' || rs.val[1] != 'i' { return 5; };
+                };
+                Result<c8*, libAether::TL::VarError>::Error: { return 6; };
+            };
+
+            let ri = r.val.vars.k.i.as<i64>();
+            switch (ri) {
+                Result<i64, libAether::TL::VarError>::Success: { if ri.val != 42 { return 7; }; };
+                Result<i64, libAether::TL::VarError>::Error: { return 8; };
+            };
+
+            let rf = r.val.vars.k.f.as<f64>();
+            switch (rf) {
+                Result<f64, libAether::TL::VarError>::Success: { if rf.val != 1.5 { return 9; }; };
+                Result<f64, libAether::TL::VarError>::Error: { return 10; };
+            };
+
+            let rb = r.val.vars.k.b.as<bool>();
+            switch (rb) {
+                Result<bool, libAether::TL::VarError>::Success: { if !rb.val { return 11; }; };
+                Result<bool, libAether::TL::VarError>::Error: { return 12; };
+            };
+
+            // Nested map inside the returned map.
+            if !r.val.vars.k.inner.is_table() { return 13; };
+            let rx = r.val.vars.k.inner.x.as<i64>();
+            switch (rx) {
+                Result<i64, libAether::TL::VarError>::Success: { if rx.val != 7 { return 14; }; };
+                Result<i64, libAether::TL::VarError>::Error: { return 15; };
+            };
+            let ry = r.val.vars.k.inner.y.as<c8*>();
+            switch (ry) {
+                Result<c8*, libAether::TL::VarError>::Success: {
+                    if libAether::v0::str::cstr_len(ry.val) != 4 { return 16; };
+                    if ry.val[0] != 'd' || ry.val[3] != 'p' { return 17; };
+                };
+                Result<c8*, libAether::TL::VarError>::Error: { return 18; };
+            };
+
+            // Top-level slot read by name.
+            let rw = r.val.vars.w.as<c8*>();
+            switch (rw) {
+                Result<c8*, libAether::TL::VarError>::Success: {
+                    if libAether::v0::str::cstr_len(rw.val) != 5 { return 19; };
+                    if rw.val[0] != 'h' || rw.val[4] != 'o' { return 20; };
+                };
+                Result<c8*, libAether::TL::VarError>::Error: { return 21; };
+            };
+
+            // Missing key gives Missing.
+            let rm = r.val.vars.k.typo.as<i64>();
+            switch (rm) {
+                Result<i64, libAether::TL::VarError>::Success: { return 22; };
+                Result<i64, libAether::TL::VarError>::Error: {
+                    switch (rm.err) {
+                        libAether::TL::VarError::Missing: { };
+                        default: { return 23; };
+                    };
+                };
+            };
+            let rm2 = r.val.vars.typo.as<i64>();
+            switch (rm2) {
+                Result<i64, libAether::TL::VarError>::Success: { return 24; };
+                Result<i64, libAether::TL::VarError>::Error: {
+                    switch (rm2.err) {
+                        libAether::TL::VarError::Missing: { };
+                        default: { return 25; };
+                    };
+                };
+            };
+
+            // Wrong type gives WrongType.
+            let rt = r.val.vars.k.s.as<i64>();
+            switch (rt) {
+                Result<i64, libAether::TL::VarError>::Success: { return 26; };
+                Result<i64, libAether::TL::VarError>::Error: {
+                    switch (rt.err) {
+                        libAether::TL::VarError::WrongType: { };
+                        default: { return 27; };
+                    };
+                };
+            };
+            let rt2 = r.val.vars.k.inner.as<i64>();
+            switch (rt2) {
+                Result<i64, libAether::TL::VarError>::Success: { return 28; };
+                Result<i64, libAether::TL::VarError>::Error: {
+                    switch (rt2.err) {
+                        libAether::TL::VarError::WrongType: { };
+                        default: { return 29; };
+                    };
+                };
+            };
+            return 0;
+        };
+        Result<apex::Match, apex::Error>::Error: { return 30; };
+    };
+    return 31;
+};

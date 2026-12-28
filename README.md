@@ -2,15 +2,16 @@
 
 Catpp is the X++ compiler and interpreter for v0.
 
-This folder is a public snapshot of the Catpp source tree named `c298e3c`.
+This folder is a public snapshot of the Catpp source tree named `ee60d1f`.
+The snapshot test suite has 928 tests; all pass.
 It holds ready-to-run headless Windows binaries for the compiler and the
 language server: `catpp.exe` and `xpp-lsp.exe`.
 
 ## What is included
 
-- `catpp.exe`: Windows x64 compiler console tool, built from Catpp commit
-  `844c913` (binary store commit `c298e3c`). Size 1,662,721 bytes. SHA-256:
-  `fa56198b6d4ba61969b06c3ba8bc9fb332b7c8e9ea972f2df9fd061af1b2f7d2`.
+- `catpp.exe`: Windows x64 compiler console tool, built from this snapshot
+  (Catpp commit `ee60d1f`). Size 2,060,800 bytes. SHA-256:
+  `a05e7b9fb538118634dd776717a6d58d67e8716bf746f018f1dd707b7fe718b7`.
 - `xpp-lsp.exe`: Windows x64 language server, built from this snapshot with
   `bash lsp/build.sh`. Size 2,591,459 bytes. SHA-256:
   `2bd89734a5ae323c002186c231150bb77b62bd88ffb466cc0f95e6196cb33cbe`.

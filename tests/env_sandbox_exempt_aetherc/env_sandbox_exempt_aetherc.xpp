@@ -1,0 +1,145 @@
+// Pointer sandbox checks with libAether::Sandbox::Pointer (AetherC host).
+// Run from the repository root:
+//   ./build/catpp.exe tests/env_pointer_aetherc/env_pointer_aetherc.xpp -g AetherC --run
+
+@static_include: [
+    "../../include/libAether/TL/String.xpp",
+    "../../include/apex.xpp",
+    "../../code/v0/shared/text.xpp",
+    "../../code/v0/shared/cachehash.xpp",
+    "../../code/v0/shared/source.xpp",
+    "../../code/v0/shared/diag.xpp",
+    "../../code/v0/shared/token.xpp",
+    "../../code/v0/shared/lexer.xpp",
+    "../../code/v0/shared/ast.xpp",
+    "../../code/v0/shared/apex_host.xpp",
+    "../../code/v0/shared/typetext.xpp",
+    "../../code/v0/shared/parser/core.xpp", "../../code/v0/shared/parser/types.xpp", "../../code/v0/shared/parser/items.xpp", "../../code/v0/shared/parser/traits.xpp", "../../code/v0/shared/parser/stmts.xpp", "../../code/v0/shared/parser/exprs.xpp",
+    "../../code/v0/compiler/process/program.xpp", "../../code/v0/compiler/process/collect.xpp", "../../code/v0/compiler/process/mono.xpp", "../../code/v0/compiler/process/comptime.xpp", "../../code/v0/compiler/process/operators.xpp", "../../code/v0/compiler/process/prover.xpp", "../../code/v0/compiler/process/globals.xpp",
+    "../../code/v0/generators/aetherc/generator.xpp", "../../code/v0/generators/aetherc/symbols.xpp", "../../code/v0/generators/aetherc/decls.xpp", "../../code/v0/generators/aetherc/types.xpp", "../../code/v0/generators/aetherc/exprs.xpp", "../../code/v0/generators/aetherc/overloads.xpp", "../../code/v0/generators/aetherc/stmts.xpp", "../../code/v0/generators/aetherc/apex_bridge.xpp", "../../code/v0/generators/aetherc/driver.xpp",
+    "../../code/v0/interpreter/interp/runtime.xpp", "../../code/v0/interpreter/interp/objects.xpp", "../../code/v0/interpreter/interp/var.xpp", "../../code/v0/interpreter/interp/apex.xpp", "../../code/v0/interpreter/interp/eval.xpp", "../../code/v0/interpreter/interp/calls.xpp", "../../code/v0/interpreter/interp/exec.xpp", "../../code/v0/interpreter/interp/comptime.xpp", "../../code/v0/interpreter/interp/driver.xpp",
+    "../../code/v0/api/api/types.xpp", "../../code/v0/api/api/cache.xpp", "../../code/v0/api/api/environment.xpp"
+];
+
+pub module env_sandbox_exempt_aetherc {
+    @static_root: true;
+
+i32 failures = 0;
+
+void check(bool cond, c8* name) {
+    if !cond {
+        libAether::v0::print::print("FAIL %s
+", name);
+        failures = failures + 1;
+    };
+};
+
+bool sv_has(libAether::TL::String::View hay, c8* needle) {
+    libAether::TL::String::View n = libAether::v0::str::from_cstr(needle);
+    if n.length == 0 { return true; };
+    if n.length > hay.length { return false; };
+    for (usize i = 0; i + n.length <= hay.length; i = i + 1) {
+        let ok = true;
+        for (usize k = 0; k < n.length; k = k + 1) {
+            if hay.data[i + k] != n.data[k] { ok = false; break; };
+        };
+        if ok { return true; };
+    };
+    return false;
+};
+
+bool run_src(catpp::Environment& env, c8* src, i32 want) {
+    catpp::Program p;
+    if !env.load_source(libAether::v0::str::from_cstr(src), "memo.xpp", p) { return false; };
+    catpp::Analysis an;
+    if !env.analyze(p, an) { return false; };
+    catpp::Prepared pr;
+    if !env.run_comptime(an, pr) { return false; };
+    catpp::RunResult rr;
+    env.run(pr, catpp::args_none(), rr);
+    if !rr.ok || rr.code != want { return false; };
+    return true;
+};
+
+bool denied_ptr(catpp::Environment& env, c8* src, c8* source) {
+    catpp::Program p;
+    if !env.load_source(libAether::v0::str::from_cstr(src), "memo.xpp", p) { return false; };
+    catpp::Analysis an;
+    if !env.analyze(p, an) { return false; };
+    catpp::Prepared pr;
+    if !env.run_comptime(an, pr) { return false; };
+    catpp::RunResult rr;
+    env.run(pr, catpp::args_none(), rr);
+    if rr.ok { return false; };
+    libAether::TL::String::View text = env.render_diags(rr.diags, pr.prog->sm, false);
+    if !sv_has(text, "not allowed in a sandbox") { return false; };
+    if !sv_has(text, source) || !sv_has(text, "libAether::Sandbox::Pointer") { return false; };
+    if !sv_has(text, "R1024") { return false; };
+    return true;
+};
+
+void handle_env(catpp::Environment& env) {
+    env.allow_extern_c = true;
+    env.allow_pattern("libAether::Extra::Handle");
+    env.allow_pattern("libAether::Extra::Handle::clear");
+    env.allow_pattern("libAether::Extra::Handle::reset");
+};
+
+i32 main() {
+    // 1. String literal construction works through its @sandbox_exempt list.
+    catpp::Environment str_env;
+    str_env.make_symbol_available<libAether::Sandbox::AllowDirectory<"./include/", _>>();
+    str_env.allow_extern_c = true;
+    str_env.make_symbol_available<libAether::TL::String>();
+    str_env.make_symbol_available<libAether::TL::String::length>();
+    c8* str_src = "@static_include: [\"include/libAether/TL/String.xpp\"];
+pub i32 main() { libAether::TL::String s = libAether::TL::String(\"literal\"); if s.length() != 7 { return 1; }; return 0; };
+";
+    check(run_src(str_env, str_src, 0), "String exemption list allows literal construction");
+
+    // 2. A libAether handle without an exemption attribute still gets R1024.
+    c8* noattr_src = "pub module libAether { @static_root: true; pub module Extra { pub class Handle { private: i32* p; public: i32 clear() { i32* q = (i32*)42; return 0; }; }; }; };
+pub i32 main() { libAether::Extra::Handle h; return h.clear(); };
+";
+    catpp::Environment noattr_env;
+    handle_env(noattr_env);
+    check(denied_ptr(noattr_env, noattr_src, "integer-to-pointer cast"), "unlisted handle still denied");
+
+    // 3. An attribute on a libAether type grants only the listed operation.
+    c8* priv_src = "pub module libAether { @static_root: true; pub module Extra { @sandbox_exempt: [\"private_buffer\"]; pub class Handle { private: i32* p; public: i32 clear() { i32* q = (i32*)42; return 0; }; }; }; };
+pub i32 main() { libAether::Extra::Handle h; return h.clear(); };
+";
+    catpp::Environment priv_env;
+    handle_env(priv_env);
+    check(run_src(priv_env, priv_src, 0), "private_buffer exemption allows type internals");
+
+    c8* null_src = "pub module libAether { @static_root: true; pub module Extra { @sandbox_exempt: [\"null\"]; pub class Handle { private: i32* p; public: i32 reset() { i32* q = null; return 0; }; }; }; };
+pub i32 main() { libAether::Extra::Handle h; return h.reset(); };
+";
+    catpp::Environment null_env;
+    handle_env(null_env);
+    check(run_src(null_env, null_src, 0), "null exemption allows null literal internally");
+    c8* no_null_src = "pub module libAether { @static_root: true; pub module Extra { pub class Handle { private: i32* p; public: i32 reset() { i32* q = null; return 0; }; }; }; };
+pub i32 main() { libAether::Extra::Handle h; return h.reset(); };
+";
+    check(denied_ptr(noattr_env, no_null_src, "null"), "unlisted null operation still denied");
+
+    // 4. User types cannot opt themselves into a library exemption.
+    c8* user_src = "pub module memo { @static_root: true; @sandbox_exempt: [\"private_buffer\"]; pub class Handle { private: i32* p; public: i32 clear() { i32* q = (i32*)42; return 0; }; }; };
+pub i32 main() { memo::Handle h; return h.clear(); };
+";
+    catpp::Environment user_env;
+    user_env.allow_pattern("memo::Handle");
+    user_env.allow_pattern("memo::Handle::clear");
+    check(denied_ptr(user_env, user_src, "pointer in struct"), "user type exemption attribute ignored");
+
+    if failures == 0 {
+        libAether::v0::print::print("env_sandbox_exempt_aetherc: ok
+");
+        return 0;
+    };
+    libAether::v0::print::print("env_sandbox_exempt_aetherc: %d failed
+", failures);
+    return 1;
+};
+};

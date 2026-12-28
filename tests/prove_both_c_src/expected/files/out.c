@@ -5,12 +5,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+extern int catpp_trap_active;
 static void (*catpp_overflow_callback)(char*, char*) = NULL;
 static void catpp_set_overflow_callback(void (*cb)(char*, char*)) { catpp_overflow_callback = cb; }
 static int catpp_hard_safe_depth = 0;
 static void catpp_safe_trap(const char* fn, const char* reason) {
   if (catpp_overflow_callback != NULL) { catpp_overflow_callback((char*)fn, (char*)reason); }
   fprintf(stderr, "trap: %s in function `%s`\n", reason, fn);
+  catpp_trap_active = 1;
   exit(1);
 }
 static inline uint8_t catpp_safe_add_u8(uint8_t a, uint8_t b, const char* fn) { uint8_t r = (uint8_t)(a + b); if (r < a) catpp_safe_trap(fn, "overflow"); return r; }
@@ -31,11 +33,17 @@ static inline int32_t catpp_safe_sub_i32(int32_t a, int32_t b, const char* fn) {
 static inline int64_t catpp_safe_sub_i64(int64_t a, int64_t b, const char* fn) { uint64_t ua=(uint64_t)a, ub=(uint64_t)b, ur=ua-ub; if (((ua^ub)&0x8000000000000000ull)!=0 && ((ur^ua)&0x8000000000000000ull)!=0) catpp_safe_trap(fn, "underflow"); return (int64_t)ur; }
 
 
+int catpp_trap_active = 0;
 
 uint32_t _ZN16prove_both_c_src1fEj(uint32_t x);
 int32_t _ZN16prove_both_c_src4mainEv();
 
 static void __catpp_init_globals(void) {
+}
+static int __catpp_globals_destroyed = 0;
+static void __catpp_destroy_globals(void) {
+  if (__catpp_globals_destroyed || catpp_trap_active) { return; }
+  __catpp_globals_destroyed = 1;
 }
 
 uint32_t _ZN16prove_both_c_src1fEj(uint32_t x) {
@@ -62,5 +70,6 @@ int32_t _ZN16prove_both_c_src4mainEv() {
 
 int main(int argc, char** argv) {
   __catpp_init_globals();
+  atexit(__catpp_destroy_globals);
   return (int)_ZN16prove_both_c_src4mainEv();
 }

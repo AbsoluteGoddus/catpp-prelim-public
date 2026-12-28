@@ -33,13 +33,13 @@ pub u32 SF_SAFE = 1024;
 
 pub struct Symbol {
         public:
-    libAether::v0::str::StrView name;
-    libAether::v0::str::StrView detail;
-    libAether::v0::str::StrView scope;
-    libAether::v0::str::StrView qname;
-    libAether::v0::str::StrView args;
-    libAether::v0::str::StrView tparams;
-    libAether::v0::str::StrView doc;
+    libAether::TL::String::View name;
+    libAether::TL::String::View detail;
+    libAether::TL::String::View scope;
+    libAether::TL::String::View qname;
+    libAether::TL::String::View args;
+    libAether::TL::String::View tparams;
+    libAether::TL::String::View doc;
     u32 kind;
     u32 start;
     u32 end;
@@ -52,9 +52,9 @@ pub struct Symbol {
 
 pub struct Doc {
         public:
-    libAether::v0::str::StrView uri;
-    libAether::v0::str::StrView path;
-    libAether::v0::str::StrView text;
+    libAether::TL::String::View uri;
+    libAether::TL::String::View path;
+    libAether::TL::String::View text;
     token::TokenList tokens;
     ast::AstUnit unit;
     diag::DiagList diags;
@@ -81,15 +81,15 @@ pub struct LspPos {
 };
 
 
-libAether::v0::str::StrView esv() {
-    return libAether::v0::str::StrView { .data = "", .length = 0 };
+libAether::TL::String::View esv() {
+    return libAether::TL::String::View { .data = "", .length = 0 };
 };
 
-libAether::v0::str::StrView cstr_view(c8* s) {
+libAether::TL::String::View cstr_view(c8* s) {
     return libAether::v0::str::from_cstr(s);
 };
 
-libAether::v0::str::StrView join_qname(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView scope, libAether::v0::str::StrView name) {
+libAether::TL::String::View join_qname(libAether::v0::alloc::Arena& a, libAether::TL::String::View scope, libAether::TL::String::View name) {
     if scope.length == 0 { return name; };
     text::TextBuf b;
     b.init();
@@ -99,11 +99,11 @@ libAether::v0::str::StrView join_qname(libAether::v0::alloc::Arena& a, libAether
     return b.view();
 };
 
-bool sv_eq(libAether::v0::str::StrView a, libAether::v0::str::StrView b) {
+bool sv_eq(libAether::TL::String::View a, libAether::TL::String::View b) {
     return libAether::v0::str::eq(a, b);
 };
 
-bool tok_is_comment_text(libAether::v0::str::StrView s) {
+bool tok_is_comment_text(libAether::TL::String::View s) {
     return text::sv_starts_with_cstr(s, "//") || text::sv_starts_with_cstr(s, "/*");
 };
 
@@ -120,7 +120,7 @@ pub usize token_lower_bound(Doc& d, u32 start) {
 };
 
 // Finds the identifier token for a declaration name inside a node span.
-source::Span name_span(Doc& d, source::Span node, libAether::v0::str::StrView name) {
+source::Span name_span(Doc& d, source::Span node, libAether::TL::String::View name) {
     usize i = token_lower_bound(d, node.start);
     while i + 1 < d.tokens.len {
         token::Token t = d.tokens.items[i];
@@ -162,7 +162,7 @@ bool doc_line_lead_ok(u8* data, usize bstart) {
 };
 
 // Collects Doxygen /** ... */ blocks and /// or //! lines directly above `offset`.
-libAether::v0::str::StrView doc_before(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView text, u32 offset) {
+libAether::TL::String::View doc_before(libAether::v0::alloc::Arena& a, libAether::TL::String::View text, u32 offset) {
     u8* data = (u8*)text.data;
     usize off = usize(offset);
     if off > text.length { off = text.length; };
@@ -195,16 +195,25 @@ libAether::v0::str::StrView doc_before(libAether::v0::alloc::Arena& a, libAether
             bb.init();
             let i2 = bstart + 3;
             let bend = pt - 2;
+            let first_line = true;
             while i2 < bend {
                 let ls = i2;
                 while i2 < bend && data[i2] != 10 { i2 = i2 + 1; }
                 let le = i2;
                 let s2 = ls;
                 while s2 < le && (data[s2] == 32 || data[s2] == 9) { s2 = s2 + 1; }
-                if s2 < le && data[s2] == 42 {
-                    s2 = s2 + 1;
-                    if s2 < le && data[s2] == 32 { s2 = s2 + 1; };
+                // Strip only a real `*` decoration, not the first star of
+                // Markdown like `**bold**` or `*italic*`. Text on the opening
+                // `/**` line is content, not decoration.
+                if !first_line && s2 < le && data[s2] == 42 {
+                    let nx = s2 + 1;
+                    let is_deco = nx >= le || data[nx] == 32 || data[nx] == 9 || data[nx] == 13;
+                    if is_deco {
+                        s2 = nx;
+                        if s2 < le && data[s2] == 32 { s2 = s2 + 1; };
+                    };
                 };
+                first_line = false;
                 let e2 = le;
                 while e2 > s2 && data[e2 - 1] == 13 { e2 = e2 - 1; };
                 if s2 < e2 { for (usize k = s2; k < e2; k = k + 1) { bb.putc(a, c8(data[k])); } };
@@ -220,7 +229,7 @@ libAether::v0::str::StrView doc_before(libAether::v0::alloc::Arena& a, libAether
             return libAether::v0::str::slice(out, s3, e3);
         };
     };
-    libAether::v0::vec::Vec<libAether::v0::str::StrView> lines;
+    libAether::v0::vec::Vec<libAether::TL::String::View> lines;
     lines.init();
     let p = cur;
     let le = p;
@@ -240,7 +249,7 @@ libAether::v0::str::StrView doc_before(libAether::v0::alloc::Arena& a, libAether
         if is_doc {
             let ds = s + 3;
             while ds < e && (data[ds] == 32 || data[ds] == 9) { ds = ds + 1; };
-            lines.push(a, libAether::v0::str::StrView { .data = (c8*)data + ds, .length = e - ds });
+            lines.push(a, libAether::TL::String::View { .data = (c8*)data + ds, .length = e - ds });
         } else {
             let blank = true;
             for (usize k = s; k < e; k = k + 1) {
@@ -261,7 +270,7 @@ libAether::v0::str::StrView doc_before(libAether::v0::alloc::Arena& a, libAether
     return b.view();
 };
 
-void append_sv(libAether::v0::alloc::Arena& a, text::TextBuf& b, libAether::v0::str::StrView s) {
+void append_sv(libAether::v0::alloc::Arena& a, text::TextBuf& b, libAether::TL::String::View s) {
     b.view_add(a, s);
 };
 
@@ -294,7 +303,7 @@ u32 decl_flags(Doc& d, u32 full_start, u32 full_end, u32 name_start, bool is_pub
     return f;
 };
 
-void collect_type_params(Doc& d, u32 id, libAether::v0::alloc::Arena& a, libAether::v0::vec::Vec<Symbol>& out, libAether::v0::str::StrView fnq, libAether::v0::str::StrView& tparams) {
+void collect_type_params(Doc& d, u32 id, libAether::v0::alloc::Arena& a, libAether::v0::vec::Vec<Symbol>& out, libAether::TL::String::View fnq, libAether::TL::String::View& tparams) {
     ast::AstNode* n = d.unit.get(id);
     if n == null { return; };
     text::TextBuf tb;
@@ -325,7 +334,7 @@ void collect_type_params(Doc& d, u32 id, libAether::v0::alloc::Arena& a, libAeth
     tparams = tb.view();
 };
 
-void collect_generic_type_params(Doc& d, ast::AstNode* node, libAether::v0::alloc::Arena& a, libAether::v0::vec::Vec<Symbol>& out, libAether::v0::str::StrView qn) {
+void collect_generic_type_params(Doc& d, ast::AstNode* node, libAether::v0::alloc::Arena& a, libAether::v0::vec::Vec<Symbol>& out, libAether::TL::String::View qn) {
     if node == null || node->text2.length == 0 { return; };
     let started = false;
     let depth = 0;
@@ -455,7 +464,7 @@ void collect_token_symbols(Doc& d, libAether::v0::alloc::Arena& a, libAether::v0
                         usize pe = 0;
                         if d.paren_close != null { pe = usize(d.paren_close[close + 2]); };
                         if pe == 0 { pe = close + 2; };
-                        libAether::v0::str::StrView arg = esv();
+                        libAether::TL::String::View arg = esv();
                         if pe > close + 2 { arg = libAether::v0::str::slice(d.text, d.tokens.items[close + 2].span.end, d.tokens.items[pe].span.start); };
                         if !ss.has(nm.span.start) {
                             text::TextBuf db;
@@ -475,11 +484,11 @@ void collect_token_symbols(Doc& d, libAether::v0::alloc::Arena& a, libAether::v0
                             ss.add(a, nm.span.start);
                         };
                     } else if nx.kind == token::TokenKind::Semi || nx.kind == token::TokenKind::Assign || nx.kind == token::TokenKind::Comma {
-                        libAether::v0::str::StrView* fnames;
+                        libAether::TL::String::View* fnames;
                         u32* fstarts;
                         u32* fends;
                         usize fcap = 64;
-                        fnames = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(a, fcap);
+                        fnames = libAether::v0::alloc::arena_alloc_type<libAether::TL::String::View>(a, fcap);
                         fstarts = libAether::v0::alloc::arena_alloc_type<u32>(a, fcap);
                         fends = libAether::v0::alloc::arena_alloc_type<u32>(a, fcap);
                         usize fn = 0;
@@ -568,7 +577,7 @@ void collect_token_symbols(Doc& d, libAether::v0::alloc::Arena& a, libAether::v0
     };
 };
 
-void collect_params(Doc& d, u32 id, libAether::v0::alloc::Arena& a, libAether::v0::vec::Vec<Symbol>& out, libAether::v0::str::StrView fnq, libAether::v0::str::StrView& args) {
+void collect_params(Doc& d, u32 id, libAether::v0::alloc::Arena& a, libAether::v0::vec::Vec<Symbol>& out, libAether::TL::String::View fnq, libAether::TL::String::View& args) {
     ast::AstNode* n = d.unit.get(id);
     if n == null { return; };
     text::TextBuf tb;
@@ -605,13 +614,13 @@ void collect_params(Doc& d, u32 id, libAether::v0::alloc::Arena& a, libAether::v
     args = tb.view();
 };
 
-pub libAether::v0::str::StrView dup_sv(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView s) {
+pub libAether::TL::String::View dup_sv(libAether::v0::alloc::Arena& a, libAether::TL::String::View s) {
     if s.length == 0 { return esv(); };
     c8* p = (c8*)libAether::v0::alloc::arena_alloc_bytes(a, s.length + 1, 1);
     if p == null { return esv(); };
     for (usize i = 0; i < s.length; i = i + 1) { p[i] = s.data[i]; };
     p[s.length] = 0;
-    return libAether::v0::str::StrView { .data = p, .length = s.length };
+    return libAether::TL::String::View { .data = p, .length = s.length };
 };
 
 pub void doc_init(Doc& d) {
@@ -652,7 +661,7 @@ pub void doc_free(Doc& d) {
     d.paren_close = null;
 };
 
-u32 sv_hash(libAether::v0::str::StrView s) {
+u32 sv_hash(libAether::TL::String::View s) {
     let h = u32(2166136261u32);
     for (usize i = 0; i < s.length; i = i + 1) {
         h = h ^ u32(u8(s.data[i]));
@@ -663,11 +672,11 @@ u32 sv_hash(libAether::v0::str::StrView s) {
 
 pub class StrSet {
         public:
-    libAether::v0::str::StrView* keys;
+    libAether::TL::String::View* keys;
     u32 cap;
 
         public:
-    void insert(libAether::v0::str::StrView key) {
+    void insert(libAether::TL::String::View key) {
         using this;
         if cap == 0 || keys == null || key.length == 0 { return; };
     u32 mask = cap - 1;
@@ -679,7 +688,7 @@ pub class StrSet {
     };
 };
 
-    bool has(libAether::v0::str::StrView key) {
+    bool has(libAether::TL::String::View key) {
         using this;
         if cap == 0 || keys == null || key.length == 0 { return false; };
     u32 mask = cap - 1;
@@ -699,7 +708,7 @@ void build_type_set(libAether::v0::alloc::Arena& a, libAether::v0::vec::Vec<Symb
     u32 cap = 16;
     while cap < u32(out.len) * 2 + 8 { cap = cap * 2; };
     ts.cap = cap;
-    ts.keys = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(a, usize(cap));
+    ts.keys = libAether::v0::alloc::arena_alloc_type<libAether::TL::String::View>(a, usize(cap));
     if ts.keys == null { ts.cap = 0; return; };
     for (usize i = 0; i < out.len; i = i + 1) {
         u32 k = out.data[i].kind;
@@ -791,7 +800,7 @@ void build_sym_index(Doc& d) {
     };
 };
 
-pub i64 sym_by_name(Doc& d, libAether::v0::str::StrView name) {
+pub i64 sym_by_name(Doc& d, libAether::TL::String::View name) {
     if d.name_slots == null || d.name_cap == 0 {
         for (usize i = 0; i < d.sym_count; i = i + 1) {
             if sv_eq(d.syms[i].name, name) { return i64(i); };
@@ -809,7 +818,7 @@ pub i64 sym_by_name(Doc& d, libAether::v0::str::StrView name) {
     return -1;
 };
 
-pub i64 sym_by_span(Doc& d, u32 st, u32 en, libAether::v0::str::StrView name) {
+pub i64 sym_by_span(Doc& d, u32 st, u32 en, libAether::TL::String::View name) {
     if d.span_slots == null || d.span_cap == 0 { return -1; };
     let h = mix32(st) & (d.span_cap - 1);
     for (u32 p = 0; p < d.span_cap; p = p + 1) {
@@ -825,7 +834,7 @@ pub i64 sym_by_span(Doc& d, u32 st, u32 en, libAether::v0::str::StrView name) {
     return -1;
 };
 
-pub void analyze_into(Doc& d, libAether::v0::str::StrView uri, c8* path, libAether::v0::str::StrView text) {
+pub void analyze_into(Doc& d, libAether::TL::String::View uri, c8* path, libAether::TL::String::View text) {
     doc_init(d);
     libAether::v0::alloc::Arena& a = d.arena;
     d.uri = dup_sv(a, uri);
@@ -847,7 +856,7 @@ pub void analyze_into(Doc& d, libAether::v0::str::StrView uri, c8* path, libAeth
     out.init();
 
     usize n = d.unit.len;
-    let xs = (libAether::v0::str::StrView*)libAether::v0::alloc::arena_alloc_bytes(a, (n + 1) * sizeof(libAether::v0::str::StrView), 8);
+    let xs = (libAether::TL::String::View*)libAether::v0::alloc::arena_alloc_bytes(a, (n + 1) * sizeof(libAether::TL::String::View), 8);
     if xs != null {
         for (usize i = 0; i <= n; i = i + 1) { xs[i] = esv(); };
     };
@@ -958,8 +967,8 @@ pub void analyze_into(Doc& d, libAether::v0::str::StrView uri, c8* path, libAeth
             let qn = join_qname(a, base, node->text);
             next_scope = qn;
             source::Span sp = name_span(d, node->span, node->text);
-            libAether::v0::str::StrView tps = esv();
-            libAether::v0::str::StrView args = esv();
+            libAether::TL::String::View tps = esv();
+            libAether::TL::String::View args = esv();
             collect_type_params(d, u32(id), a, out, qn, tps);
             collect_params(d, u32(id), a, out, qn, args);
             text::TextBuf db;
@@ -1153,7 +1162,7 @@ pub void analyze_into(Doc& d, libAether::v0::str::StrView uri, c8* path, libAeth
     build_lines(d);
 };
 
-pub Doc analyze(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView uri, c8* path, libAether::v0::str::StrView text) {
+pub Doc analyze(libAether::v0::alloc::Arena& a, libAether::TL::String::View uri, c8* path, libAether::TL::String::View text) {
     Doc d;
     analyze_into(d, uri, path, text);
     return d;
@@ -1188,7 +1197,7 @@ u32 utf16_units(u8 c) {
     return 1;
 };
 
-pub LspPos offset_pos(libAether::v0::str::StrView text, u32 offset) {
+pub LspPos offset_pos(libAether::TL::String::View text, u32 offset) {
     u8* data = (u8*)text.data;
     usize n = text.length;
     usize stop = usize(offset);
@@ -1233,7 +1242,7 @@ pub LspPos doc_pos(Doc& d, u32 offset) {
     return LspPos { .line = lo, .character = units };
 };
 
-pub u32 pos_offset(libAether::v0::str::StrView text, u32 line_want, u32 char_want) {
+pub u32 pos_offset(libAether::TL::String::View text, u32 line_want, u32 char_want) {
     u8* data = (u8*)text.data;
     usize n = text.length;
     usize i = 0;

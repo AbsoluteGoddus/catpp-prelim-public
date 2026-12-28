@@ -54,9 +54,38 @@ historical.
   `extern("C") Type name(params);` or `extern("C") { Type name(params); ... };`.
   The C name is used without mangling.
 - A bodyless declaration without `extern("C")` is an error.
+- A bodyless `extern("C")` declaration that is called must match a definition
+  in the program, a declaration in a local `@c_include` header, or a known C
+  library symbol. If it matches none, the compiler reports `R1006`
+  (`unknown extern C function`) in both backends; a raw C compiler error must
+  not reach the user.
+- A bodyless `extern("C")` predeclaration and an `extern("C")` definition of
+  the same function are accepted together when their signatures agree (return
+  type, parameter types and `...`). If the signatures differ, the compiler
+  reports `E2006` (`extern("C") declaration and definition of \`name\` have
+  different signatures`) with a help line. The definition then serves calls to
+  the name; it is not ambiguous.
 - The old form `extern "C"` (without parentheses) is a syntax error, E2010,
   in every position. Write only `extern("C")` for blocks, namespaces and
   single declarations; this also applies to macro- and trait-emitted code.
+- The interpreter (`--interp`) routes these bodyless C externs without a
+  host library: `print`, `printf`, `puts`, `strlen`, `abs`, `malloc`,
+  `calloc`, `realloc`, `free`, `memcpy`, `getenv`, `getcwd`, the `catpp_*`
+  allocation, `Var`, filesystem, `write_file` and `read_file` helpers, and the
+  math functions `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sinh`,
+  `cosh`, `tanh`, `sqrt`, `pow`, `floor`, `ceil`, `round`, `trunc`, `fabs`,
+  `fmod`, `exp`, `exp2`, `log`, `log10`, `log2`, `hypot`, `fmin`, `fmax`,
+  `copysign` and `cbrt`. It also routes `putchar`, `getchar` and `fflush`,
+  which use the `AllowStdio` sandbox capability when a policy is active.
+- All other bodyless C externs remain unsupported in `--interp` and report
+  `R1006` (`unknown extern C function`). This includes formatted stdio such
+  as `fprintf`, `sprintf`, `snprintf`, `vprintf`, `scanf` and `sscanf`, file
+  stdio such as `fopen`, `fclose`, `fgets`, `fread` and `fwrite`, string and
+  memory functions other than `strlen` and `memcpy` (for example `strcmp`,
+  `strcpy`, `memset`, `memmove`), `qsort`, `bsearch`, `rand`, `srand`,
+  `atoi`, `strtod`, OS socket and thread APIs, and user C functions supplied
+  only by an `@c_include` header. Build those programs with `-g AetherC`
+  instead.
 
 ## Block traits and their arguments
 

@@ -268,6 +268,21 @@ are implemented in this task; the user decides which should be added.
 - `static_cast`, `dynamic_cast`, `const_cast`, `reinterpret_cast`: X++ uses
   `T(x)` conversions and declared conversion operators instead.
 
+## Wave 12 spec sweep (closing the operator list)
+
+Checked against this spec; no new operator semantics were invented:
+
+| Item | Status | Why |
+|---|---|---|
+| `operator=>` | in, implemented | Binary right-associative operator above assignment; member or free. Works in generic/template bodies at instantiation and in `safe` blocks in both backends. |
+| User literal suffixes (`operator "ms"`) | in, implemented | Free suffix operator with one parameter; quoted text is the suffix; template suffix gets literal type as explicit type argument. Works inside templates. |
+| Builtin literal suffixes (`u64 operator "u64"`) | in by default, implemented | Builtin type suffix wins over any user declaration with the same text; `10u64` keeps value 10 and has type `u64`, bypassing smallest-fitting. Works inside templates and with `Var`. |
+| `<<`, `>>`, `<<=`, `>>=` | out | X++ has no shift or stream operators and adding tokens would conflict with nested generic `>>` parsing. |
+| `::` | out | Scope resolution is module/type syntax, not an overloadable operator. |
+| `,` comma | out | X++ has no overloadable comma expression. |
+| Four casts (`static_cast`, `dynamic_cast`, `const_cast`, `reinterpret_cast`) | out | X++ uses `T(x)` conversions and declared conversion operators instead. |
+| `?:` | out | Ternary conditional is not an overloadable operator in this language. |
+
 ## Out of scope
 
 - `<<` and `>>` shift operators (they are not in X++ today; adding tokens for

@@ -5,13 +5,20 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+extern int catpp_trap_active;
 #include "../../include/csupport.h"
 
 
+int catpp_trap_active = 0;
 
 int32_t _ZN19c_include_path_emit4mainEv();
 
 static void __catpp_init_globals(void) {
+}
+static int __catpp_globals_destroyed = 0;
+static void __catpp_destroy_globals(void) {
+  if (__catpp_globals_destroyed || catpp_trap_active) { return; }
+  __catpp_globals_destroyed = 1;
 }
 
 int32_t _ZN19c_include_path_emit4mainEv() {
@@ -21,5 +28,6 @@ int32_t _ZN19c_include_path_emit4mainEv() {
 
 int main(int argc, char** argv) {
   __catpp_init_globals();
+  atexit(__catpp_destroy_globals);
   return (int)_ZN19c_include_path_emit4mainEv();
 }

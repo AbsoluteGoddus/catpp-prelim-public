@@ -6,7 +6,9 @@
 set -e
 cd "$(dirname "$0")"
 
-STORE="${CATPP_BINARIES:-$(cd .. && pwd)/catpp_binaries}"
+STORE="${CATPP_BINARIES:-../catpp_binaries}"
+SRC_DIRS=(code include)
+TESTER_SRC=tests/tester.xpp
 
 FULL=0
 for arg in "$@"; do
@@ -16,7 +18,7 @@ for arg in "$@"; do
     esac
 done
 
-mkdir -p build
+if [ ! -d build ]; then mkdir -p build; fi
 
 # Milliseconds from bash's builtin microsecond clock (no process spawn).
 now_ms() {
@@ -32,14 +34,11 @@ CATPP_MS=0
 GCC_MS=0
 LINK_MS=0
 
-# All source files in deterministic glob order, plus the test runner source.
-# One sha256sum call covers everything; the last line is the test runner.
-shopt -s globstar nullglob
-SRC_FILES=(code/**/*.xpp include/**/*.xpp include/**/*.h)
-HASHES="$(sha256sum "${SRC_FILES[@]}" tests/tester.xpp)"
-TESTER_LINE="${HASHES##*$'\n'}"
-SRC_SIG="${HASHES%$'\n'*}"
-TESTER_SIG="$SRC_SIG:${TESTER_LINE%% *}"
+# Lists the sources in sorted order. One find process, no bash globs.
+# Lists the sources. One find process, no bash globs.
+list_sources() {
+    find code include -type f \( -name '*.xpp' -o -name '*.h' \) -print
+}
 
 ensure_store_binary() {
     if [ ! -f "$STORE/catpp.exe" ]; then
@@ -49,33 +48,37 @@ ensure_store_binary() {
     fi
 }
 
+NEED_CATPP=0
+NEED_TESTER=0
 if [ "$FULL" = "1" ]; then
     ensure_store_binary
     cp "$STORE/catpp.exe" build/catpp.exe
     echo "build.sh: rebuilding Catpp by Catpp from $STORE/catpp.exe"
-    OLD_CATPP_SIG=""
-    OLD_TESTER_SIG=""
+    NEED_CATPP=1
+    NEED_TESTER=1
 elif [ ! -f build/catpp.exe ]; then
     ensure_store_binary
     cp "$STORE/catpp.exe" build/catpp.exe
     echo "build.sh: bootstrapped build/catpp.exe from $STORE/catpp.exe"
-    OLD_CATPP_SIG=""
-    OLD_TESTER_SIG=""
-else
-    OLD_CATPP_SIG="$(cat build/catpp.sig 2>/dev/null || true)"
-    OLD_TESTER_SIG="$(cat build/tester.sig 2>/dev/null || true)"
-fi
-
-NEED_CATPP=0
-if [ "$FULL" = "1" ] || [ "$OLD_CATPP_SIG" != "$SRC_SIG" ]; then
     NEED_CATPP=1
-fi
-
-NEED_TESTER=0
-if [ "$FULL" = "1" ] || [ "$NEED_CATPP" = "1" ]; then
     NEED_TESTER=1
-elif [ ! -f build/tester.exe ] || [ "$OLD_TESTER_SIG" != "$TESTER_SIG" ]; then
-    NEED_TESTER=1
+else
+    STAMP=build/catpp.stamp
+    CUR_LIST="$(list_sources)"
+    NEWER=""
+    if [ -f "$STAMP" ]; then
+        NEWER="$(find code include -type f -newer "$STAMP" -print -quit)"
+    fi
+    if [ ! -f "$STAMP" ] || [ ! -f build/src.list ] || [ ! -f build/tester.list ]; then
+        NEED_CATPP=1
+    else
+        if [ "$CUR_LIST" != "$(<build/src.list)" ] || [ -n "$NEWER" ]; then
+            NEED_CATPP=1
+        fi
+        if [ "$CUR_LIST" != "$(<build/tester.list)" ] || [ -n "$NEWER" ] || [ "$TESTER_SRC" -nt "$STAMP" ]; then
+            NEED_TESTER=1
+        fi
+    fi
 fi
 
 if [ "$NEED_CATPP" = "0" ] && [ "$NEED_TESTER" = "0" ]; then
@@ -94,7 +97,7 @@ run_split_build() {
     local rc line cms gms lms
     set +e
     if [ -n "$extra" ]; then
-        CATPP_BUILD_TIMING=1 "$tool" "$src" -g AetherC --build --opt -o "$exe" 2>"$ef"
+        CATPP_CC_LEVEL="${CATPP_CC_LEVEL_OPT:--Og}" CATPP_BUILD_TIMING=1 "$tool" "$src" -g AetherC --build --opt -o "$exe" 2>"$ef"
     else
         CATPP_BUILD_TIMING=1 "$tool" "$src" -g AetherC --build -o "$exe" 2>"$ef"
     fi
@@ -104,11 +107,17 @@ run_split_build() {
         cat "$ef" >&2
         exit "$rc"
     fi
-    line="$(grep '^catpp_timing_ms:' "$ef" | tail -n 1 || true)"
+    line=""
+    while IFS= read -r l; do
+        case "$l" in catpp_timing_ms:*) line="$l" ;; esac
+    done < "$ef"
     if [ -n "$line" ]; then
-        cms="$(printf '%s\n' "$line" | sed -n 's/.*catpp=\([0-9]*\).*/\1/p')"
-        gms="$(printf '%s\n' "$line" | sed -n 's/.*gcc=\([0-9]*\).*/\1/p')"
-        lms="$(printf '%s\n' "$line" | sed -n 's/.*link=\([0-9]*\).*/\1/p')"
+        rest="${line#*catpp=}"
+        cms="${rest%% *}"
+        rest="${line#* gcc=}"
+        gms="${rest%% *}"
+        rest="${line#* link=}"
+        lms="${rest%% *}"
         CATPP_MS=$((CATPP_MS + ${cms:-0}))
         GCC_MS=$((GCC_MS + ${gms:-0}))
         LINK_MS=$((LINK_MS + ${lms:-0}))
@@ -127,8 +136,9 @@ if [ "$NEED_TESTER" = "1" ]; then
     run_split_build ./build/catpp.exe tests/tester.xpp build/tester.exe
 fi
 
-printf '%s\n' "$SRC_SIG" > build/catpp.sig
-printf '%s\n' "$TESTER_SIG" > build/tester.sig
+touch build/catpp.stamp
+list_sources > build/src.list
+cp build/src.list build/tester.list
 TOTAL_MS=$(( $(now_ms) - T0 ))
 echo "built build/catpp.exe and build/tester.exe"
 echo "timing_ms: catpp=${CATPP_MS} gcc=${GCC_MS} link=${LINK_MS} total=${TOTAL_MS}"

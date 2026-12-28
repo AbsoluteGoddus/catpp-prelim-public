@@ -3,7 +3,7 @@
 //   ./build/catpp.exe tests/env_pointer_aetherc/env_pointer_aetherc.xpp -g AetherC --run
 
 @static_include: [
-    "../../include/libAether/v0.xpp",
+    "../../include/libAether/TL/String.xpp",
     "../../include/apex.xpp",
     "../../code/v0/shared/text.xpp",
     "../../code/v0/shared/cachehash.xpp",
@@ -33,8 +33,8 @@ void check(bool cond, c8* name) {
     };
 };
 
-bool sv_has(libAether::v0::str::StrView hay, c8* needle) {
-    libAether::v0::str::StrView n = libAether::v0::str::from_cstr(needle);
+bool sv_has(libAether::TL::String::View hay, c8* needle) {
+    libAether::TL::String::View n = libAether::v0::str::from_cstr(needle);
     if n.length == 0 { return true; };
     if n.length > hay.length { return false; };
     for (usize i = 0; i + n.length <= hay.length; i = i + 1) {
@@ -70,7 +70,7 @@ bool denied_ptr(catpp::Environment& env, c8* src, c8* source) {
     catpp::RunResult rr;
     env.run(pr, catpp::args_none(), rr);
     if rr.ok { return false; };
-    libAether::v0::str::StrView text = env.render_diags(rr.diags, pr.prog->sm, false);
+    libAether::TL::String::View text = env.render_diags(rr.diags, pr.prog->sm, false);
     if !sv_has(text, "not allowed in a sandbox") { return false; };
     if !sv_has(text, source) || !sv_has(text, "libAether::Sandbox::Pointer") { return false; };
     if !sv_has(text, "R1024") { return false; };
@@ -119,6 +119,36 @@ i32 main() {
     check(denied_ptr(str_env, "pub i32 main() { c8* s = \"hi\"; return 0; };\n", "string or array as pointer"), "string pointer source denied");
     catpp::Environment arr_env;
     check(denied_ptr(arr_env, "pub i32 main() { let nums = [u32(10), u32(20)]; i32* p = nums; return 0; };\n", "string or array as pointer"), "array pointer source denied");
+
+    // 8b. Sandbox String construction from a string literal is allowed.
+    catpp::Environment str_lit_env;
+    pointer_env(str_lit_env);
+    str_lit_env.allow_extern_c = true;
+    str_lit_env.make_symbol_available<libAether::TL::String>();
+    str_lit_env.make_symbol_available<libAether::TL::String::length>();
+    c8* str_lit_src = "@static_include: [\"include/libAether/TL/String.xpp\"];\npub i32 main() { libAether::TL::String s = libAether::TL::String(\"literal\"); if s.length() != 7 { return 1; }; return 0; };\n";
+    check(run_src(str_lit_env, str_lit_src, 0), "String literal allowed in sandbox");
+
+    // 8c. A real pointer passed to the String constructor is still rejected.
+    catpp::Environment str_ptr_env;
+    pointer_env(str_ptr_env);
+    str_ptr_env.allow_extern_c = true;
+    str_ptr_env.make_symbol_available<libAether::TL::String>();
+    str_ptr_env.make_symbol_available<libAether::TL::String::length>();
+    str_ptr_env.make_symbol_available<libAether::TL::String::cstr>();
+    c8* str_ptr_src = "@static_include: [\"include/libAether/TL/String.xpp\"];\npub i32 main() { libAether::TL::String a = libAether::TL::String(\"literal\"); libAether::TL::String b = libAether::TL::String(a.cstr()); return 0; };\n";
+    check(denied_ptr(str_ptr_env, str_ptr_src, "address-of outside libAether::Sandbox::Pointer"), "String real pointer denied");
+
+    // 8d. The library-handle pointer bypass is narrowed to String internals.
+    // Another libAether handle gets the ordinary pointer diagnostics.
+    catpp::Environment other_handle_env;
+    other_handle_env.allow_pattern("libAether::Extra::Handle");
+    other_handle_env.allow_pattern("libAether::Extra::Handle::clear");
+    other_handle_env.allow_pattern("libAether::Extra::Handle::reset");
+    c8* other_cast_src = "pub module libAether { @static_root: true; pub module Extra { pub class Handle { private: i32* p; public: i32 clear() { i32* q = (i32*)42; return 0; }; }; }; };\npub i32 main() { libAether::Extra::Handle h; return h.clear(); };\n";
+    check(denied_ptr(other_handle_env, other_cast_src, "integer-to-pointer cast"), "other library handle pointer cast denied");
+    c8* other_null_src = "pub module libAether { @static_root: true; pub module Extra { pub class Handle { private: i32* p; public: i32* reset() { return null; }; }; }; };\npub i32 main() { libAether::Extra::Handle h; i32* q = h.reset(); return 0; };\n";
+    check(denied_ptr(other_handle_env, other_null_src, "null"), "other library handle null denied");
 
     // 9. Pointers inside structs are rejected.
     catpp::Environment struct_env;

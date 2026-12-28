@@ -23,6 +23,13 @@
 pub module env_policy_aetherc {
     @static_root: true;
 
+extern("C") {
+    i32 catpp_mkdir_p(c8* dir);
+    i32 catpp_write_file(c8* path, c8* data, u64 len);
+    i32 catpp_make_junction(c8* link, c8* target);
+    i32 catpp_remove_junction(c8* link);
+};
+
 i32 failures = 0;
 
 void check(bool cond, c8* name) {
@@ -32,8 +39,8 @@ void check(bool cond, c8* name) {
     };
 };
 
-bool sv_has(libAether::v0::str::StrView hay, c8* needle) {
-    libAether::v0::str::StrView n = libAether::v0::str::from_cstr(needle);
+bool sv_has(libAether::TL::String::View hay, c8* needle) {
+    libAether::TL::String::View n = libAether::v0::str::from_cstr(needle);
     if n.length == 0 { return true; };
     if n.length > hay.length { return false; };
     for (usize i = 0; i + n.length <= hay.length; i = i + 1) {
@@ -82,10 +89,24 @@ bool denied_src(catpp::Environment& env, c8* src, c8* sym, c8* pattern) {
     catpp::RunResult rr;
     env.run(pr, catpp::args_none(), rr);
     if rr.ok { return false; };
-    libAether::v0::str::StrView text = env.render_diags(rr.diags, pr.prog->sm, false);
+    libAether::TL::String::View text = env.render_diags(rr.diags, pr.prog->sm, false);
     if !sv_has(text, sym) || !sv_has(text, pattern) { return false; };
     if !sv_has(text, "R1020") { return false; };
     return true;
+};
+
+bool cap_denied(catpp::Environment& env, c8* src, c8* code) {
+    catpp::Program p;
+    if !env.load_source(libAether::v0::str::from_cstr(src), "memo.xpp", p) { return false; };
+    catpp::Analysis an;
+    if !env.analyze(p, an) { return false; };
+    catpp::Prepared pr;
+    if !env.run_comptime(an, pr) { return false; };
+    catpp::RunResult rr;
+    env.run(pr, catpp::args_none(), rr);
+    if rr.ok { return false; };
+    libAether::TL::String::View text = env.render_diags(rr.diags, pr.prog->sm, false);
+    return sv_has(text, code);
 };
 
 i32 main() {
@@ -143,11 +164,20 @@ i32 main() {
 
     // 5. File access: default deny, AllowDirectory grants read.
     catpp::Environment files;
-    libAether::v0::str::StrView data;
+    libAether::TL::String::View data;
     check(!files.read_text("tests/env_policy_aetherc/data.txt", data), "default blocks read_text");
     files.make_symbol_available<libAether::Sandbox::AllowDirectory<"./tests/env_policy_aetherc/", _>>();
     check(files.read_text("tests/env_policy_aetherc/data.txt", data), "AllowDirectory grants read_text");
     check(sv_has(data, "hello"), "read grant returns data");
+
+    // 5a. Path rules: `..` chains and junctions cannot escape the root.
+    check(catpp_mkdir_p("build/w15_path_target") == 0, "path target dir");
+    check(catpp_write_file("build/w15_path_target/secret.txt", "secret", 6u64) == 0, "path target file");
+    check(!files.read_text("tests/env_policy_aetherc/../../build/w15_path_target/secret.txt", data), "dotdot chain escape denied");
+    catpp_remove_junction("tests/env_policy_aetherc/w15_junc");
+    check(catpp_make_junction("tests/env_policy_aetherc/w15_junc", "build/w15_path_target") == 0, "junction made");
+    check(!files.read_text("tests/env_policy_aetherc/w15_junc/secret.txt", data), "junction escape denied");
+    catpp_remove_junction("tests/env_policy_aetherc/w15_junc");
 
     // 5b. @static_include and apex_file follow the same capability map.
     c8* minc_src = "@static_include: [\"helper.xpp\"];\npub i32 main() { return i32(helper()); };\n";
@@ -204,6 +234,18 @@ i32 main() {
     noinc.allow_extern_c = true;
     catpp::Program pi2;
     check(noinc.load_source(libAether::v0::str::from_cstr(inc_src), "memo.xpp", pi2), "c_include allowed with flag");
+    c8* link_src = "@c_link: [\"m\"];
+pub i32 main() { return 0; };
+";
+    catpp::Environment nolink;
+    catpp::Program pl;
+    check(!nolink.load_source(libAether::v0::str::from_cstr(link_src), "memo.xpp", pl), "c_link denied by default");
+    catpp::CheckResult cl;
+    nolink.check(pl, cl);
+    check(sv_has(cl.rendered, "@c_link") && sv_has(cl.rendered, "allow_extern_c") && sv_has(cl.rendered, "E3010"), "c_link diag names flag");
+    nolink.allow_extern_c = true;
+    catpp::Program pl2;
+    check(nolink.load_source(libAether::v0::str::from_cstr(link_src), "memo.xpp", pl2), "c_link allowed with flag");
 
     // 6b. Comptime macro expansion cannot emit an extern block without the flag.
     c8* emit_ext_src = "comptime u32 hide() { emit { extern(\"C\") { i32 puts(c8* s); }; }; return 0; };\nhide();\npub i32 main() { return 0; };\n";
@@ -218,6 +260,47 @@ i32 main() {
     catpp::CheckResult cme;
     macro_ext.check(pme, cme);
     check(sv_has(cme.rendered, "extern(\"C\")") && sv_has(cme.rendered, "allow_extern_c") && sv_has(cme.rendered, "E3010"), "macro extern diag names flag");
+
+    // 7a. Callback hardening: a captureless lambda created in unprivileged
+    // code and run by a privileged function does not inherit privilege.
+    c8* cb_src = "@static_include: [\"include/libAether/async/Thread.xpp\"];\nu32 secret(u32 x) { return x + 1u32; };\ni32 gate(libAether::async::Thread<void(u32)> t) { t.wait(); return 0; };\npub i32 main() { let t = libAether::async::thread_create<void, u32>((u32 x) => { secret(x); }, 1u32); t.launch(); return gate(t); };\n";
+    catpp::Environment cbenv;
+    cbenv.allow_extern_c = true;
+    cbenv.make_symbol_available<libAether::Sandbox::AllowDirectory<"./include/", _>>();
+    cbenv.make_symbol_available<libAether::async::thread_create>();
+    cbenv.make_symbol_available<libAether::async::Thread>();
+    cbenv.make_symbol_available<memo::gate>();
+    check(denied_src(cbenv, cb_src, "memo::secret", "make_symbol_available<memo::secret>()"), "callback does not inherit privilege");
+    c8* cb_ok_src = "u32 secret(u32 x) { return x + 1u32; };\nu32 gate() { let f = (u32 x) => { return secret(x); }; return f(4u32); };\npub i32 main() { return i32(gate()); };\n";
+    catpp::Environment cbok;
+    cbok.make_symbol_available<memo::gate>();
+    check(run_src(cbok, cb_ok_src, 5), "privileged local lambda still reaches callee");
+
+    // 7b. Thread step limit: a spawned thread gets its own step budget and
+    // cannot dodge max_steps.
+    c8* tstep_src = "@static_include: [\"include/libAether/async/Thread.xpp\"];\nvoid spin() { while true { } };\npub i32 main() { let t = libAether::async::thread_create<void>(&spin); t.launch(); t.wait(); return 0; };\n";
+    catpp::Environment tlim;
+    tlim.allow_extern_c = true;
+    tlim.limits.max_steps = 2000u64;
+    tlim.make_symbol_available<libAether::Sandbox::AllowDirectory<"./include/", _>>();
+    tlim.make_symbol_available<libAether::async::thread_create>();
+    tlim.make_symbol_available<libAether::async::Thread>();
+    tlim.make_symbol_available<memo::spin>();
+    catpp::Program pt;
+    let tload = tlim.load_source(libAether::v0::str::from_cstr(tstep_src), "memo.xpp", pt);
+    if !tload {
+        catpp::CheckResult ctl;
+        tlim.check(pt, ctl);
+        check(false, "thread step source loads");
+    } else {
+        catpp::Analysis at;
+        tlim.analyze(pt, at);
+        catpp::Prepared prt;
+        tlim.run_comptime(at, prt);
+        catpp::RunResult rrt;
+        tlim.run(prt, catpp::args_none(), rrt);
+        check(!rrt.ok && sv_has(tlim.render_diags(rrt.diags, prt.prog->sm, false), "step limit"), "thread hits step limit");
+    };
 
     // 7. Sessions follow the same capability map.
     c8* s_src = "u32 two() { return 2; };\nu32 one() { return two() + 1; };\n";
@@ -237,6 +320,54 @@ i32 main() {
     senv.eval(sess, "two()", ev);
     check(!ev.ok, "session denies ungranted symbol");
     check(sv_has(ev.message, "memo::two") || sv_has(ev.message, "make_symbol_available"), "session deny message");
+
+    // 8. Wave 14: stdio/argv/env/cwd declared capabilities and child subsets.
+    c8* stdio_src = "extern(\"C\") { i32 puts(c8* s); };\npub i32 main() { puts(\"x\"); return 0; };\n";
+    catpp::Environment nostdio;
+    nostdio.allow_extern_c = true;
+    check(cap_denied(nostdio, stdio_src, "R1025"), "stdio needs AllowStdio");
+    catpp::Environment okstdio;
+    okstdio.allow_extern_c = true;
+    okstdio.make_symbol_available<libAether::Sandbox::AllowStdio>();
+    check(run_src(okstdio, stdio_src, 0), "AllowStdio allows puts");
+
+    c8* argv_src = "pub i32 main(str[] args) { return 0; };\n";
+    catpp::Environment noargv;
+    check(cap_denied(noargv, argv_src, "R1026"), "argv needs AllowArgv");
+    catpp::Environment okargv;
+    okargv.make_symbol_available<libAether::Sandbox::AllowArgv>();
+    check(run_src(okargv, argv_src, 0), "AllowArgv allows main args");
+
+    c8* env_src = "extern(\"C\") { void getenv(); };\npub i32 main() { getenv(); return 0; };\n";
+    catpp::Environment noenv;
+    noenv.allow_extern_c = true;
+    check(cap_denied(noenv, env_src, "R1027"), "env needs AllowEnv");
+    catpp::Environment okenv;
+    okenv.allow_extern_c = true;
+    okenv.make_symbol_available<libAether::Sandbox::AllowEnv>();
+    check(run_src(okenv, env_src, 0), "AllowEnv allows getenv");
+
+    c8* cwd_src = "extern(\"C\") { void getcwd(); };\npub i32 main() { getcwd(); return 0; };\n";
+    catpp::Environment nocwd;
+    nocwd.allow_extern_c = true;
+    check(cap_denied(nocwd, cwd_src, "R1028"), "cwd needs AllowCwd");
+    catpp::Environment okcwd;
+    okcwd.allow_extern_c = true;
+    okcwd.make_symbol_available<libAether::Sandbox::AllowCwd>();
+    check(run_src(okcwd, cwd_src, 0), "AllowCwd allows getcwd");
+
+    // Child environment inherits parent capabilities and can only remove them.
+    catpp::Environment parent;
+    parent.make_symbol_available<memo::one>();
+    catpp::Environment kid = parent.child();
+    check(run_src(kid, reach_src, 3), "child inherits parent capability");
+    catpp::Environment empty;
+    catpp::Environment kid3 = empty.child();
+    kid3.make_symbol_available<memo::one>();
+    check(!run_src(kid3, reach_src, 3), "child cannot add capabilities");
+    catpp::Environment kid2 = parent.child();
+    check(kid2.remove_pattern("memo::one"), "child removes a capability");
+    check(cap_denied(kid2, reach_src, "R1020"), "removed capability is denied");
 
     if failures == 0 {
         libAether::v0::print::print("env_policy_aetherc: ok\n");

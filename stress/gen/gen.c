@@ -207,8 +207,8 @@ static void emit_helpers(FILE *f, uint64_t seed, int *chosen, int n,
                 fprintf(f, "    if ai1 < ar1.length { ok = ok && (ar1[ai1] == %du32); } else { ok = false; };\n", u2);
                 break;
             case F_STRING:
-                fprintf(f, "    libAether::v0::str::StrView sv2 = libAether::v0::str::from_cstr(\"abcdefgh\");\n");
-                fprintf(f, "    libAether::v0::str::StrView sl2 = libAether::v0::str::slice(sv2, %dusize, %dusize);\n", start2, stop2);
+                fprintf(f, "    libAether::TL::String::View sv2 = libAether::v0::str::from_cstr(\"abcdefgh\");\n");
+                fprintf(f, "    libAether::TL::String::View sl2 = libAether::v0::str::slice(sv2, %dusize, %dusize);\n", start2, stop2);
                 fprintf(f, "    ok = ok && (sl2.length == %dusize);\n", stop2 - start2);
                 fprintf(f, "    if sl2.length > 0usize { ok = ok && (sl2.data[0] == '%c'); };\n", str2[start2]);
                 break;
@@ -311,7 +311,7 @@ static void emit_helpers(FILE *f, uint64_t seed, int *chosen, int n,
                 fprintf(f, "    ok = ok && hb23.open(\"div\");\n");
                 fprintf(f, "    ok = ok && hb23.text(\"x\");\n");
                 fprintf(f, "    ok = ok && hb23.close(\"div\");\n");
-                fprintf(f, "    libAether::String hp23 = hb23.build();\n");
+                fprintf(f, "    libAether::TL::String hp23 = hb23.build();\n");
                 fprintf(f, "    ok = ok && hp23.equals_cstr(\"a &lt; b &amp; c<div>x</div>\");\n");
                 fprintf(f, "    hp23.destroy();\n");
                 fprintf(f, "    hb23.destroy();\n");

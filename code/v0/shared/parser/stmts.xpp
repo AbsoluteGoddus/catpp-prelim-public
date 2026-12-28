@@ -14,11 +14,11 @@ u32 parse_using(Parser& p) {
         return p.mk_node(ast::NodeKind::Using, p.span_between(start, p.pos), t.text, empty_sv());
     };
     usize ps = p.pos;
-    libAether::v0::str::StrView path = parse_path_text(p);
+    libAether::TL::String::View path = parse_path_text(p);
     if path.length == 0 {
         p.err_expected(2006, "a name after `using`", "write `using path::to::item;` or `using this;
         `");
-        libAether::v0::str::StrView msg = p.text_between(start, p.pos);
+        libAether::TL::String::View msg = p.text_between(start, p.pos);
         p.skip_to_semi();
         return p.mk_node(ast::NodeKind::Using, p.span_between(start, p.pos), msg, empty_sv());
     };
@@ -35,7 +35,7 @@ u32 parse_let(Parser& p) {
         p.err_expected(2006, "a variable name", "write `let name = value;`");
         return p.error_recover("bad let", start);
     };
-    libAether::v0::str::StrView name = p.cur().text;
+    libAether::TL::String::View name = p.cur().text;
     p.adv();
     u32 node = p.mk_node(ast::NodeKind::Let, p.span_between(start, p.pos), name, empty_sv());
     if p.kind() == token::TokenKind::Assign {
@@ -55,12 +55,12 @@ u32 parse_let(Parser& p) {
 u32 parse_local_decl(Parser& p) {
     usize start = p.pos;
     usize te = scan_type(p);
-    libAether::v0::str::StrView vtype = p.text_between(start, p.pos);
+    libAether::TL::String::View vtype = p.text_between(start, p.pos);
     if te == start || p.kind() != token::TokenKind::Ident {
         p.err_expected(2006, "a declaration", "write `Type name = value;`");
         return p.error_recover("bad local declaration", start);
     };
-    libAether::v0::str::StrView name = p.cur().text;
+    libAether::TL::String::View name = p.cur().text;
     p.adv();
     u32 node = p.mk_node(ast::NodeKind::Let, p.span_between(start, p.pos), name, vtype);
     if p.kind() == token::TokenKind::Assign {
@@ -77,7 +77,7 @@ u32 parse_local_decl(Parser& p) {
                 if p.kind() == token::TokenKind::Dot {
                     p.adv();
                     if p.kind() == token::TokenKind::Ident {
-                        libAether::v0::str::StrView fname = p.cur().text;
+                        libAether::TL::String::View fname = p.cur().text;
                         usize fs = p.pos;
                         p.adv();
                         let fi = p.mk_node(ast::NodeKind::FieldInit, p.span_between(fs, p.pos), fname, empty_sv());
@@ -170,7 +170,7 @@ u32 parse_lax_proof_block(Parser& p) {
     usize start = p.pos;
     p.adv(); // lax
     p.adv(); // proof
-    libAether::v0::str::StrView reason = empty_sv();
+    libAether::TL::String::View reason = empty_sv();
     if p.kind() == token::TokenKind::LParen {
         usize rs = p.pos + 1;
         p.skip_parens();
@@ -201,12 +201,12 @@ bool at_contract_start(Parser& p) {
     return false;
 };
 
-// `§id: { start: { ... }; end: { ... }; };` or `@id: ...` in @ mode.
+// `§id: { start: { ... }; };` or `@id: ...` in @ mode. One timing block per clause.
 u32 parse_contract(Parser& p) {
     usize start = p.pos;
     bool at_mode = p.kind() == token::TokenKind::At;
     p.adv(); // sigil
-    libAether::v0::str::StrView id = empty_sv();
+    libAether::TL::String::View id = empty_sv();
     if p.kind() == token::TokenKind::Int || p.kind() == token::TokenKind::Float || p.kind() == token::TokenKind::Ident {
         id = p.cur().text;
         p.adv();
@@ -220,12 +220,12 @@ u32 parse_contract(Parser& p) {
     db.init();
     if at_mode { db.str(*p.arena, "@"); } else { db.str(*p.arena, "§"); };
     db.view_add(*p.arena, id);
-    libAether::v0::str::StrView cid = db.view();
+    libAether::TL::String::View cid = db.view();
     if !p.eat(token::TokenKind::Colon) {
         p.err_expected(2006, "`:`", "write `§1: { ... };`");
     };
     if p.kind() != token::TokenKind::LBrace {
-        p.err_expected(2006, "`{`", "write `§1: { start: { ... }; end: { ... }; };`");
+        p.err_expected(2006, "`{`", "write `§1: { start: { ... }; };`");
         p.skip_to_semi();
         u32 e = p.error_node("bad contract");
         return p.finish_from(e, start);
@@ -233,15 +233,19 @@ u32 parse_contract(Parser& p) {
     p.adv(); // {
     u32 cn = p.mk_node(ast::NodeKind::Contract, p.span_between(start, p.pos), cid, empty_sv());
     p.unit->set_safe(cn);
-    let have_part = false;
+    let part_count = 0u32;
+    let saw_invariant = false;
     while !p.is_eof() && p.kind() != token::TokenKind::RBrace {
         usize before = p.pos;
-        if (p.at_kw("start") || p.at_kw("end")) && p.kind_at(1) == token::TokenKind::Colon {
-            libAether::v0::str::StrView label = p.cur().text;
+        if (p.at_kw("start") || p.at_kw("end") || p.at_kw("err")) && p.kind_at(1) == token::TokenKind::Colon {
+            libAether::TL::String::View label = p.cur().text;
+            if part_count > 0u32 {
+                p.err_msg(4041, "a contract clause holds one timing block", "split the checks into separate clauses, e.g. §1: { start: { ... }; }; §1.1: { end: { ... }; };");
+            };
             p.adv();
             p.adv(); // :
             if p.kind() != token::TokenKind::LBrace {
-                p.err_expected(2006, "`{`", "write `start: { ... };` or `end: { ... };`");
+                p.err_expected(2006, "`{`", "write `start: { ... };`, `end: { ... };` or `err: { ... };`");
                 while !p.is_eof() && p.kind() != token::TokenKind::Semi && p.kind() != token::TokenKind::RBrace { p.adv(); };
                 if p.kind() == token::TokenKind::Semi { p.adv(); };
             } else {
@@ -251,10 +255,29 @@ u32 parse_contract(Parser& p) {
                 if bn != null { bn->text = label; };
                 p.add_child(cn, blk);
                 p.eat(token::TokenKind::Semi);
-                have_part = true;
+                part_count = part_count + 1u32;
             };
+        } else if p.at_kw("invariant") && p.kind_at(1) == token::TokenKind::Colon {
+            p.err_msg(4036, "loop invariants are not supported; use `max N` as the loop bound and contracts for pre/post conditions", "replace `invariant:` with `max N` after the loop condition; use `start`/`end` clauses for pre/post conditions");
+            saw_invariant = true;
+            p.adv();
+            p.adv(); // :
+            i32 inv_depth = 0;
+            while !p.is_eof() {
+                if p.kind() == token::TokenKind::LBrace { inv_depth = inv_depth + 1; p.adv(); continue; };
+                if p.kind() == token::TokenKind::RBrace {
+                    if inv_depth == 0 { break; };
+                    inv_depth = inv_depth - 1;
+                    p.adv();
+                    if inv_depth == 0 { break; };
+                    continue;
+                };
+                if p.kind() == token::TokenKind::Semi && inv_depth == 0 { break; };
+                p.adv();
+            };
+            if p.kind() == token::TokenKind::Semi { p.adv(); };
         } else {
-            p.err_expected(2006, "`start:` or `end:`", "a clause holds a `start: { ... };` block, an `end: { ... };` block, or both");
+            p.err_expected(2006, "`start:`, `end:` or `err:`", "a clause holds one timing block: `start: { ... };`, `end: { ... };` or `err: { ... };`");
             while !p.is_eof() && p.kind() != token::TokenKind::Semi && p.kind() != token::TokenKind::RBrace { p.adv(); };
             if p.kind() == token::TokenKind::Semi { p.adv(); };
         };
@@ -262,8 +285,8 @@ u32 parse_contract(Parser& p) {
     };
     if p.kind() == token::TokenKind::RBrace { p.adv(); }
     else { p.err_expected(2004, "`}`", "close the clause with `}`"); };
-    if !have_part {
-        p.err_msg(2006, "a clause needs a `start` or `end` block", "write `start: { ... };`, `end: { ... };`, or both");
+    if part_count == 0u32 && !saw_invariant {
+        p.err_msg(2006, "a clause needs a `start`, `end` or `err` block", "write `start: { ... };`, `end: { ... };` or `err: { ... };`");
     };
     if !p.eat(token::TokenKind::Semi) {
         p.err_expected(2003, "`;`", "add `;` after the clause");
@@ -271,13 +294,13 @@ u32 parse_contract(Parser& p) {
     return p.finish_from(cn, start);
 };
 
-// `#demote("id", level, "reason")` before a `lax proof` block. Only
-// `xpp-lax-proof` demoted to debug/off for one block is handled here.
-u32 parse_demote_stmt(Parser& p) {
-    p.adv(); // #demote
-    libAether::v0::str::StrView id = empty_sv();
-    libAether::v0::str::StrView reason = empty_sv();
-    let suppress = false;
+// `#demote("id", level, "reason")` or `#promote(...)` before the next
+// statement or item. Levels: 1 debug, 2 off, 3 warning, 4 error.
+u32 parse_diag_directive(Parser& p, bool promote, bool item) {
+    p.adv(); // #demote / #promote
+    libAether::TL::String::View id = empty_sv();
+    libAether::TL::String::View reason = empty_sv();
+    let level = u8(0);
     let have_reason = false;
     if p.kind() == token::TokenKind::LParen {
         p.adv();
@@ -290,9 +313,43 @@ u32 parse_demote_stmt(Parser& p) {
             id = p.text_between(s0, p.pos);
         };
         if p.kind() == token::TokenKind::Comma { p.adv(); };
+        let have_level = false;
+        let bad_level = false;
+        libAether::TL::String::View level_name = empty_sv();
+        source::Span level_sp = p.cur().span;
+        bool level_bad_tok = false;
         while !p.is_eof() && p.kind() != token::TokenKind::Comma && p.kind() != token::TokenKind::RParen {
-            if p.kind() == token::TokenKind::Ident && (text::sv_eq_cstr(p.cur().text, "debug") || text::sv_eq_cstr(p.cur().text, "off")) { suppress = true; };
+            if p.kind() == token::TokenKind::Ident {
+                level_name = p.cur().text;
+                level_sp = p.cur().span;
+                have_level = true;
+                level_bad_tok = false;
+            } else if p.kind() != token::TokenKind::ColonColon {
+                level_bad_tok = true;
+            };
             p.adv();
+        };
+        if have_level {
+            libAether::TL::String::View lt = level_name;
+            if text::sv_eq_cstr(lt, "debug") { level = 1u8; }
+            else if text::sv_eq_cstr(lt, "off") { level = 2u8; }
+            else if text::sv_eq_cstr(lt, "note") { level = 1u8; }
+            else if text::sv_eq_cstr(lt, "warning") { level = 3u8; }
+            else if text::sv_eq_cstr(lt, "warn") { level = 3u8; }
+            else if text::sv_eq_cstr(lt, "error") { level = 4u8; }
+            else { bad_level = true; };
+        } else {
+            level_name = empty_sv();
+            bad_level = true;
+        };
+        if level_bad_tok && !bad_level { bad_level = true; };
+        if bad_level {
+            text::TextBuf lb;
+            lb.init();
+            lb.str(*p.arena, "unknown diagnostic level");
+            if level_name.length > 0 { lb.str(*p.arena, " `"); lb.view_add(*p.arena, level_name); lb.putc(*p.arena, '`'); }
+            else { lb.str(*p.arena, " (missing name)"); };
+            p.diags->error(*p.arena, 4039, level_sp, lb.view(), libAether::v0::str::from_cstr("use one of: `debug`, `note`, `off`, `warning`, `warn`, `error` (bare or as `xpp::Level::<name>`)"));
         };
         if p.kind() == token::TokenKind::Comma { p.adv(); };
         if p.kind() == token::TokenKind::String {
@@ -308,20 +365,32 @@ u32 parse_demote_stmt(Parser& p) {
         while !p.is_eof() && p.kind() != token::TokenKind::RParen { p.adv(); };
         if p.kind() == token::TokenKind::RParen { p.adv(); };
     } else {
-        p.err_expected(2006, "`(`", "write `#demote(\"id\", level, \"reason\")`");
+        if promote { p.err_expected(2006, "`(`", "write `#promote(\"id\", level, \"reason\")`"); }
+        else { p.err_expected(2006, "`(`", "write `#demote(\"id\", level, \"reason\")`"); };
     };
     if p.kind() == token::TokenKind::Semi { p.adv(); };
-    u32 next = parse_stmt(p);
+    u32 next = 0;
+    if item { next = parse_item(p); }
+    else { next = parse_stmt(p); };
     if next != 0 {
+        p.unit->add_diag_mod(*p.arena, next, id, reason, level, promote);
         ast::AstNode* nn = p.unit->get(next);
         if nn != null && nn->kind == ast::NodeKind::Block && nn->flags.is_proof {
-            if text::sv_eq_cstr(id, "xpp-lax-proof") && suppress {
+            if text::sv_eq_cstr(id, "xpp-lax-proof") && !promote && (level == 1u8 || level == 2u8) {
                 if have_reason { nn->flags.lax_demoted = true; }
                 else { nn->flags.lax_demote_no_reason = true; };
             };
         };
     };
     return next;
+};
+
+u32 parse_demote_stmt(Parser& p) {
+    return parse_diag_directive(p, false, false);
+};
+
+u32 parse_promote_stmt(Parser& p) {
+    return parse_diag_directive(p, true, false);
 };
 
 u32 parse_safe_block(Parser& p) {
@@ -336,6 +405,71 @@ u32 parse_safe_block(Parser& p) {
 u32 parse_if(Parser& p) {
     usize start = p.pos;
     p.adv(); // if
+    if p.at_kw("comptime") && p.kind_at(1) == token::TokenKind::LParen {
+        p.adv(); // comptime
+        p.adv(); // (
+        libAether::TL::String::View tparam = empty_sv();
+        if p.kind() == token::TokenKind::Ident {
+            tparam = p.cur().text;
+            p.adv();
+        } else {
+            p.err_expected(2006, "a type parameter name", "write `if comptime (T: Trait)`");
+        };
+        if p.kind() == token::TokenKind::Colon { p.adv(); }
+        else { p.err_expected(2006, "`:`", "write `if comptime (T: Trait)`"); };
+        usize bs = p.pos;
+        i32 depth = 0;
+        while !p.is_eof() {
+            token::TokenKind k = p.kind();
+            if k == token::TokenKind::LParen { depth = depth + 1; p.adv(); continue; };
+            if k == token::TokenKind::RParen {
+                if depth == 0 { break; };
+                depth = depth - 1;
+                p.adv();
+                continue;
+            };
+            if k == token::TokenKind::Semi || k == token::TokenKind::LBrace || k == token::TokenKind::RBrace { break; };
+            p.adv();
+        };
+        libAether::TL::String::View tbound = empty_sv();
+        if p.pos > bs { tbound = p.text_between(bs, p.pos); };
+        if p.kind() == token::TokenKind::RParen { p.adv(); }
+        else { p.err_expected(2006, "` )`", "close `if comptime (T: Trait)`"); };
+        libAether::TL::String::View marker = empty_sv();
+        text::TextBuf mb;
+        mb.init();
+        mb.str(*p.arena, "comptime_bound:");
+        mb.view_add(*p.arena, tparam);
+        marker = mb.view();
+        u32 node = p.mk_node(ast::NodeKind::If, p.span_between(start, p.pos), marker, tbound);
+        source::Span csp = p.span_between(start, p.pos);
+        u32 cond = p.mk_node(ast::NodeKind::BoolLit, csp, libAether::v0::str::from_cstr("true"), empty_sv());
+        p.set_payload(cond, 1);
+        p.add_child(node, cond);
+        if p.kind() == token::TokenKind::LBrace {
+            u32 then_b = parse_block(p);
+            p.add_child(node, then_b);
+        } else {
+            u32 then_s = parse_stmt(p);
+            p.add_child(node, then_s);
+        };
+        if p.at_kw("else") {
+            p.adv();
+            if p.at_kw("if") {
+                u32 elif = parse_if(p);
+                p.add_child(node, elif);
+            } else if p.kind() == token::TokenKind::LBrace {
+                u32 else_b = parse_block(p);
+                p.add_child(node, else_b);
+            } else {
+                u32 else_s = parse_stmt(p);
+                p.add_child(node, else_s);
+            };
+            return p.finish_from(node, start);
+        };
+        p.eat(token::TokenKind::Semi);
+        return p.finish_from(node, start);
+    };
     u32 node = p.mk_node(ast::NodeKind::If, p.span_between(start, p.pos), empty_sv(), empty_sv());
     u32 cond = parse_expr(p);
     p.add_child(node, cond);
@@ -434,7 +568,7 @@ u32 parse_foreach(Parser& p) {
         p.skip_to_semi();
         return e;
     };
-    libAether::v0::str::StrView vname = p.cur().text;
+    libAether::TL::String::View vname = p.cur().text;
     p.adv();
     u32 node = p.mk_node(ast::NodeKind::For, p.span_between(start, p.pos), vname, empty_sv());
     p.set_payload(node, u64(8));
@@ -575,7 +709,7 @@ u32 parse_switch(Parser& p) {
             if p.pos == before { p.adv(); };
             continue;
         };
-        libAether::v0::str::StrView label = p.text_between(ls, p.pos);
+        libAether::TL::String::View label = p.text_between(ls, p.pos);
         p.adv(); // :
         u32 csn = p.mk_node(ast::NodeKind::Case, p.span_between(ls, p.pos), label, empty_sv());
         u32 body = parse_case_block(p);
@@ -625,9 +759,9 @@ u32 parse_emit_scope(Parser& p, bool is_expr) {
     } else {
         p.err_expected(2004, "`}`", "close the emit scope with `}`");
     };
-    libAether::v0::str::StrView raw = empty_sv();
+    libAether::TL::String::View raw = empty_sv();
     if p.sm != null && closed {
-        libAether::v0::str::StrView src = p.sm->text(p.file);
+        libAether::TL::String::View src = p.sm->text(p.file);
         let ce = usize(content_start);
         let re = usize(rbrace.span.start);
         if re >= ce && re <= usize(src.length) { raw = source::sm_slice(src, content_start, rbrace.span.start); };
@@ -646,13 +780,61 @@ u32 parse_emit_stmt(Parser& p) {
     return parse_emit_scope(p, false);
 };
 
+// `suspend [§1, §2] { ... }` pauses the listed type invariants for the block.
+u32 parse_suspend(Parser& p) {
+    usize start = p.pos;
+    p.adv(); // suspend
+    if p.kind() != token::TokenKind::LBracket {
+        p.err_expected(2006, "`[`", "write `suspend [§1] { ... };`");
+    };
+    p.adv(); // [
+    text::TextBuf db;
+    db.init();
+    let first = true;
+    while !p.is_eof() && p.kind() != token::TokenKind::RBracket {
+        if p.pos > 0 && !first { db.str(*p.arena, ","); };
+        let at_mode = p.kind() == token::TokenKind::At;
+        if p.kind() == token::TokenKind::Section || at_mode {
+            if at_mode { db.str(*p.arena, "@"); } else { db.str(*p.arena, "§"); };
+            p.adv();
+            if p.kind() == token::TokenKind::Int || p.kind() == token::TokenKind::Float || p.kind() == token::TokenKind::Ident {
+                db.view_add(*p.arena, p.cur().text);
+                p.adv();
+                first = false;
+            } else {
+                p.err_expected(2006, "a clause ID", "write `suspend [§1] { ... };`");
+            };
+        } else {
+            p.err_expected(2006, "a clause ID starting with `§`", "write `suspend [§1] { ... };`");
+            p.adv();
+        };
+        if p.kind() == token::TokenKind::Comma { p.adv(); }
+        else if p.kind() != token::TokenKind::RBracket { break; };
+    };
+    if !p.eat(token::TokenKind::RBracket) {
+        p.err_expected(2006, "`]`", "close the suspend clause list with `]`");
+    };
+    if p.kind() != token::TokenKind::LBrace {
+        p.err_expected(2006, "`{`", "write `suspend [§1] { ... };`");
+        u32 e = p.error_node("bad suspend");
+        return p.finish_from(e, start);
+    };
+    u32 body = parse_block(p);
+    u32 node = p.mk_node(ast::NodeKind::Suspend, p.span_between(start, p.pos), db.view(), empty_sv());
+    p.add_child(node, body);
+    p.eat(token::TokenKind::Semi);
+    return p.finish_from(node, start);
+};
+
 u32 parse_stmt(Parser& p) {
     if p.is_eof() || p.is_rbrace() { return 0; };
     if p.kind() == token::TokenKind::Semi { p.adv(); return 0; };
     if p.kind() == token::TokenKind::HashIdent && text::sv_eq_cstr(p.cur().text, "#demote") { return parse_demote_stmt(p); };
+    if p.kind() == token::TokenKind::HashIdent && text::sv_eq_cstr(p.cur().text, "#promote") { return parse_promote_stmt(p); };
     if at_contract_start(p) { return parse_contract(p); };
     if p.kind() == token::TokenKind::At { return parse_attribute(p); };
     if p.kind() == token::TokenKind::LBrace { return parse_block(p); };
+    if p.at_kw("suspend") && p.kind_at(1) == token::TokenKind::LBracket { return parse_suspend(p); };
     if p.at_kw("safe") && p.kind_at(1) == token::TokenKind::LBrace { return parse_safe_block(p); };
     if p.at_kw("lax") && p.kw_at(1, "proof") { return parse_lax_proof_block(p); };
     if p.at_kw("emit") && p.kind_at(1) == token::TokenKind::LBrace { return parse_emit_stmt(p); };
@@ -678,11 +860,37 @@ u32 parse_stmt(Parser& p) {
     };
     if p.at_kw("break") {
         p.adv();
-        if p.kind() == token::TokenKind::LParen { p.skip_parens(); };
+        let count = u64(1);
+        if p.kind() == token::TokenKind::LParen {
+            p.adv();
+            token::Token t = p.cur();
+            let digits = usize(0);
+            let val = u64(0);
+            if t.kind == token::TokenKind::Int {
+                while digits < t.text.length {
+                    u8 c = u8(t.text.data[digits]);
+                    if c < 48 || c > 57 { break; };
+                    val = val * 10 + u64(c - 48);
+                    digits = digits + 1;
+                };
+            };
+            if t.kind != token::TokenKind::Int || digits == 0 || digits != t.text.length || val == 0 {
+                p.err_expected(2006, "a loop count", "write `break(n)` with a positive integer");
+            } else {
+                count = val;
+            };
+            if p.kind() == token::TokenKind::Int { p.adv(); };
+            while p.kind() != token::TokenKind::RParen && !p.is_eof() { p.adv(); };
+            if !p.eat(token::TokenKind::RParen) {
+                p.err_expected(2006, "`)`", "close `break(n)`");
+            };
+        };
         if !p.eat(token::TokenKind::Semi) {
             p.err_expected(2003, "`;`", "add `;` after `break`");
         };
-        return p.mk_node(ast::NodeKind::Break, p.span_between(start, p.pos), empty_sv(), empty_sv());
+        u32 br = p.mk_node(ast::NodeKind::Break, p.span_between(start, p.pos), empty_sv(), empty_sv());
+        p.set_payload(br, count);
+        return br;
     };
     if p.at_kw("continue") {
         p.adv();
@@ -693,7 +901,7 @@ u32 parse_stmt(Parser& p) {
     };
     if p.at_kw("goto") {
         p.adv();
-        libAether::v0::str::StrView name = empty_sv();
+        libAether::TL::String::View name = empty_sv();
         if p.kind() == token::TokenKind::Ident || p.kind() == token::TokenKind::Int {
             name = p.cur().text;
             p.adv();
@@ -710,29 +918,36 @@ u32 parse_stmt(Parser& p) {
     // tolerant comptime/lax prefixes on local decls; `comptime` marks the
     // local declaration (flag 2) so the comptime pass folds it.
     let local_ct = false;
+    let local_layer = u32(0);
     if p.at_kw("comptime") || p.at_kw("lax") {
         while p.at_kw("comptime") || p.at_kw("lax") {
             if p.at_kw("comptime") {
                 p.adv();
                 local_ct = true;
-                if p.kind() == token::TokenKind::LParen { p.skip_parens(); };
+                local_layer = parse_ct_layer(p);
             } else { p.adv(); };
         };
     };
     if p.at_kw("let") {
         u32 lv = parse_let(p);
-        if local_ct && lv != 0 { p.unit->set_comptime(lv); };
+        if local_ct && lv != 0 {
+            p.unit->set_comptime(lv);
+            p.unit->set_layer(lv, local_layer);
+        };
         return lv;
     };
     // label `name:` (not `default:`)
     if p.kind() == token::TokenKind::Ident && p.kind_at(1) == token::TokenKind::Colon && !p.at_kw("default") {
-        libAether::v0::str::StrView name = p.cur().text;
+        libAether::TL::String::View name = p.cur().text;
         p.adv(); p.adv();
         return p.mk_node(ast::NodeKind::Label, p.span_between(start, p.pos), name, empty_sv());
     };
     if looks_like_decl(p) {
         u32 dv = parse_local_decl(p);
-        if local_ct && dv != 0 { p.unit->set_comptime(dv); };
+        if local_ct && dv != 0 {
+            p.unit->set_comptime(dv);
+            p.unit->set_layer(dv, local_layer);
+        };
         return dv;
     };
     // expression statement

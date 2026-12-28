@@ -6,8 +6,9 @@
 // an `error` node where useful, and recovers at `;`, `}` or the end of a
 // balanced brace group. Every loop checks that it advanced.
 //
-// Not part of v0 and rejected cleanly (E2006): `class`, `enum class`,
-// `foreach`. Tolerated without a node of their own: `pub`, `comptime`/`lax`
+// `class` parses as a struct and `enum class` as an enum struct. A range
+// `foreach name in lower..upper` is lowered to a For node with payload bit 8.
+// Tolerated without a node of their own: `pub`, `comptime`/`lax`
 // prefixes, access labels `public:`/`private:` inside structs.
 
 // Catpp v0 parser split: core.
@@ -26,10 +27,10 @@ struct PatCache {
     u64 entry_scan;
 };
 
-libAether::v0::str::StrView empty_sv() {
-    return libAether::v0::str::StrView { .data = "", .length = 0 };
+libAether::TL::String::View empty_sv() {
+    return libAether::TL::String::View { .data = "", .length = 0 };
 };
-libAether::v0::str::StrView pat_pattern_source() {
+libAether::TL::String::View pat_pattern_source() {
     return libAether::v0::str::from_cstr("<$p_lb>: '[' (<$p_lb> | ~'[' && ~']')* ']';\n<$p_lp>: '(' (<$p_lp> | ~'(' && ~')')* ')';\n<$p_id>: <&is_identifier()>;\n<$p_path>: <$p_id> ('::' <$p_id>)*;\n<@arrow>: <$p_lb> <$p_lp> '=>';\n<@fat>: <$p_lp> '=>';\n<@scan>: <$p_path> <$p_lp> ';';");
 };
 pub class Parser {
@@ -42,7 +43,7 @@ pub class Parser {
     usize pos;
     u32 file;
     PatCache* pats;
-    libAether::v0::str::StrView* trait_names;
+    libAether::TL::String::View* trait_names;
     usize trait_len;
     bool use_at_contracts;
     u32 block_depth;
@@ -62,7 +63,7 @@ pub class Parser {
             return e;
         };
 
-    u32 add_node(u32 parent, ast::NodeKind k, source::Span sp, libAether::v0::str::StrView text, libAether::v0::str::StrView text2) {
+    u32 add_node(u32 parent, ast::NodeKind k, source::Span sp, libAether::TL::String::View text, libAether::TL::String::View text2) {
             using this;
             u32 id = this.mk_node(k, sp, text, text2);
             this.add_child(parent, id);
@@ -209,7 +210,7 @@ pub class Parser {
         return source::span_make(file, first.start, last.end);
     };
 
-    libAether::v0::str::StrView text_between(usize start_tok, usize end_tok) {
+    libAether::TL::String::View text_between(usize start_tok, usize end_tok) {
             using this;
         usize n = tokens->len;
         if n == 0 { return libAether::v0::str::from_cstr(""); };
@@ -224,7 +225,7 @@ pub class Parser {
         return source::sm_slice(_r223.text(file), a, b);
     };
 
-    void err_here(u32 code, libAether::v0::str::StrView msg, libAether::v0::str::StrView help) {
+    void err_here(u32 code, libAether::TL::String::View msg, libAether::TL::String::View help) {
             using this;
         diag::DiagList& _d228 = *diags;
         _d228.error(*arena, code, this.cur().span, msg, help);
@@ -309,7 +310,7 @@ pub class Parser {
         };
     };
 
-    u32 mk_node(ast::NodeKind k, source::Span sp, libAether::v0::str::StrView text, libAether::v0::str::StrView text2) {
+    u32 mk_node(ast::NodeKind k, source::Span sp, libAether::TL::String::View text, libAether::TL::String::View text2) {
             using this;
         ast::AstUnit& _r312 = *unit;
         return _r312.new_node(*arena, k, sp, text, text2);
@@ -435,7 +436,7 @@ pub class Parser {
         file = file_id;
         pos = 0;
         pats = null;
-        trait_names = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(a, 64);
+        trait_names = libAether::v0::alloc::arena_alloc_type<libAether::TL::String::View>(a, 64);
         trait_len = 0;
         use_at_contracts = false;
         block_depth = 0;
@@ -465,14 +466,15 @@ pub class Parser {
         p.expr_depth = 0;
         if p.kind() == token::TokenKind::Bof { p.adv(); };
         source::SourceManager* smp = p.sm;
-        libAether::v0::str::StrView stem = file_stem_of(smp->path(p.file));
-        libAether::v0::str::StrView text = smp->text(p.file);
+        libAether::TL::String::View stem = file_stem_of(smp->path(p.file));
+        libAether::TL::String::View text = smp->text(p.file);
         source::Span root_sp = source::span_make(p.file, 0, u32(text.length));
         u32 root = p.mk_node(ast::NodeKind::Module, root_sp, stem, empty_sv());
         parse_items(p, root);
         u32 sr_count = 0;
         u32 sr_marked = 0;
         check_static_root_walk(p, root, 0, sr_count, sr_marked);
+        check_force_parse_walk(p, root, 0, false);
         if sr_marked != 0 { p.set_payload(sr_marked, 2); };
         if !p.is_eof() {
             p.err_msg(2001, "unexpected token at top level", "remove the extra token or brace");

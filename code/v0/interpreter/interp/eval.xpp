@@ -7,11 +7,11 @@ pub module interp {
 pub Value eval_path(Interp& p, libAether::v0::alloc::Arena& a, u32 id) {
     ast::AstNode* n = nd(p, id);
     if n == null { return val_void(); };
-    libAether::v0::str::StrView nm = n->text;
-    libAether::v0::str::StrView last = sv_last_segment(nm);
-    libAether::v0::str::StrView prefix = sv_prefix_before_last(nm);
+    libAether::TL::String::View nm = n->text;
+    libAether::TL::String::View last = sv_last_segment(nm);
+    libAether::TL::String::View prefix = sv_prefix_before_last(nm);
     if prefix.length > 0 {
-        libAether::v0::str::StrView tname = sv_last_segment(process::mono_generic_base(*p.prog, *p.arena, prefix));
+        libAether::TL::String::View tname = sv_last_segment(process::mono_generic_base(*p.prog, *p.arena, prefix));
         u32 tid = find_type(p, tname);
         if tid != 0 {
             ast::NodeKind tk = nkind(p, tid);
@@ -35,7 +35,7 @@ pub Value eval_path(Interp& p, libAether::v0::alloc::Arena& a, u32 id) {
 
 pub void fill_struct_fields(Interp& p, libAether::v0::alloc::Arena& a, u32 oid, u32 init_id) {
     u32 tid = p.objs[usize(oid - 1)].type_id;
-    libAether::v0::str::StrView variant = p.objs[usize(oid - 1)].variant;
+    libAether::TL::String::View variant = p.objs[usize(oid - 1)].variant;
     u32 ch = c0(p, init_id);
     while ch != 0 {
         ast::AstNode* fi = nd(p, ch);
@@ -80,11 +80,11 @@ pub void fill_struct_fields(Interp& p, libAether::v0::alloc::Arena& a, u32 oid, 
 pub Value eval_struct_init(Interp& p, libAether::v0::alloc::Arena& a, u32 id) {
     ast::AstNode* n = nd(p, id);
     if n == null { return val_void(); };
-    libAether::v0::str::StrView tn = n->text;
-    libAether::v0::str::StrView last = sv_last_segment(tn);
-    libAether::v0::str::StrView prefix = sv_prefix_before_last(tn);
+    libAether::TL::String::View tn = n->text;
+    libAether::TL::String::View last = sv_last_segment(tn);
+    libAether::TL::String::View prefix = sv_prefix_before_last(tn);
     if prefix.length > 0 {
-        libAether::v0::str::StrView ename = sv_last_segment(process::mono_generic_base(*p.prog, *p.arena, prefix));
+        libAether::TL::String::View ename = sv_last_segment(process::mono_generic_base(*p.prog, *p.arena, prefix));
         u32 eid = find_type(p, ename);
         if eid != 0 && nkind(p, eid) == ast::NodeKind::EnumStruct {
             if find_variant_node(p, eid, last) != 0 {
@@ -96,8 +96,8 @@ pub Value eval_struct_init(Interp& p, libAether::v0::alloc::Arena& a, u32 id) {
             };
         };
     };
-    libAether::v0::str::StrView trimmed = sv_trim(tn);
-    libAether::v0::str::StrView bname = type_base(p, tn);
+    libAether::TL::String::View trimmed = sv_trim(tn);
+    libAether::TL::String::View bname = type_base(p, tn);
     u32 sid = find_type(p, trimmed);
     if sid == 0 && sv_has(trimmed, 60) {
         sid = instantiate_struct_type(p, a, trimmed);
@@ -115,23 +115,32 @@ pub Value eval_struct_init(Interp& p, libAether::v0::alloc::Arena& a, u32 id) {
     u32 oid = create_struct_obj(p, a, sid, sve());
     fill_struct_fields(p, a, oid, id);
     if p.failed { return val_void(); };
+    if interp_check_invariants_mask(p, a, sid, oid, 0, false, n->span) == false { return val_void(); };
     return make_struct_value(oid, sid);
 };
 
-// Constructor function `Name(...)` of struct `tid`, or 0.
-pub u32 find_ctor_node(Interp& p, u32 tid, libAether::v0::str::StrView name) {
+// Constructor function `Name(...)` of struct `tid` matching the call
+// argument count and types, or 0.
+pub u32 find_ctor_node(Interp& p, u32 tid, libAether::TL::String::View name, u32 nargs, interp::Value* vals) {
     ast::AstNode* sn = nd(p, tid);
     if sn == null { return 0; };
-    libAether::v0::str::StrView want = sv_last_segment(name);
+    libAether::TL::String::View want = sv_last_segment(name);
+    u32 best = 0;
+    i32 best_score = 1000000;
     u32 ch = c0(p, tid);
     while ch != 0 {
         ast::AstNode* cn = nd(p, ch);
         if cn != null && cn->kind == ast::NodeKind::Function {
-            if libAether::v0::str::eq(cn->text, want) || (sn->text.length > 0 && libAether::v0::str::eq(cn->text, sn->text)) { return ch; };
+            if libAether::v0::str::eq(cn->text, want) || (sn->text.length > 0 && libAether::v0::str::eq(cn->text, sn->text)) {
+                if fixed_param_count(p, ch) == nargs {
+                    i32 sc = fn_arg_total(p, ch, nargs, vals);
+                    if sc < best_score { best = ch; best_score = sc; };
+                };
+            };
         };
         ch = sib(p, ch);
     };
-    return 0;
+    return best;
 };
 
 // Runs a struct constructor call: `Holder(x, 7)`. Reference parameters bind to
@@ -168,9 +177,11 @@ pub Value call_struct_ctor(Interp& p, libAether::v0::alloc::Arena& a, u32 tid, u
                 if cell == null { rt(p, a, 10007, sp, "reference argument must be a variable"); ok = false; }
                 else { bind_cell(p, a, pn->text, cell); };
             } else {
-                Value av = coerce_decl(p, a, pn->text2, value_copy(p, a, argv[pi], 0));
+                Value av = value_copy(p, a, argv[pi], 0);
+                if p.policy_on && value_is_str(av) { av = value_trust_str(av); };
+                av = coerce_decl(p, a, pn->text2, av);
                 if p.failed { ok = false; }
-                else { bind_new(p, a, pn->text, av); };
+                else { interp::Value* pcell = bind_new(p, a, pn->text, av); dtor_register(p, a, pcell); };
             };
             pi = pi + 1;
         };
@@ -211,13 +222,21 @@ pub Value call_struct_ctor(Interp& p, libAether::v0::alloc::Arena& a, u32 tid, u
             bc = sib(p, bc);
         };
         interp::Value* saved = p.this_cell;
+        libAether::TL::String::View saved_q = p.cur_qname;
+        libAether::TL::String::View cq = sve();
+        for (usize ti = 0; ti < p.types_len; ti = ti + 1) {
+            if p.types[ti].node_id == tid { cq = p.types[ti].qname; break; };
+        };
         p.this_cell = rec_cell;
+        p.cur_qname = cq;
         if body != 0 { exec_stmt(p, a, body); };
+        p.cur_qname = saved_q;
         p.this_cell = saved;
     };
     scope_pop(p);
     p.policy_traits = saved_traits_ctx;
     if p.failed || !ok { return val_void(); };
+    if interp_check_invariants_mask(p, a, tid, oid, 0, false, sp) == false { return val_void(); };
     return make_struct_value(oid, tid);
 };
 
@@ -287,7 +306,7 @@ bool value_deep_eq(Interp& p, libAether::v0::alloc::Arena& a, Value x, Value y, 
     return false;
 };
 
-pub Value apply_binary(Interp& p, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView op, Value lv, Value rv, source::Span sp) {
+pub Value apply_binary(Interp& p, libAether::v0::alloc::Arena& a, libAether::TL::String::View op, Value lv, Value rv, source::Span sp) {
     return apply_binary_impl(p, a, op, lv, rv, sp, false);
 };
 
@@ -308,7 +327,7 @@ bool interp_node_safe(Interp& p, u32 id, bool& hard) {
 };
 
 void interp_safe_trap(Interp& p, libAether::v0::alloc::Arena& a, source::Span sp, bool overflow) {
-    libAether::v0::str::StrView fn = sv_last_segment(p.cur_qname);
+    libAether::TL::String::View fn = sv_last_segment(p.cur_qname);
     if fn.length == 0 { fn = sv("main"); };
     c8* reason = "underflow";
     if overflow { reason = "overflow"; };
@@ -326,8 +345,8 @@ void interp_safe_trap(Interp& p, libAether::v0::alloc::Arena& a, source::Span sp
         if cbf != null {
             interp::Value* cargs = libAether::v0::alloc::arena_alloc_type<interp::Value>(a, 2);
             if cargs != null {
-                cargs[0] = val_str(libAether::v0::str::StrView { .data = fnc, .length = fn.length });
-                cargs[1] = val_str(libAether::v0::str::StrView { .data = reason, .length = libAether::v0::str::cstr_len(reason) });
+                cargs[0] = val_str(libAether::TL::String::View { .data = fnc, .length = fn.length });
+                cargs[1] = val_str(libAether::TL::String::View { .data = reason, .length = libAether::v0::str::cstr_len(reason) });
                 p.call_user(a, cbf, null, null, 2, cargs, sp, null, 0);
             };
         };
@@ -339,7 +358,7 @@ void interp_safe_trap(Interp& p, libAether::v0::alloc::Arena& a, source::Span sp
     mb.str(a, " in function `");
     mb.view_add(a, fn);
     mb.str(a, "`");
-    libAether::v0::str::StrView mt = mb.view();
+    libAether::TL::String::View mt = mb.view();
     c8* mc = (c8*)libAether::v0::alloc::arena_alloc_bytes(a, mt.length + 1, 1);
     if mc == null { return; };
     for (usize i = 0; i < mt.length; i = i + 1) { mc[i] = mt.data[i]; };
@@ -351,18 +370,19 @@ bool interp_contract_stmt_kind(ast::NodeKind k) {
     return k == ast::NodeKind::Block || k == ast::NodeKind::Let || k == ast::NodeKind::If || k == ast::NodeKind::While || k == ast::NodeKind::For || k == ast::NodeKind::Switch || k == ast::NodeKind::Return || k == ast::NodeKind::Break || k == ast::NodeKind::Continue || k == ast::NodeKind::Using || k == ast::NodeKind::Label || k == ast::NodeKind::Goto || k == ast::NodeKind::Global || k == ast::NodeKind::Emit || k == ast::NodeKind::Error;
 };
 
-void interp_contract_trap(Interp& p, libAether::v0::alloc::Arena& a, source::Span sp, libAether::v0::str::StrView cid, bool is_end) {
-    libAether::v0::str::StrView fn = sv_last_segment(p.cur_qname);
+void interp_contract_trap(Interp& p, libAether::v0::alloc::Arena& a, source::Span sp, libAether::TL::String::View cid, i32 timing) {
+    libAether::TL::String::View fn = sv_last_segment(p.cur_qname);
     if fn.length == 0 { fn = sv("main"); };
     text::TextBuf mb;
     mb.init();
     mb.str(a, "trap: clause ");
     mb.view_add(a, cid);
-    if is_end { mb.str(a, " (end) failed; function fault in function `"); }
+    if timing == 1 { mb.str(a, " (end) failed; function fault in function `"); }
+    else if timing == 2 { mb.str(a, " (err) failed; function fault in function `"); }
     else { mb.str(a, " (start) failed; caller fault in function `"); };
     mb.view_add(a, fn);
     mb.str(a, "`");
-    libAether::v0::str::StrView mt = mb.view();
+    libAether::TL::String::View mt = mb.view();
     c8* mc = (c8*)libAether::v0::alloc::arena_alloc_bytes(a, mt.length + 1, 1);
     if mc == null { return; };
     for (usize i = 0; i < mt.length; i = i + 1) { mc[i] = mt.data[i]; };
@@ -370,20 +390,21 @@ void interp_contract_trap(Interp& p, libAether::v0::alloc::Arena& a, source::Spa
     rt(p, a, 10013, sp, mc);
 };
 
-bool interp_contract_has_part(Interp& p, u32 contract_id, bool is_end) {
+bool interp_contract_has_part(Interp& p, u32 contract_id, i32 timing) {
     u32 b = c0(p, contract_id);
     while b != 0 {
         ast::AstNode* bn = nd(p, b);
         if bn != null && bn->kind == ast::NodeKind::Block {
-            if is_end && sv_eq(bn->text, "end") { return true; };
-            if !is_end && sv_eq(bn->text, "start") { return true; };
+            if timing == 0 && sv_eq(bn->text, "start") { return true; };
+            if timing == 1 && sv_eq(bn->text, "end") { return true; };
+            if timing == 2 && sv_eq(bn->text, "err") { return true; };
         };
         b = sib(p, b);
     };
     return false;
 };
 
-bool interp_contract_parts(Interp& p, libAether::v0::alloc::Arena& a, u32 contract_id, bool is_end, source::Span sp) {
+bool interp_contract_parts(Interp& p, libAether::v0::alloc::Arena& a, u32 contract_id, i32 timing, source::Span sp) {
     ast::AstNode* cn = nd(p, contract_id);
     if cn == null { return true; };
     u32 b = c0(p, contract_id);
@@ -391,10 +412,11 @@ bool interp_contract_parts(Interp& p, libAether::v0::alloc::Arena& a, u32 contra
         ast::AstNode* bn = nd(p, b);
         if bn != null && bn->kind == ast::NodeKind::Block {
             let match = false;
-            if is_end && sv_eq(bn->text, "end") { match = true; };
-            if !is_end && sv_eq(bn->text, "start") { match = true; };
+            if timing == 0 && sv_eq(bn->text, "start") { match = true; };
+            if timing == 1 && sv_eq(bn->text, "end") { match = true; };
+            if timing == 2 && sv_eq(bn->text, "err") { match = true; };
             if match {
-                if !interp_contract_block(p, a, b, cn->text, is_end, sp) { return false; };
+                if !interp_contract_block(p, a, b, cn->text, timing, sp) { return false; };
             };
         };
         b = sib(p, b);
@@ -402,7 +424,7 @@ bool interp_contract_parts(Interp& p, libAether::v0::alloc::Arena& a, u32 contra
     return true;
 };
 
-bool interp_contract_block(Interp& p, libAether::v0::alloc::Arena& a, u32 block_id, libAether::v0::str::StrView cid, bool is_end, source::Span sp) {
+bool interp_contract_block(Interp& p, libAether::v0::alloc::Arena& a, u32 block_id, libAether::TL::String::View cid, i32 timing, source::Span sp) {
     u32 saved_tr = p.policy_traits;
     p.policy_traits = p.policy_traits | 13u32;
     bool ok = true;
@@ -418,7 +440,7 @@ bool interp_contract_block(Interp& p, libAether::v0::alloc::Arena& a, u32 block_
                 if !(p.rt != null && p.rt->release && en != null && en->flags.contract_proven) {
                     Value cv = eval_expr(p, a, ex);
                     if p.failed { ok = false; break; };
-                    if !val_truthy(cv) { interp_contract_trap(p, a, nspan(p, ex), cid, is_end); ok = false; break; };
+                    if !val_truthy(cv) { interp_contract_trap(p, a, nspan(p, ex), cid, timing); ok = false; break; };
                 };
             };
         } else if !interp_contract_stmt_kind(cn->kind) {
@@ -426,13 +448,13 @@ bool interp_contract_block(Interp& p, libAether::v0::alloc::Arena& a, u32 block_
             if !(p.rt != null && p.rt->release && en != null && en->flags.contract_proven) {
                 Value cv = eval_expr(p, a, ch);
                 if p.failed { ok = false; break; };
-                if !val_truthy(cv) { interp_contract_trap(p, a, nspan(p, ch), cid, is_end); ok = false; break; };
+                if !val_truthy(cv) { interp_contract_trap(p, a, nspan(p, ch), cid, timing); ok = false; break; };
             };
         } else {
             Ctl r = exec_stmt(p, a, ch);
             if p.failed { ok = false; break; };
             if r.kind == CtlKind::Return {
-                if !val_truthy(r.ret) { interp_contract_trap(p, a, nspan(p, ch), cid, is_end); ok = false; break; };
+                if !val_truthy(r.ret) { interp_contract_trap(p, a, nspan(p, ch), cid, timing); ok = false; break; };
             };
         };
         ch = nx;
@@ -441,7 +463,78 @@ bool interp_contract_block(Interp& p, libAether::v0::alloc::Arena& a, u32 block_
     return ok;
 };
 
-pub Value apply_binary_impl(Interp& p, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView op, Value lv, Value rv, source::Span sp, bool check_safe) {
+void interp_invariant_trap(Interp& p, libAether::v0::alloc::Arena& a, source::Span sp, libAether::TL::String::View tname, libAether::TL::String::View cid) {
+    text::TextBuf mb;
+    mb.init();
+    mb.str(a, "trap: type invariant ");
+    mb.view_add(a, cid);
+    mb.str(a, " failed for `");
+    mb.view_add(a, tname);
+    mb.str(a, "`");
+    libAether::TL::String::View mt = mb.view();
+    c8* mc = (c8*)libAether::v0::alloc::arena_alloc_bytes(a, mt.length + 1, 1);
+    if mc == null { return; };
+    for (usize i = 0; i < mt.length; i = i + 1) { mc[i] = mt.data[i]; };
+    mc[mt.length] = 0;
+    rt(p, a, 10013, sp, mc);
+};
+
+bool interp_check_invariants_mask(Interp& p, libAether::v0::alloc::Arena& a, u32 tid, u32 oid, u32 which, bool force, source::Span sp) {
+    if tid == 0 || oid == 0 || usize(oid) > p.objs_len { return true; };
+    u32 n = process::type_invariant_count(*p.unit, tid);
+    if n == 0 { return true; };
+    u32 saved_susp = p.objs[usize(oid - 1)].inv_susp;
+    Value rec = make_struct_value(oid, tid);
+    interp::Value* cell = tmp_cell(p, a, rec);
+    interp::Value* saved_this = p.this_cell;
+    p.this_cell = cell;
+    libAether::TL::String::View tname = sv("type");
+    ast::AstNode* tn = nd(p, tid);
+    if tn != null && tn->text.length > 0 { tname = tn->text; };
+    let ok = true;
+    u32 i = 1;
+    u32 bit = 1;
+    while i <= n && ok {
+        if (force || (saved_susp & bit) == 0) && (which == 0 || (which & bit) != 0) {
+            u32 cnode = process::type_invariant_contract_at(*p.unit, tid, i);
+            u32 blk = process::type_invariant_block_at(*p.unit, tid, i);
+            libAether::TL::String::View cid = sv("§");
+            ast::AstNode* cn = nd(p, cnode);
+            if cn != null { cid = cn->text; };
+            if blk != 0 {
+                u32 ch = c0(p, blk);
+                while ch != 0 {
+                    ast::AstNode* st = nd(p, ch);
+                    if st == null { break; };
+                    u32 nx = sib(p, ch);
+                    if st->kind == ast::NodeKind::Return {
+                        u32 ex = c0(p, ch);
+                        if ex != 0 {
+                            Value cv = eval_expr(p, a, ex);
+                            if p.failed { ok = false; break; };
+                            if !val_truthy(cv) { interp_invariant_trap(p, a, nspan(p, ex), tname, cid); ok = false; break; };
+                        };
+                    } else if st->kind == ast::NodeKind::Let || st->kind == ast::NodeKind::Block || st->kind == ast::NodeKind::If || st->kind == ast::NodeKind::While || st->kind == ast::NodeKind::For || st->kind == ast::NodeKind::Switch {
+                        Ctl rr = exec_stmt(p, a, ch);
+                        if p.failed { ok = false; break; };
+                        if rr.kind == CtlKind::Return && !val_truthy(rr.ret) { interp_invariant_trap(p, a, nspan(p, ch), tname, cid); ok = false; break; };
+                    } else {
+                        Value cv = eval_expr(p, a, ch);
+                        if p.failed { ok = false; break; };
+                        if !val_truthy(cv) { interp_invariant_trap(p, a, nspan(p, ch), tname, cid); ok = false; break; };
+                    };
+                    ch = nx;
+                };
+            };
+        };
+        bit = bit * 2;
+        i = i + 1;
+    };
+    p.this_cell = saved_this;
+    return ok;
+};
+
+pub Value apply_binary_impl(Interp& p, libAether::v0::alloc::Arena& a, libAether::TL::String::View op, Value lv, Value rv, source::Span sp, bool check_safe) {
     // An untyped integer literal next to a typed integer operand takes that
     // operand's type and wraps to its width.
     if value_is_int(lv) && value_is_int(rv) {
@@ -487,13 +580,13 @@ pub Value apply_binary_impl(Interp& p, libAether::v0::alloc::Arena& a, libAether
     // A string value that came from a `c8*` value keeps its byte view for
     // pointer arithmetic (`s.data + start` in string slicing).
     if value_is_str(lv) && value_is_int(rv) && sv_eq(op, "+") {
-        if value_str_data(lv) == null { return val_str(libAether::v0::str::StrView { .data = null, .length = 0 }); };
+        if value_str_data(lv) == null { return val_str(libAether::TL::String::View { .data = null, .length = 0 }); };
         i64 off = value_i(rv);
         if off < 0 { rt(p, a, 10005, sp, "negative pointer offset"); return val_void(); };
         usize uoff = usize(off);
         usize len0 = value_len(lv);
         if uoff > len0 { uoff = len0; };
-        return val_str(libAether::v0::str::StrView { .data = value_str_data(lv) + uoff, .length = len0 - uoff });
+        return val_str(libAether::TL::String::View { .data = value_str_data(lv) + uoff, .length = len0 - uoff });
     };
     // Pointer arithmetic: p + n, p - n, n + p.
     if value_is_ptr(lv) && value_is_int(rv) {
@@ -510,7 +603,7 @@ pub Value apply_binary_impl(Interp& p, libAether::v0::alloc::Arena& a, libAether
         for (usize i = 0; i < value_len(lv); i = i + 1) { raw[i] = u8(value_str_data(lv)[i]); };
         for (usize i = 0; i < value_len(rv); i = i + 1) { raw[value_len(lv) + i] = u8(value_str_data(rv)[i]); };
         raw[total] = 0;
-        return val_str(libAether::v0::str::StrView { .data = (c8*)raw, .length = total });
+        return val_str(libAether::TL::String::View { .data = (c8*)raw, .length = total });
     };
     if value_is_float(lv) || value_is_float(rv) {
         f64 x = as_f64(lv);
@@ -619,10 +712,10 @@ pub Value apply_binary_impl(Interp& p, libAether::v0::alloc::Arena& a, libAether
         else if sv_eq(op, "&") { res = x & y; }
         else if sv_eq(op, "|") { res = x | y; }
         else if sv_eq(op, "^") { res = x ^ y; }
-        else if sv_eq(op, "<") { if x < y { return val_int(1); }; return val_int(0); }
-        else if sv_eq(op, "<=") { if x <= y { return val_int(1); }; return val_int(0); }
-        else if sv_eq(op, ">") { if x > y { return val_int(1); }; return val_int(0); }
-        else if sv_eq(op, ">=") { if x >= y { return val_int(1); }; return val_int(0); }
+        else if sv_eq(op, "<") { if tc != 0 && !prim_signed(tc) { if u64(prim_wrap(tc, x)) < u64(prim_wrap(tc, y)) { return val_int(1); }; return val_int(0); }; if x < y { return val_int(1); }; return val_int(0); }
+        else if sv_eq(op, "<=") { if tc != 0 && !prim_signed(tc) { if u64(prim_wrap(tc, x)) <= u64(prim_wrap(tc, y)) { return val_int(1); }; return val_int(0); }; if x <= y { return val_int(1); }; return val_int(0); }
+        else if sv_eq(op, ">") { if tc != 0 && !prim_signed(tc) { if u64(prim_wrap(tc, x)) > u64(prim_wrap(tc, y)) { return val_int(1); }; return val_int(0); }; if x > y { return val_int(1); }; return val_int(0); }
+        else if sv_eq(op, ">=") { if tc != 0 && !prim_signed(tc) { if u64(prim_wrap(tc, x)) >= u64(prim_wrap(tc, y)) { return val_int(1); }; return val_int(0); }; if x >= y { return val_int(1); }; return val_int(0); }
         else { have = false; };
         if !have {
             rt(p, a, 10005, sp, "unsupported operator on integers");
@@ -693,8 +786,8 @@ pub Value eval_binary(Interp& p, libAether::v0::alloc::Arena& a, u32 id) {
     return apply_binary_impl(p, a, n->text, lv, rv, n->span, sctx);
 };
 
-bool interp_result_err_type(libAether::v0::str::StrView ret, libAether::v0::str::StrView& out) {
-    libAether::v0::str::StrView t = sv_trim(ret);
+bool interp_result_err_type(libAether::TL::String::View ret, libAether::TL::String::View& out) {
+    libAether::TL::String::View t = sv_trim(ret);
     i32 pos = -1;
     for (usize i = 0; i + 7 <= t.length; i = i + 1) {
         if u8(t.data[i]) == 82 && u8(t.data[i + 1]) == 101 && u8(t.data[i + 2]) == 115 && u8(t.data[i + 3]) == 117 && u8(t.data[i + 4]) == 108 && u8(t.data[i + 5]) == 116 && u8(t.data[i + 6]) == 60 { pos = i32(i); };
@@ -716,16 +809,16 @@ bool interp_result_err_type(libAether::v0::str::StrView ret, libAether::v0::str:
     return out.length > 0;
 };
 
-u32 interp_find_result_type(Interp& p, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView ret, libAether::v0::str::StrView err_t) {
-    libAether::v0::str::StrView rt = sv_trim(ret);
+u32 interp_find_result_type(Interp& p, libAether::v0::alloc::Arena& a, libAether::TL::String::View ret, libAether::TL::String::View err_t) {
+    libAether::TL::String::View rt = sv_trim(ret);
     u32 tid = find_type(p, rt);
     if tid != 0 { return tid; };
     tid = instantiate_struct_type(p, a, rt);
     if tid != 0 { return tid; };
-    libAether::v0::str::StrView want = sv_last_segment(sv_trim(err_t));
+    libAether::TL::String::View want = sv_last_segment(sv_trim(err_t));
     for (usize i = 0; i < p.types_len; i = i + 1) {
-        libAether::v0::str::StrView nm = p.types[i].name;
-        libAether::v0::str::StrView e0 = sve();
+        libAether::TL::String::View nm = p.types[i].name;
+        libAether::TL::String::View e0 = sve();
         if interp_result_err_type(nm, e0) {
             if libAether::v0::str::eq(sv_last_segment(e0), want) { return p.types[i].node_id; };
         };
@@ -733,20 +826,20 @@ u32 interp_find_result_type(Interp& p, libAether::v0::alloc::Arena& a, libAether
     return 0;
 };
 
-Value interp_convert_error(Interp& p, libAether::v0::alloc::Arena& a, Value ev, libAether::v0::str::StrView tgt, source::Span sp) {
+Value interp_convert_error(Interp& p, libAether::v0::alloc::Arena& a, Value ev, libAether::TL::String::View tgt, source::Span sp) {
     if !value_is_enum_struct(ev) && !value_is_struct(ev) { return ev; };
     u32 tid = value_type_id(p, &ev);
     if tid == 0 { return ev; };
     ast::AstNode* tn = nd(p, tid);
     if tn == null { return ev; };
-    libAether::v0::str::StrView st = sv_last_segment(sv_trim(tn->text));
-    libAether::v0::str::StrView wt = sv_last_segment(sv_trim(tgt));
+    libAether::TL::String::View st = sv_last_segment(sv_trim(tn->text));
+    libAether::TL::String::View wt = sv_last_segment(sv_trim(tgt));
     if libAether::v0::str::eq(st, wt) { return ev; };
     for (usize i = 0; i < p.funcs_len; i = i + 1) {
-        libAether::v0::str::StrView fnm = p.funcs[i].name;
+        libAether::TL::String::View fnm = p.funcs[i].name;
         if fnm.length <= 9 { continue; };
         if !libAether::v0::str::starts_with(fnm, sv("operator@")) { continue; };
-        libAether::v0::str::StrView ft = sv_last_segment(sv_trim(libAether::v0::str::slice(fnm, 9, fnm.length)));
+        libAether::TL::String::View ft = sv_last_segment(sv_trim(libAether::v0::str::slice(fnm, 9, fnm.length)));
         if !libAether::v0::str::eq(ft, wt) { continue; };
         interp::FuncEntry* fe = find_method_best(p, tid, fnm, 0, null);
         if fe == null { fe = find_ext_method_best(p, tid, fnm, 0, null); };
@@ -762,7 +855,7 @@ Value interp_call_callback(Interp& p, libAether::v0::alloc::Arena& a, u32 cb_nod
     ast::AstNode* cn = nd(p, cb_node);
     if cn == null { return val_void(); };
     if cn->kind == ast::NodeKind::Lambda {
-        return call_lambda(p, a, cb_node, null, 0, null, 1, &errv, sp);
+        return call_lambda(p, a, cb_node, null, 0, null, 1, &errv, sp, p.policy_privileged);
     };
     if cn->kind == ast::NodeKind::Ident || cn->kind == ast::NodeKind::Path {
         interp::FuncEntry* fcb = find_free_func_any(p, cn->text);
@@ -771,13 +864,13 @@ Value interp_call_callback(Interp& p, libAether::v0::alloc::Arena& a, u32 cb_nod
     Value fv = eval_expr(p, a, cb_node);
     if p.failed || p.try_unwind { return val_void(); };
     if value_is_closure(fv) {
-        return call_lambda(p, a, u32(value_i(fv)), value_ptr(fv), value_len(fv), null, 1, &errv, sp);
+        return call_lambda(p, a, u32(value_i(fv)), value_ptr(fv), value_len(fv), null, 1, &errv, sp, value_fn_priv(fv));
     };
     if value_is_fn(fv) && value_i(fv) != 0 {
         u32 nid = u32(value_i(fv));
         ast::AstNode* fn = nd(p, nid);
         if fn != null && fn->kind == ast::NodeKind::Lambda {
-            return call_lambda(p, a, nid, null, 0, null, 1, &errv, sp);
+            return call_lambda(p, a, nid, null, 0, null, 1, &errv, sp, value_fn_priv(fv));
         };
         interp::FuncEntry* fe = find_func_by_node(p, nid);
         if fe != null { return p.call_user(a, fe, null, null, 1, &errv, sp, null, 0); };
@@ -785,7 +878,7 @@ Value interp_call_callback(Interp& p, libAether::v0::alloc::Arena& a, u32 cb_nod
     return val_void();
 };
 
-Value interp_make_result_error(Interp& p, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView ret, libAether::v0::str::StrView tgt, Value ev, source::Span sp) {
+Value interp_make_result_error(Interp& p, libAether::v0::alloc::Arena& a, libAether::TL::String::View ret, libAether::TL::String::View tgt, Value ev, source::Span sp) {
     u32 rtid = interp_find_result_type(p, a, ret, tgt);
     if rtid == 0 { rt(p, a, 10007, sp, "Result return type for error propagation is not available"); return val_void(); };
     u32 oid = create_struct_obj(p, a, rtid, sv("Error"));
@@ -801,6 +894,7 @@ pub Value eval_unary(Interp& p, libAether::v0::alloc::Arena& a, u32 id) {
     ast::AstNode* n = nd(p, id);
     if n == null { return val_void(); };
     u32 operand = c0(p, id);
+    if sv_eq(n->text, "&ref") { return eval_expr(p, a, operand); };
     if sv_eq(n->text, "&") {
         if p.policy_on && p.policy_thread_entry_ok > 0 {
             ast::AstNode* on = nd(p, operand);
@@ -860,7 +954,7 @@ pub Value eval_unary(Interp& p, libAether::v0::alloc::Arena& a, u32 id) {
                 Value errv = val_void();
                 u32 ei = field_index_by_name(p, ro->type_id, ro->variant, sv("err"));
                 if ei != 0 { errv = ro->values[usize(ei - 1)]; };
-                libAether::v0::str::StrView ret0 = p.cur_ret;
+                libAether::TL::String::View ret0 = p.cur_ret;
                 u32 cb = sib(p, operand);
                 while cb != 0 {
                     interp_call_callback(p, a, cb, errv, n->span);
@@ -875,7 +969,7 @@ pub Value eval_unary(Interp& p, libAether::v0::alloc::Arena& a, u32 id) {
                     };
                     return val_void();
                 };
-                libAether::v0::str::StrView tgt = sv_trim(n->text2);
+                libAether::TL::String::View tgt = sv_trim(n->text2);
                 if tgt.length == 0 { interp_result_err_type(ret0, tgt); };
                 Value conv = interp_convert_error(p, a, errv, tgt, n->span);
                 if p.failed { return val_void(); };
@@ -957,7 +1051,7 @@ pub Value eval_assign(Interp& p, libAether::v0::alloc::Arena& a, u32 id) {
             u64 tid0 = var_id_of(p, bv);
             VarBox* tb0 = var_box(p, tid0);
             if tb0 == null || tb0->kind != 5 { rt(p, a, 10007, n->span, "table assignment on a non-table Var"); return val_void(); };
-            libAether::v0::str::StrView key0 = tn->text;
+            libAether::TL::String::View key0 = tn->text;
             if tn->kind == ast::NodeKind::Index {
                 ast::AstNode* bn = nd(p, tn->first_child);
                 Value kv = eval_expr(p, a, bn->next_sibling);
@@ -975,7 +1069,7 @@ pub Value eval_assign(Interp& p, libAether::v0::alloc::Arena& a, u32 id) {
             } else {
                 child0 = var_box_from_value(p, a, rv0);
             };
-            var_table_set(p, a, tb0, key0, child0);
+            var_table_set(p, a, var_box(p, tid0), key0, child0);
             return rv0;
         };
     };
@@ -987,7 +1081,7 @@ pub Value eval_assign(Interp& p, libAether::v0::alloc::Arena& a, u32 id) {
         else { bv = eval_expr(p, a, bid); if p.failed { return val_void(); }; };
         if (value_is_struct(bv) || value_is_enum_struct(bv)) && value_obj(bv) != 0 && usize(value_obj(bv)) <= p.objs_len {
             u32 bt = p.objs[usize(value_obj(bv) - 1)].type_id;
-            libAether::v0::str::StrView bvr = p.objs[usize(value_obj(bv) - 1)].variant;
+            libAether::TL::String::View bvr = p.objs[usize(value_obj(bv) - 1)].variant;
             u32 fidx = field_index_by_name(p, bt, bvr, tn->text);
             if fidx != 0 {
                 u32 fnode = variant_field_node(p, bt, bvr, fidx);
@@ -1001,6 +1095,22 @@ pub Value eval_assign(Interp& p, libAether::v0::alloc::Arena& a, u32 id) {
     };
     interp::Value* tcell = eval_lvalue(p, a, target, n->span);
     if tcell == null { return val_void(); };
+    if sv_eq(n->text, "=") && dtor_cell_tracked(p, tcell) && dtor_func_for_value(p, *tcell) != null {
+        let skip = false;
+        ast::AstNode* rhs0 = nd(p, value_id);
+        ast::AstNode* lhs0 = nd(p, target);
+        if rhs0 != null && rhs0->kind == ast::NodeKind::Ident && lhs0 != null && lhs0->kind == ast::NodeKind::Ident {
+            if libAether::v0::str::eq(rhs0->text, lhs0->text) { skip = true; }
+            else {
+                interp::Value* rc0 = lookup(p, rhs0->text);
+                if rc0 != null && dtor_cell_tracked(p, rc0) { skip = true; };
+            };
+        };
+        if !skip {
+            dtor_call_cell(p, a, tcell, n->span);
+            if p.failed { return val_void(); };
+        };
+    };
     Value rv = eval_expr(p, a, value_id);
     if p.failed { return val_void(); };
     if sv_eq(n->text, "=") {
@@ -1019,7 +1129,8 @@ pub Value eval_assign(Interp& p, libAether::v0::alloc::Arena& a, u32 id) {
         if value_is_var(p, rv) {
             let out0 = val_void();
             let reason0 = u8(2);
-            if var_convert(p, a, sv("i64"), rv, out0, reason0) { *tcell = out0; return *tcell; };
+            libAether::TL::String::View tt0 = var_cell_type_name(p, *tcell);
+            if var_convert(p, a, tt0, rv, out0, reason0) { *tcell = out0; return *tcell; };
             rt(p, a, 10011, n->span, "Var conversion failed");
             return val_void();
         };
@@ -1027,7 +1138,7 @@ pub Value eval_assign(Interp& p, libAether::v0::alloc::Arena& a, u32 id) {
         return *tcell;
     };
     interp::Value cur = *tcell;
-    libAether::v0::str::StrView op = libAether::v0::str::slice(n->text, 0, n->text.length - 1);
+    libAether::TL::String::View op = libAether::v0::str::slice(n->text, 0, n->text.length - 1);
     bool ahard = false;
     bool actx = interp_node_safe(p, id, ahard);
     if (p.policy_traits & 1u32) != 0 { actx = true; if (p.policy_traits & 4u32) != 0 { ahard = true; }; };
@@ -1043,7 +1154,7 @@ pub Value eval_cast(Interp& p, libAether::v0::alloc::Arena& a, u32 id) {
     u32 ty = c0(p, id);
     u32 ex = sib(p, ty);
     ast::AstNode* tn = nd(p, ty);
-    libAether::v0::str::StrView ttext = sve();
+    libAether::TL::String::View ttext = sve();
     if tn != null { ttext = tn->text; };
     Value v = eval_expr(p, a, ex);
     if p.failed { return val_void(); };

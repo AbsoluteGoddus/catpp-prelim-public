@@ -5,6 +5,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+extern int catpp_trap_active;
+#include "puts_c.h"
 typedef struct _ZN16itanium_mangle_c5PointE _ZN16itanium_mangle_c5PointE;
 typedef int32_t __catpp_fn_0(int32_t);
 
@@ -13,6 +15,7 @@ struct _ZN16itanium_mangle_c5PointE {
   int32_t y;
 };
 
+int catpp_trap_active = 0;
 
 int32_t _ZN16itanium_mangle_c5Point3sumEi(_ZN16itanium_mangle_c5PointE*, int32_t k);
 int32_t _ZN16itanium_mangle_c5plainEi(int32_t a);
@@ -20,9 +23,15 @@ int32_t _ZN16itanium_mangle_c4sameEi(int32_t x);
 int32_t _ZN16itanium_mangle_c4sameEj(uint32_t x);
 int32_t _ZN16itanium_mangle_c4mainEv();
 uint32_t _ZN16itanium_mangle_c5id_ofIjEEjj(uint32_t x);
-static int32_t _ZN16itanium_mangle_c9lambda_51Ei(int32_t);
+int32_t plain_extern_decl(int32_t v);
+static int32_t _ZN16itanium_mangle_c9lambda_53Ei(int32_t);
 
 static void __catpp_init_globals(void) {
+}
+static int __catpp_globals_destroyed = 0;
+static void __catpp_destroy_globals(void) {
+  if (__catpp_globals_destroyed || catpp_trap_active) { return; }
+  __catpp_globals_destroyed = 1;
 }
 
 int32_t _ZN16itanium_mangle_c5Point3sumEi(_ZN16itanium_mangle_c5PointE* self, int32_t k) {
@@ -46,7 +55,7 @@ int32_t _ZN16itanium_mangle_c4sameEj(uint32_t x) {
 
 
 int32_t _ZN16itanium_mangle_c4mainEv() {
-  __catpp_fn_0* f = ((__catpp_fn_0*)(&_ZN16itanium_mangle_c9lambda_51Ei));
+  __catpp_fn_0* f = ((__catpp_fn_0*)(&_ZN16itanium_mangle_c9lambda_53Ei));
   _ZN16itanium_mangle_c5PointE p = ((_ZN16itanium_mangle_c5PointE){ .x = 1, .y = 2 });
   int32_t a = _ZN16itanium_mangle_c5plainEi(1);
   int32_t b = _ZN16itanium_mangle_c4sameEi(((int32_t)(2)));
@@ -64,11 +73,12 @@ uint32_t _ZN16itanium_mangle_c5id_ofIjEEjj(uint32_t x) {
 }
 
 
-static int32_t _ZN16itanium_mangle_c9lambda_51Ei(int32_t x) {
+static int32_t _ZN16itanium_mangle_c9lambda_53Ei(int32_t x) {
   return (x + 1);
 }
 
 int main(int argc, char** argv) {
   __catpp_init_globals();
+  atexit(__catpp_destroy_globals);
   return (int)_ZN16itanium_mangle_c4mainEv();
 }

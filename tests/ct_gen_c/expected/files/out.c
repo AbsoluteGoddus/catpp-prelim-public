@@ -5,8 +5,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+extern int catpp_trap_active;
 
 
+int catpp_trap_active = 0;
 uint32_t _ZN8ct_gen_c1NE;
 uint32_t _ZN8ct_gen_c1ME;
 
@@ -16,6 +18,11 @@ static void __catpp_init_globals(void) {
   _ZN8ct_gen_c1NE = 4LL;
   _ZN8ct_gen_c1ME = 6LL;
 }
+static int __catpp_globals_destroyed = 0;
+static void __catpp_destroy_globals(void) {
+  if (__catpp_globals_destroyed || catpp_trap_active) { return; }
+  __catpp_globals_destroyed = 1;
+}
 
 int32_t _ZN8ct_gen_c4mainEv() {
   return ((int32_t)((((_ZN8ct_gen_c1ME * 5) + 10LL) + (_ZN8ct_gen_c1NE * 3))));
@@ -24,5 +31,6 @@ int32_t _ZN8ct_gen_c4mainEv() {
 
 int main(int argc, char** argv) {
   __catpp_init_globals();
+  atexit(__catpp_destroy_globals);
   return (int)_ZN8ct_gen_c4mainEv();
 }

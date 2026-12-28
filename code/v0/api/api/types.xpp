@@ -25,7 +25,7 @@ pub struct Limits {
 // Safe default limits for embedded runs.
 pub Limits limits_default() {
     Limits l;
-    l.max_depth = 256;
+    l.max_depth = 192;
     l.max_steps = 10000000u64;
     l.max_read_bytes = 67108864u64;
     l.max_write_bytes = 67108864u64;
@@ -37,7 +37,7 @@ pub Limits limits_default() {
 // Wide limits used by the CLI. The depth cap stays finite.
 pub Limits limits_full() {
     Limits l;
-    l.max_depth = 256;
+    l.max_depth = 192;
     l.max_steps = 0u64;
     l.max_read_bytes = 0u64;
     l.max_write_bytes = 0u64;
@@ -91,8 +91,8 @@ pub struct Prepared {
 pub struct EmitResult {
         public:
     bool ok;
-    libAether::v0::str::StrView c;
-    libAether::v0::str::StrView error;
+    libAether::TL::String::View c;
+    libAether::TL::String::View error;
     diag::DiagList diags;
     bool has_error;
 };
@@ -101,7 +101,7 @@ pub struct EmitSplitResult {
         public:
     bool ok;
     aetherc::SplitResult split;
-    libAether::v0::str::StrView error;
+    libAether::TL::String::View error;
     diag::DiagList diags;
     bool has_error;
 };
@@ -111,14 +111,18 @@ pub struct Value {
     bool ok;
     bool is_float;
     bool is_str;
+    // True when the value carries an opaque interpreter struct/pointer handle
+    // (a capability value) instead of one of the scalar forms.
+    bool is_handle;
     i64 i;
     f64 f;
-    libAether::v0::str::StrView s;
+    libAether::TL::String::View s;
+    void* handle;
 };
 
 pub struct Binding {
         public:
-    libAether::v0::str::StrView name;
+    libAether::TL::String::View name;
     Value value;
 };
 
@@ -135,8 +139,8 @@ pub struct EvalResult {
     bool has_error;
     u32 code;
     Value val;
-    libAether::v0::str::StrView output;
-    libAether::v0::str::StrView message;
+    libAether::TL::String::View output;
+    libAether::TL::String::View message;
 };
 
 pub struct Session {
@@ -151,7 +155,7 @@ pub struct Session {
 pub struct CheckResult {
         public:
     bool ok;
-    libAether::v0::str::StrView rendered;
+    libAether::TL::String::View rendered;
     bool has_error;
     diag::DiagList diags;
 };
@@ -160,7 +164,7 @@ pub struct RunResult {
         public:
     bool ok;
     i32 code;
-    libAether::v0::str::StrView output;
+    libAether::TL::String::View output;
     diag::DiagList diags;
     bool has_error;
 };
@@ -184,9 +188,11 @@ pub Value value_void() {
     v.ok = true;
     v.is_float = false;
     v.is_str = false;
+    v.is_handle = false;
     v.i = 0;
     v.f = 0.0;
-    v.s = libAether::v0::str::StrView { .data = "", .length = 0 };
+    v.s = libAether::TL::String::View { .data = "", .length = 0 };
+    v.handle = null;
     return v;
 };
 
@@ -203,7 +209,7 @@ pub Value value_float(f64 x) {
     return v;
 };
 
-pub Value value_str(libAether::v0::str::StrView s) {
+pub Value value_str(libAether::TL::String::View s) {
     Value v = value_void();
     v.is_str = true;
     v.s = s;
@@ -211,16 +217,29 @@ pub Value value_str(libAether::v0::str::StrView s) {
 };
 
 interp::Value to_interp(Value v) {
+    if v.is_handle && v.handle != null { return *((interp::Value*)v.handle); };
     if v.is_str { return interp::val_str(v.s); };
     if v.is_float { return interp::val_float(v.f); };
     return interp::val_int(v.i);
 };
 
-Value from_interp(interp::Value v) {
+Value from_interp(interp::Value v, libAether::v0::alloc::Arena& a) {
     if interp::value_is_int(v) { return value_int(interp::value_i(v)); };
     if interp::value_is_float(v) { return value_float(interp::value_f(v)); };
     if interp::value_is_str(v) {
-        return value_str(libAether::v0::str::StrView { .data = interp::value_str_data(v), .length = interp::value_len(v) });
+        return value_str(libAether::TL::String::View { .data = interp::value_str_data(v), .length = interp::value_len(v) });
+    };
+    if interp::value_is_struct(v) || interp::value_is_enum_struct(v) || interp::value_is_ptr(v) ||
+       interp::value_is_array(v) || interp::value_is_fn(v) || interp::value_is_closure(v) ||
+       interp::value_is_tok_list(v) || interp::value_is_ast_node(v) {
+        interp::Value* box = libAether::v0::alloc::arena_alloc_type<interp::Value>(a, 1);
+        if box != null {
+            *box = v;
+            Value h = value_void();
+            h.is_handle = true;
+            h.handle = (void*)box;
+            return h;
+        };
     };
     Value r = value_void();
     r.ok = false;

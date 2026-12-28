@@ -103,7 +103,7 @@ Exact codes and messages are `[open]` and added with the interpreter.
 | `R1003` | Index out of bounds | An array index is outside its length. Check the index. |
 | `R1004` | Out of memory | An allocation failed after all retry attempts. Use a smaller input or a larger limit. |
 | `R1005` | Unsupported construct | The interpreter does not support this construct or operation. |
-| `R1006` | Unknown extern C function | An `extern("C")` function has no interpreter router. |
+| `R1006` | Unknown extern C function | An `extern("C")` function has no interpreter router. The math, stdio, allocation, `Var` and `catpp_*` helpers listed in `06-language-v0.md` are routed; other C externs are unsupported in `--interp`. Use `-g AetherC` for those. |
 | `R1007` | Bad value or argument | An argument or value is not valid for the operation. |
 | `R1008` | Thread already joined | `wait()` was called on a thread that is already joined. Call `wait()` once. |
 | `R1009` | Thread cannot join itself | A thread called `wait()` on itself. Wait from outside its entry. |

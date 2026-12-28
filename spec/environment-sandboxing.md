@@ -69,8 +69,48 @@ env.make_symbol_available<libAether::Sandbox::AllowDirectory<"./safe/", _>>();
 
 - A path literal is a string value (`str`, i.e. `const c8[]`), not an address.
 - Sandboxed code may pass a path literal to a file function the environment allows. The pointer rule must not reject it.
+
+#### String literal construction
+
+- `String("literal")` is allowed in a sandbox. A string literal is not a
+  runtime pointer into user memory, so the pointer rule must not deny it. Raw
+  `c8* p = "literal"` stays denied: the sandbox denies raw pointers outright,
+  so a string literal must not become one. `String("literal")` and path
+  literals are the allowed ways to use string text.
+- Pointer checks inside library handle methods are narrowed (decided wave 9).
+  Only the operations a handle method needs for its own internal work are
+  exempt. For `String`, those are its private buffer, `null` checks and the
+  `realloc`/`malloc`/`calloc` result used to grow that buffer. A general bypass
+  for every library handle is not allowed: another `libAether::` handle method
+  gets the same pointer diagnostics as user code.
+- Passing a real runtime pointer to the String constructor is still denied with
+  `R1024`, like any other pointer source outside `libAether::Sandbox::Pointer`.
 - Access to a path is controlled by the `AllowDirectory` hook. A write to a directory the environment did not allow must fail with the existing directory diagnostic.
 - `catpp_write_file` inside a sandbox must compile and then fail at the directory check, not fail at compile time on the pointer rule.
+
+#### Handle exemption table (decided wave 10)
+
+This table is the complete list of library handle exemptions. A handle type gets
+no exemption without a row here and a passing sandbox test named in that row.
+Everything not listed keeps `R1024`. The compiler enforces the table: the gate
+script `tests/sandbox_exempt_gate.sh` walks `code/` and `include/` for every
+`@sandbox_exempt` attribute and fails when its type has no matching row here,
+when the operation list differs from the attribute, or when the row has no
+named test that exercises the exempt type and a denial for a nearby unlisted
+handle. The full suite runs this gate as the `sandbox_exempt_gate` test.
+
+| Type | Allowed operations | Why | Test name |
+|---|---|---|---|
+| `libAether::TL::String` | `private_buffer`, `null`, `malloc`, `realloc`, `calloc` | Owns a private byte buffer; constructors, append/grow and view helpers need its buffer, null checks and C allocation results | `env_sandbox_exempt_aetherc`, `w10_sbx_string_exempt`, `w10_sbx_unlisted_deny` |
+
+- A new handle type declares its exemption in one place in the library: an
+  `@sandbox_exempt: ["op", ...];` attribute immediately before its type
+  declaration. The compiler uses only that attribute, recognizes it only on
+  `libAether::` types, and grants nothing when the attribute is absent.
+- Allowed operation names are `private_buffer` (pointer work inside the type's
+  own methods), `null` (a null literal used internally), and the extern C
+  allocation function names (`malloc`, `realloc`, `calloc`) whose pointer
+  result the handle may accept. An operation not listed is denied as usual.
 
 ### Decided (wave 5)
 
@@ -128,7 +168,7 @@ These were reviewed and answered "yes for now" by AbsoluteGoddus. They can chang
 
 ## Implementation decisions (first pass: steps 1 and 2)
 
-These choices fill the Open items for the first pass. Steps 3 (forced block traits), 4 (pointer checks) and the rest of 5-9 are still open work.
+These choices fill the Open items for the first pass. Later sections record steps 3, 4, 5, 7, 8 and 9; the pointer and lifetime items at lines 204-210 remain open.
 
 - **One Environment for all stages.** `catpp::Environment` is passed to parse, load, analyze, comptime, run and session creation. There are no per-stage environments yet. `catpp::Environment()` is default-deny. AetherC zero-initialises plain local declarations without calling a constructor, so public methods lazily call `ensure()`; user-set fields (flags, limits, patterns) are kept.
 - **Limits stay separate.** `catpp::Limits` stays a struct next to `Environment`; `limits_default()` and `limits_full()` are presets. Limits are copied into the interpreter `Runtime`, not capability patterns.
@@ -137,10 +177,10 @@ These choices fill the Open items for the first pass. Steps 3 (forced block trai
 - **Per-member selection.** A type pattern (`memo::Box`) makes the type and all its methods available. A method can also be named explicitly (`memo::Box::get`). Constructors and struct literals need a type pattern. A pattern with no `<...>` matches every comptime instantiation of that symbol.
 - **Canonical matching and `_`.** Pattern and symbol text is canonicalised: whitespace removed, names qualified when resolvable, nested arguments recursive, function types kept as `ret(arg,...)`, string literals kept verbatim. `_` matches one whole comptime argument (type, value or string), including nested arguments; `Foo<_, u32>` matches every `Foo<T, u32>`. Value arguments are compared as text (`4`, `true`, string literals). `type_name<T>()` is a small builtin in the interpreter and AetherC that returns the source TypeArg text; the API method `make_symbol_available<T>()` passes it to `allow_pattern("...")`.
 - **`extern("C")` flag name.** The field is `allow_extern_c` (default false). When false, `load_source`/`load_includes` reject `extern("C")` blocks, standalone extern functions and `@c_include` attributes with a diagnostic that names `allow_extern_c`; `router_extern` checks the same flag defensively at run time.
-- **File capabilities and `AllowDirectory`.** `libAether::Sandbox::AllowDirectory` is not declared as a real type yet. The hook is real: any allowed pattern containing `AllowDirectory<"dir", ...>` is read by the file policy. `read_text`, `write_text`, `load`, `@static_include` reads and `apex_file` all use it; a fresh environment denies files. Paths are normalised lexically (`.`, `..`, slash/backslash, drive prefix) and compared ASCII case-insensitively with a path-boundary check. Symlink/junction resolution and full Windows path rules are still to do (enforced item 3).
+- **File capabilities and `AllowDirectory`.** `libAether::Sandbox::AllowDirectory` is not declared as a real type yet. The hook is real: any allowed pattern containing `AllowDirectory<"dir", ...>` is read by the file policy. `read_text`, `write_text`, `load`, `@static_include` reads and `apex_file` all use it; a fresh environment denies files. Paths are normalised lexically (`.`, `..`, slash/backslash, drive prefix) and compared ASCII case-insensitively with a path-boundary check. Wave 15 adds `catpp_real_path` on Windows: both the requested path and each allowed directory are resolved through `GetFinalPathNameByHandleW`, which follows symlinks and junctions, strips `\\?\`, normalises drive letters and trailing components, and resolves the deepest existing ancestor for a missing path. `..` chains and junction escapes are denied; tests are in `tests/env_policy_aetherc` and stress `w15_sbx_path_*`.
 - **Diagnostics.** Bad symbol access reports code 10020 with `symbol \`...\` is not available in this environment; allow it with make_symbol_available<...>()`. Bad extern access reports code 10021 naming `allow_extern_c`. Bad file access reports code 10022 naming the path and an `AllowDirectory` suggestion. Comptime wrappers append the policy message instead of hiding it.
-- **Reachability and privilege.** Only an unprivileged call is checked against the pattern list. An allowed symbol's body runs privileged, so direct callees in its own scope are reachable; privilege is restored when it returns. The root `main` runs restricted (the entry itself is skipped). Callbacks, closures and function pointers crossing out of a privileged body are not hardened yet (remaining under reachability item 2).
-- **Copying and sessions.** `Environment` is a plain copyable value; adding a pattern allocates a new array, so earlier copies keep their old list. Sessions snapshot the Environment into the interpreter `Runtime` at creation and follow the same call checks. `child()`/subset removal and capability values in bindings are not implemented yet (item 9).
+- **Reachability and privilege.** Only an unprivileged call is checked against the pattern list. An allowed symbol's body runs privileged, so direct callees in its own scope are reachable; privilege is restored when it returns. The root `main` runs restricted (the entry itself is skipped). Wave 15 hardens callbacks: function values and closures record the privilege at creation, and a call runs privileged only when both the caller and the creation site are privileged. Spawned threads also keep their own step budget (`ThreadRec.steps`) and save/restore the parent budget; a thread cannot dodge `limits.max_steps`. Tests are in `tests/env_policy_aetherc`, `api_selftest`, and stress `w15_sbx_callback_*` and `w15_sbx_thread_step`.
+- **Copying and sessions.** `Environment` is a plain copyable value; adding a pattern allocates a new array, so earlier copies keep their old list. Sessions snapshot the Environment into the interpreter `Runtime` at creation and follow the same call checks. `child()`/subset removal is implemented (wave 14). Wave 15 gives the host `Value` an opaque handle form (`is_handle`, `handle`) for struct/pointer capability values while keeping the scalar forms; a capability can be bound into a session and its fields read back. Tests are in `api_selftest` and stress `w15_host_api_cap_binding_c`.
 - **Stubbed in this pass.** `libAether::Sandbox::Pointer` does not exist; pointer source checks (item 4) are not implemented. `env.add_symbol<Symbol, [traits]>()` does not exist; only the generic kind-check hook reserves the name for pattern arguments (item 5). Forced block traits and comptime running of arbitrary host state beyond `apex_file`/includes are also remaining.
 
 ## Implementation decisions (second pass: steps 3 and 4)
@@ -165,7 +205,13 @@ Steps 3 (forced block traits) and 4 (pointer checks) are now implemented. The ea
   - **Lifetime and escape of `&`.** There is no lifetime analysis yet. Interpreter value cells live in the arena and never invalidate, and the host API `Value` carries only int, float and string, so a pointer cannot escape through return values or host bindings. Checking that an `&` does not outlive its sandboxed call (item 4) remains open.
   - **Pointers in structs handed from host or pre-existing state.** The host API cannot create or bind struct or pointer values, so only interpreter-created structs are checked. Injecting an already-built struct with pointer fields has no API path in this version.
   - **Extern functions returning structs with pointer fields.** Interpreter `router_extern` only supports scalar/string results, so those cannot be checked; pointer and function-pointer return types are rejected.
-  - **`Pointer(&x)` constructor-call syntax.** It is not wired; aggregate `.value = &x` is the accepted form. Reading `p.value` into another raw pointer is rejected by coercion, but raw dereference or arithmetic through the public `value` field is not restricted further in this version.
+  - **`Pointer(&x)` constructor-call syntax.** Wave 14 reviewed this item: the spec does not define constructor-call semantics, so aggregate `.value = &x` stays the accepted form and this remains open. Reading `p.value` into another raw pointer is rejected by coercion, but raw dereference or arithmetic through the public `value` field is not restricted further in this version.
   - **Library handle structs (wave 4).** A `libAether` struct whose pointer fields are all private is a handle: it is allowed as a value, but converting it to a pointer is denied as `handle as pointer`. A handle that outlives the sandboxed call stays open with the `&` lifetime rule.
-  - **Nested pointer fields.** A struct that contains another struct with a pointer field is reached only by constructing the inner struct, which is rejected, and there is no host path. Recursive field traversal is not done.
-  - **Earlier stubs still open.** Symlink/junction resolution and full Windows case/path rules (item 3); full comptime host-state confinement (item 6); stdio/argv/env/cwd capability decisions (item 7); thread step-limit integration (item 8); child/subset environments and capability values in bindings (item 9); callback hardening for non-capturing lambdas crossing out of a privileged body (item 2).
+  - **Nested pointer fields.** Wave 14 reviewed this item: the spec does not define recursive field checks or a host path for nested pointer structs, so it stays open. Constructing the inner struct is already rejected as `pointer in struct`.
+  - **Closed by wave 15.** Symlink/junction resolution and full Windows path rules (item 3); thread step-limit integration (item 8); capability values in session bindings (part of item 9); callback hardening for non-capturing lambdas crossing out of a privileged body (item 2). The remaining items at lines 204-210 are still open.
+
+## Implementation decisions (third pass: wave 14, capabilities and children)
+
+- **Declared stdio/argv/env/cwd capabilities (item 7).** Each defaults to needing a symbol. The patterns are `libAether::Sandbox::AllowStdio`, `AllowArgv`, `AllowEnv` and `AllowCwd`, installed with `make_symbol_available<...>()` or `allow_pattern("...")`. Matching is on a whole identifier inside a pattern. A restricted environment denies without the pattern: stdio (`print`/`printf`/`puts`) reports `R1025`, a `main` with parameters reports `R1026`, `getenv` reports `R1027`, and `getcwd` reports `R1028`. The CLI full preset is unrestricted and does not need patterns. The interpreter routes `getenv`/`getcwd` through the same checks. Both the interpreter host run and the AetherC host `Environment` test use the same runtime code and diagnostics.
+- **Comptime host-state confinement (item 6).** Comptime `host_lex` and `host_parse` only transform the source string passed to them; `apex_file` and `@static_include` reads use the `AllowDirectory` file map. Any extern call made during comptime goes through the same `allow_extern_c` and capability checks, so `getenv`/`getcwd` cannot escape the environment. There is no clock, environment or working-directory builtin in comptime without a declared capability. The remaining file-system hardening (symlink/junction and full Windows rules) stays with item 3.
+- **Child environments and subsets (item 9).** `Environment.child()` returns a copy with the parent's limits, flags and capability patterns and marks it as derived. A derived child can remove an exact pattern with `remove_pattern("pattern")`, but `make_symbol_available`/`allow_pattern` cannot add a capability, so a child is always a subset of its parent. Copies keep independent pattern arrays. Binding a host value into a session cannot carry a capability because the host `Value` has no struct or pointer form; that part stays open.

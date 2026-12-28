@@ -7,8 +7,8 @@ Design notes, 2026-12-24. This is library design, not a description of what Cat+
 ## Decided
 
 ### `libAether::HTML`
-- `libAether::HTML` is a small HTML builder. It appends escaped text, tags with attributes, and raw text, and returns an owned `libAether::String`.
-- `String` is the small owned byte string type in `include/libAether/HTML.xpp`. It is not a general text library.
+- `libAether::HTML` is a small HTML builder. It appends escaped text, tags with attributes, and raw text, and returns an owned `libAether::TL::String`.
+- `String` is the small owned byte string type in `include/libAether/TL/String.xpp` (included by `include/libAether/HTML.xpp`). It is not a general text library.
 - Methods live on the types and are called with `operator.` style: `Builder.text`, `Builder.raw`, `Builder.open`, `Builder.close`, `Builder.open_attr`, `Builder.begin`, `Builder.attr`, `Builder.end_begin`, and `Builder.build`. There are no free C-style html functions.
 - Escaping is correct by default. Text escapes `&`, `<`, `>`, `"`, and `'`. Attribute values use the same escaping. Tag and attribute names are trusted.
 - `raw` is the explicit escape hatch. It appends bytes without escaping.
@@ -24,7 +24,7 @@ Design notes, 2026-12-24. This is library design, not a description of what Cat+
 
 ### Tiny HTTP server
 - One server type in `libAether::Net` reads a request line and headers into a fixed 4096-byte buffer, dispatches to one handler `Response(Request)`, and writes one response. One handler, no middleware, no keep-alive.
-- `Request` carries method, path, version, and raw headers text. `Response` carries status, content type, and body (`libAether::String`). The handler returns a `Response`; the server writes and frees request and response strings.
+- `Request` carries method, path, version, and raw headers text. `Response` carries status, content type, and body (`libAether::TL::String`). The handler returns a `Response`; the server writes and frees request and response strings.
 - The response uses `HTTP/1.1`, `Content-Length`, `Content-Type`, `Connection: close`, and then closes the connection. Status reasons cover 200, 400, 404, and 500; other codes use `OK`.
 - The end-to-end test uses a single-process, goroutine-free helper: it connects before the server calls accept, because the listening socket backlog completes the TCP handshake. No second process, thread, or interpreter path is needed.
 

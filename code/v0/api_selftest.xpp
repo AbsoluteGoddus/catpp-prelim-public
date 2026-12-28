@@ -37,8 +37,8 @@ void check(bool cond, c8* name) {
     };
 };
 
-bool sv_has(libAether::v0::str::StrView hay, c8* needle) {
-    libAether::v0::str::StrView n = libAether::v0::str::from_cstr(needle);
+bool sv_has(libAether::TL::String::View hay, c8* needle) {
+    libAether::TL::String::View n = libAether::v0::str::from_cstr(needle);
     if n.length == 0 { return true; };
     if n.length > hay.length { return false; };
     for (usize i = 0; i + n.length <= hay.length; i = i + 1) {
@@ -52,12 +52,18 @@ bool sv_has(libAether::v0::str::StrView hay, c8* needle) {
 };
 
 i32 main(i32 argc, c8** argv) {
-    c8* src = "extern(\"C\") { i32 print(c8* fmt, ...); };\nu32 add(u32 a, u32 b) { return a + b; };\npub i32 main() { print(\"sum=%d\\n\", add(2, 3)); return 0; };\n";
+    c8* src = "extern(\"C\") { i32 print(c8* fmt, ...); };
+u32 add(u32 a, u32 b) { return a + b; };
+pub struct Cap { public: u32 id; };
+pub i32 main() { print(\"sum=%d\n\", add(2, 3)); return 0; };
+";
 
     // Safe Environment: captures output, blocks file reads, needs capabilities.
     catpp::Environment safe;
     safe.allow_extern_c = true;
+    safe.make_symbol_available<libAether::Sandbox::AllowStdio>();
     safe.make_symbol_available<memo::add>();
+    safe.make_symbol_available<memo::Cap>();
     catpp::Program p;
     let loaded = safe.load_source(libAether::v0::str::from_cstr(src), "memo.xpp", p);
     check(loaded, "load_source");
@@ -95,6 +101,16 @@ i32 main(i32 argc, c8** argv) {
     safe.exec(sess, "k = k + 1;", ev);
     safe.eval(sess, "add(k, 2)", ev);
     check(ev.ok && ev.val.i == 10, "exec state persists");
+
+    // Opaque capability value: a struct handle round-trips through a binding.
+    safe.eval(sess, "Cap { .id = 9 }", ev);
+    check(ev.ok && ev.val.is_handle && ev.val.handle != null, "eval returns opaque handle");
+    catpp::Bindings cb;
+    safe.bindings_new(cb);
+    safe.bindings_add(cb, "cap", ev.val);
+    check(safe.session_apply(sess, cb), "apply capability binding");
+    safe.eval(sess, "cap.id", ev);
+    check(ev.ok && !ev.val.is_handle && ev.val.i == 9, "read capability field from binding");
 
     // Default deny: a fresh Environment allows no program symbols.
     catpp::Environment deny;

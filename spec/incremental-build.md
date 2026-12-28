@@ -1,8 +1,8 @@
 # Incremental and hash-based builds design note
 
-Status: level 1 implemented (source hashes, manifest, module dirty set,
-parsed-source cache in `.catpp/cache/`). Level 2 (per-module C split and object
-cache) is not started.
+Status: level 1 and level 2 implemented (source hashes, manifest, module dirty
+set, parsed-source cache, per-module C split and object cache in `.catpp/cache/`).
+The per-module declaration header split (Item 3 below) is still open.
 
 ## 1. Where the time goes now
 
@@ -942,3 +942,86 @@ identical and 612/612 tests on stage 2; demos 20/20; stress 208/208; LSP build
 and `PASS lsp features` / `PASS lsp stress`; `api_selftest.sh` passed;
 `cache_ext_include.sh` passed with 63/63 modules rebuilt after a
 `csupport.h` change.
+
+## Round 15 optimization and series summary (2026-12-26)
+
+Round 15 was the last optimization round before feature work. It changed no
+language behavior and no cache file format. Same-source medians: warm no-op
+wall 519.0 -> 513.1 ms (-5.9 ms, -1.1%; paired 15-run median delta -12.7 ms),
+catpp timer 469 -> 469 ms; cold wall 5.25 -> 4.98 s, cold catpp timer
+1492 -> 1383 ms (-7.3%). Limits remain under 11 s cold and 1.2 s warm.
+
+### Wins
+
+1. `ae_binary_result_ctype` (binary emit path): callers now pass the already
+   computed left/right child types and untyped flags. `ae_expr_ctype_quiet`
+   calls 74,564 -> 58,656 (-21.3%), profile cycles 14.78M -> 12.97M (-12.2%).
+   `emit_core` profile 300.9M -> 299.6M cycles (-0.4%).
+2. `collect_free_cands` (free-call emit path): single-candidate results are
+   memoized in the existing lookup cache keyed by path, scope and a private
+   mask, so repeated call nodes skip the scope-chain walk and key rebuild.
+   Calls stay 31,922; profile cycles 31.10M -> 27.95M (-10.1%).
+3. `store_unit` (cold load): writes the parsed cache entry directly to its
+   final path instead of writing a temp file and renaming it. Cache bytes are
+   identical. Cold `load` 609.5 -> 554.5 ms (-9.0%), cold `catpp` timer
+   1492 -> 1383 ms (-7.3%). Cold `hash` stayed near 469 ms.
+4. `op_stmt_kind` range checks: call count unchanged at 614,550 and profile
+   cycles unchanged within noise (26.1M -> 26.4M; the instrumented wrapper
+   dominates). No timing gain; kept because it is equivalent and shorter.
+5. A memo cache for `expr_is_ref` was tried and reverted: cycle count rose
+   from 44.4M to 66.2M because most calls are unique and key checks cost more
+   than the lookup.
+
+### Gates
+
+613 tests pass with stage-2/stage-3 C identical in `bash selfhost.sh`; 20/20
+demos; LSP build and features/stress tests pass; `api_selftest.sh` passes;
+stress 208/208; `cache_ext_include.sh` passes (63/63 modules); analysis tests
+5/5 pass; old and new compilers emit identical single C for
+`code/v0/main.xpp`; cache files are identical (255 files; only the link stamp
+executable-mtime field differs).
+
+### Series summary: rounds 1 to 15
+
+Rounds 1 to 8 built the incremental build design and the first cache and
+frontend speed work. By round 6 the warm self-compile median was 1202.9 ms
+(round 7: 1108.6 ms); the round 9 profile then measured warm no-op 951 ms wall
+(797 ms catpp) and cold wall 6387 ms (6219 ms catpp). Rounds 9 to 15 were
+measured per round with the same harness:
+
+| Round | Warm wall old -> new | Cold wall old -> new | Main area |
+|---|---:|---:|---|
+| 9 | 951 -> 878 ms | 6387 -> 5779 ms | cache decode/write, AST merge, operator pass |
+| 10 | 694.5 -> 668.3 ms | 5258 -> 5048 ms | cache string inlining, type lookup, lambda skip |
+| 11 | 682.3 -> 597.3 ms | 5.04 -> 5.19 s (noise) | comptime, second analyze, type cache |
+| 12 | 598.5 -> 557.5 ms | 5.20 -> 5.26 s (noise) | ctype/qual caches, output building, type defs |
+| 13 | 563.2 -> 525.1 ms | 5.10 -> 5.23 s | typeof walks, warm load checksum, analyze skips |
+| 14 | 527.6 -> 514.8 ms | 5.09 -> 5.07 s | comptime call scan, resolve_type_text cache |
+| 15 | 519.0 -> 513.1 ms | 5.25 -> 4.98 s | binary ctype reuse, call candidates, cold store write |
+
+Across the measured optimization series warm no-op wall fell from about
+951 ms (round 9 start) to 513 ms, and cold wall from about 6.39 s to 4.98 s.
+The remaining warm catpp wall is mainly `emit` (~219 ms), `load` (~78 ms),
+`analyze` (~78 ms) and `comptime` (~47 ms), with `typeof` and `hash` at about
+16 ms each. The remaining cold catpp wall is mainly `load` (~555 ms), `hash`
+(~469 ms), `emit` (~211 ms), `analyze` (~78 ms) and `comptime` (~47 ms); the
+rest of cold wall is `gcc` and link.
+
+The incremental speed series is closed here. Small local changes now gain
+about 1% or less. Further gains need design changes, not more leaf tuning:
+
+- Emit: attach typed/ref and overload-resolution results to AST nodes with an
+  environment generation stamp, or lower to a typed IR, instead of looking up
+  types and candidates again for every node; split generated C per function
+  or type to make object-cache hits and parallel compile finer.
+- Cold load: read/parse modules in parallel and reduce per-file filesystem
+  latency by consolidating cache entries or one archive/bundle; that changes
+  the on-disk cache format.
+- Cold hash: write module C/meta files in parallel or store the previous C
+  hash and interface identity in cache metadata so unchanged files are reused
+  only when the source stamp matches; both change cache format or build flow.
+- Analyze/comptime: avoid the second full analyze after comptime by carrying
+  analysis results across passes or lowering once to a typed form; the
+  operator walk/lower split remains the main analyze cost.
+- Warm hash: reuse the previous SHA result when the generated header and
+  includes are unchanged; this needs a trusted stamp in cache metadata.

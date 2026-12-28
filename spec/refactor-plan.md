@@ -137,3 +137,47 @@ The X++ class refactor is done. The remaining free `calls.xpp` helpers stay free
 `interp_type_name_by_node`, `eval_atomic_method`, `interp_is_thread_create_name`,
 `eval_thread_create`, `eval_thread_wait`, `eval_thread_method`, plus `tb_hex`,
 `tb_f64_prec`, `tb_f64` (no interpreter use).
+
+## Generator and Program helper refactor (rounds 1-15)
+
+Rounds 1-2 moved Program helpers to methods: 18 functions in `process/program.xpp`
+(8 new methods and 10 removed duplicate wrappers) and 10 lookup/collection functions
+in `process/collect.xpp`; the `provide_add` wrapper was removed. They also moved 6
+output and cache functions into `Generator` methods.
+
+Rounds 3-15 moved all 245 remaining free `Generator*` helpers into `Generator`
+methods. By source file: `generator.xpp` 76 (82 with round 2), `symbols.xpp` 26,
+`types.xpp` 22, `decls.xpp` 12, `stmts.xpp` 5, `apex_bridge.xpp` 1, `driver.xpp` 1,
+`exprs.xpp` 62, and `overloads.xpp` 40. All 251 Generator helpers and 28 Program
+functions are methods now; no free `Generator*` helper remains in the compiler.
+The rounds tracked 3,134 call-site updates. Generated C for `tests/tester.xpp` and
+`tests/apex_api_c` stayed byte-identical, and the cache compare stayed at 259 files
+with 0 differences.
+
+Round commits:
+
+- Round 1: `4f5bce5` (Program methods for process functions)
+- Round 2: `ad6e0d4` (Program and Generator methods)
+- Round 3: `bed807e` (Generator output and index methods)
+- Round 4: `a8578d8` (Generator find methods)
+- Round 5: `02f4604` (Generator emit methods)
+- Round 6: `4b06abc` (Generator emit helpers)
+- Round 7: `c9adfef` (Generator call and lambda emit methods)
+- Round 8: `4be7bf9` (Generator declaration and core emit methods)
+- Round 9: `30c2190` (Generator name, path, and final emit methods)
+- Round 10: `b57f909` (finish symbol and type helpers)
+- Round 11: `e35f2c1` (close small files and start environment and lambda helpers)
+- Round 12: `deeaf98` (Generator generic type and inference methods)
+- Round 13: `c7ed517` (finish exprs thread/variable helpers and start overload group 1)
+- Round 14: `d117552` (finish exprs and move overload contract helpers)
+- Round 15: this commit (finish overload group 2 and close the Generator refactor)
+
+Final timing check on this host: warm wall median 527.0 ms new vs 531.2 ms old
+(Catpp warm timer 484 ms for both); an earlier sample was 552.9 ms vs 543.8 ms
+with timer 500 ms for both. Cold wall median 5805.6 ms new vs 5574.3 ms old
+(Catpp cold timer 1461.5 ms vs 1336.0 ms); an earlier sample was 6067.0 ms vs
+5894.3 ms. Wall samples were noisy (warm up to 594.7 ms, cold 5717.1-6078.1 ms).
+All values stay inside the limits: warm under 1.2 s, cold under 11 s. The final
+gates passed: 617 tests in both backends, identical stage-2/stage-3 C, demos 20/20,
+stress 208/208, LSP build plus features and stress, `api_selftest.sh`,
+`cache_ext_include.sh` (63/63 modules), and analysis build plus tests 5/5.

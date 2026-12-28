@@ -1,5 +1,7 @@
 // Shared OS layer for libAether::async. Declarations only: every function
 // declared here is a C library or Win32 entry point; the logic lives in X++.
+@c_include: ["../../catpp_async_os.h"];
+@c_include: ["../../catpp_async_os.h"];
 @static_include: ["../v0.xpp"];
 
 pub module libAether {
@@ -10,34 +12,34 @@ pub module libAether {
             void* calloc(usize count, usize size);
             void exit(i32 code);
 
-            void* CreateThread(void* attrs, usize stack, u32(void*) start, void* param, u32 flags, u32* tid);
-            u32 WaitForSingleObject(void* handle, u32 ms);
-            u32 CloseHandle(void* handle);
-            u32 GetCurrentThreadId();
-            void ExitThread(u32 code);
-            void Sleep(u32 ms);
-            u32 SwitchToThread();
+            void* catpp_os_create_thread(void* attrs, usize stack, u32(void*) start, void* param, u32 flags, u32* tid);
+            u32 catpp_os_wait_single(void* handle, u32 ms);
+            i32 catpp_os_close_handle(void* handle);
+            u32 catpp_os_current_thread_id();
+            void catpp_os_exit_thread(u32 code);
+            void catpp_os_sleep(u32 ms);
+            u32 catpp_os_switch_to_thread();
 
-            void InitializeSRWLock(void* lock);
-            void AcquireSRWLockExclusive(void* lock);
-            void ReleaseSRWLockExclusive(void* lock);
-            void InitializeConditionVariable(void* cond);
-            u32 SleepConditionVariableSRW(void* cond, void* lock, u32 ms, u32 flags);
-            void WakeAllConditionVariable(void* cond);
+            void catpp_os_srw_init(void* lock);
+            void catpp_os_srw_lock(void* lock);
+            void catpp_os_srw_unlock(void* lock);
+            void catpp_os_cv_init(void* cond);
+            u32 catpp_os_cv_wait(void* cond, void* lock, u32 ms, u32 flags);
+            void catpp_os_cv_wake_all(void* cond);
 
-            i32 _InterlockedCompareExchange(i32* target, i32 value, i32 compare);
-            i32 _InterlockedExchange(i32* target, i32 value);
-            i32 _InterlockedExchangeAdd(i32* target, i32 value);
-            i64 _InterlockedCompareExchange64(i64* target, i64 value, i64 compare);
-            i64 _InterlockedExchange64(i64* target, i64 value);
-            i64 _InterlockedExchangeAdd64(i64* target, i64 value);
+            i32 catpp_os_interlocked_cmp_xchg(i32* target, i32 value, i32 compare);
+            i32 catpp_os_interlocked_xchg(i32* target, i32 value);
+            i32 catpp_os_interlocked_add(i32* target, i32 value);
+            i64 catpp_os_interlocked_cmp_xchg64(i64* target, i64 value, i64 compare);
+            i64 catpp_os_interlocked_xchg64(i64* target, i64 value);
+            i64 catpp_os_interlocked_add64(i64* target, i64 value);
 
-            void* GetStdHandle(i32 which);
-            u32 WriteFile(void* handle, void* data, u32 count, u32* written, void* overlapped);
+            void* catpp_os_get_std_handle(i32 which);
+            u32 catpp_os_write_file(void* handle, void* data, u32 count, u32* written, void* overlapped);
 
-            u32 TlsAlloc();
-            void* TlsGetValue(u32 slot);
-            u32 TlsSetValue(u32 slot, void* value);
+            u32 catpp_os_tls_alloc();
+            void* catpp_os_tls_get_value(u32 slot);
+            u32 catpp_os_tls_set_value(u32 slot, void* value);
         };
 
         pub struct ThreadState {
@@ -66,42 +68,42 @@ pub module libAether {
         pub u32 async_tls_slot() {
             u32 slot = g_tls_slot;
             if slot != 4294967295 { return slot; };
-            while _InterlockedCompareExchange(&g_tls_guard, 1, 0) != 0 {
-                SwitchToThread();
+            while catpp_os_interlocked_cmp_xchg(&g_tls_guard, 1, 0) != 0 {
+                catpp_os_switch_to_thread();
             };
             slot = g_tls_slot;
             if slot == 4294967295 {
-                slot = TlsAlloc();
+                slot = catpp_os_tls_alloc();
                 if slot != 4294967295 { g_tls_slot = slot; };
             };
-            _InterlockedExchange(&g_tls_guard, 0);
+            catpp_os_interlocked_xchg(&g_tls_guard, 0);
             return g_tls_slot;
         };
 
         pub ThreadState* async_current_thread() {
             u32 slot = async_tls_slot();
             if slot == 4294967295 { return null; };
-            return (ThreadState*)TlsGetValue(slot);
+            return (ThreadState*)catpp_os_tls_get_value(slot);
         };
 
         pub u64 async_self_id() {
-            return u64(GetCurrentThreadId());
+            return u64(catpp_os_current_thread_id());
         };
 
         pub void async_lock(ThreadState* s) {
-            AcquireSRWLockExclusive(&s->lock);
+            catpp_os_srw_lock(&s->lock);
         };
 
         pub void async_unlock(ThreadState* s) {
-            ReleaseSRWLockExclusive(&s->lock);
+            catpp_os_srw_unlock(&s->lock);
         };
 
         pub void async_wait_cv(ThreadState* s) {
-            SleepConditionVariableSRW(&s->cond, &s->lock, 4294967295, 0);
+            catpp_os_cv_wait(&s->cond, &s->lock, 4294967295, 0);
         };
 
         pub void async_broadcast(ThreadState* s) {
-            WakeAllConditionVariable(&s->cond);
+            catpp_os_cv_wake_all(&s->cond);
         };
 
         pub u32 async_strlen(c8* s) {
@@ -111,9 +113,9 @@ pub module libAether {
         };
 
         pub void async_write_err(c8* s) {
-            void* h = GetStdHandle(-12);
+            void* h = catpp_os_get_std_handle(-12);
             u32 written = 0;
-            WriteFile(h, (void*)s, async_strlen(s), &written, null);
+            catpp_os_write_file(h, (void*)s, async_strlen(s), &written, null);
         };
 
         // Fatal runtime error in the same format as the old C helper, then exit(1).

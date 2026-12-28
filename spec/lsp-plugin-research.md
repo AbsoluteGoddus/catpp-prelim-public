@@ -20,7 +20,7 @@ Scope: research only. No Catpp product code, LSP server code or store binary cha
 | Item | Observed value |
 |---|---|
 | RustRover | `2026.3.3`, build `RR-263.9005.96` |
-| RustRover install | `RustRover` |
+| RustRover install | `C:\Users\absol\AppData\Local\Programs\RustRover` |
 | LSP4IJ | `0.31.0` |
 | LSP4IJ jar | `%APPDATA%\JetBrains\RustRover2026.3\plugins\lsp4ij\lib\lsp4ij-0.31.0.jar` |
 | LSP4IJ manifest | `Version: 0.31.0`, platform `2025.3`; plugin.xml `since-build="253"` |

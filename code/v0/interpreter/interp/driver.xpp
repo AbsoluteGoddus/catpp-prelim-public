@@ -55,6 +55,10 @@ pub i64 run_with_program_rt(process::Program& prog, ast::AstUnit* units, usize c
     p.scopes = null;
     p.scopes_len = 0;
     p.scopes_cap = 0;
+    p.dtors = null;
+    p.dtors_len = 0;
+    p.dtors_cap = 0;
+    p.defer_body_dtors = false;
     p.this_cell = null;
     p.cur_qname = sve();
     p.failed = false;
@@ -66,6 +70,8 @@ pub i64 run_with_program_rt(process::Program& prog, ast::AstUnit* units, usize c
     p.mono.init();
     p.prog = &prog;
     p.arena = &a;
+    p.src_units = null;
+    p.src_unit_count = 0;
     p.unit_bases = null;
     p.unit_count = 0;
     p.ambiguous = false;
@@ -98,6 +104,7 @@ pub i64 run_with_program_rt(process::Program& prog, ast::AstUnit* units, usize c
     p.ct_call_disp = source::span_make(0, 0, 0);
     p.ct_parent_frame = 0;
     p.trait_active = false;
+    p.trait_hoist = false;
     p.trait_target = 0;
     p.trait_app = source::span_make(0, 0, 0);
     p.trait_def = source::span_make(0, 0, 0);
@@ -129,9 +136,8 @@ pub i64 run_with_program_rt(process::Program& prog, ast::AstUnit* units, usize c
     register_program(p, a, prog, units, count);
     ensure_exec_result_type(p, a);
     ensure_apex_match_type(p, a);
-    ensure_apex_slot_type(p, a);
+    ensure_var_type(p, a);
     ensure_pattern_type(p, a);
-    ensure_apex_result_type(p, a);
     ensure_apex_cache_stats_type(p, a);
     init_globals_prog(p, a, prog);
     if p.failed { return 1; };
@@ -150,6 +156,10 @@ pub i64 run_with_program_rt(process::Program& prog, ast::AstUnit* units, usize c
         return 1;
     };
     u32 nargs = fixed_param_count(p, entry->node_id);
+    if nargs > 0 && p.policy_on && !policy_capability_allowed(p.policy_patterns, p.policy_patterns_len, "AllowArgv") {
+        rt(p, a, 10026, source::span_make(0, 0, 0), "argv capability is not available in this environment; allow it with make_symbol_available<libAether::Sandbox::AllowArgv>() or declare `main()` without parameters");
+        return 1;
+    };
     u32* argids = null;
     interp::Value* vals = null;
     if nargs > 0 {
@@ -158,7 +168,7 @@ pub i64 run_with_program_rt(process::Program& prog, ast::AstUnit* units, usize c
         if argids == null || vals == null { rt(p, a, 10007, source::span_make(0, 0, 0), "out of memory"); return 1; };
         let str_args = false;
         if nargs == 1 && p.prog != null {
-            str_args = process::main_param_is_str_array(*p.prog, a, param_type_at(p, entry->node_id, 0));
+            str_args = (*p.prog).main_param_is_str_array(a, param_type_at(p, entry->node_id, 0));
         };
         if nargs == 1 && str_args {
             vals[0] = make_argv(a, argc, argv);
@@ -169,6 +179,8 @@ pub i64 run_with_program_rt(process::Program& prog, ast::AstUnit* units, usize c
     };
     p.policy_skip_entry = true;
     Value r = p.call_user(a, entry, null, argids, nargs, vals, source::span_make(0, 0, 0), null, 0);
+    if p.failed { return 1; };
+    run_dtors_to(p, 0, source::span_make(0, 0, 0));
     if p.failed { return 1; };
     if value_is_int(r) { return value_i(r); };
     return 0;
@@ -198,9 +210,10 @@ pub ast::AstUnit merge_units(ast::AstUnit* units, usize count, libAether::v0::al
     usize total = 1;
     for (usize u = 0; u < count; u = u + 1) { total = total + units[u].len; };
     ast::AstUnit out;
-    out.nodes = libAether::v0::alloc::arena_alloc_type<ast::AstNode>(a, total);
+    usize cap_total = total + total / 8 + 4096;
+    out.nodes = libAether::v0::alloc::arena_alloc_type<ast::AstNode>(a, cap_total);
     out.len = 0;
-    out.cap = total;
+    out.cap = cap_total;
     if out.nodes == null { out.len = 0; out.cap = 0; return out; };
     ast::AstNode root;
     root.kind = ast::NodeKind::Module;
@@ -226,12 +239,12 @@ pub ast::AstUnit merge_units(ast::AstUnit* units, usize count, libAether::v0::al
         ast::AstUnit* src = &units[u];
         if src->len == 0 { continue; };
         usize base = out.len;
+        libAether::v0::mem::copy((u8*)&out.nodes[base], (u8*)src->nodes, sizeof(ast::AstNode) * src->len);
         for (usize i = 0; i < src->len; i = i + 1) {
-            ast::AstNode n = src->nodes[i];
-            if n.parent == 0 { n.parent = 1; } else { n.parent = u32(base) + n.parent; };
-            if n.first_child != 0 { n.first_child = u32(base) + n.first_child; };
-            if n.next_sibling != 0 { n.next_sibling = u32(base) + n.next_sibling; };
-            out.nodes[base + i] = n;
+            ast::AstNode* n = &out.nodes[base + i];
+            if n->parent == 0 { n->parent = 1; } else { n->parent = u32(base) + n->parent; };
+            if n->first_child != 0 { n->first_child = u32(base) + n->first_child; };
+            if n->next_sibling != 0 { n->next_sibling = u32(base) + n->next_sibling; };
         };
         out.len = base + src->len;
         u32 root_id = u32(base) + 1;
@@ -280,6 +293,10 @@ pub Interp* session_new(libAether::v0::alloc::Arena& a, process::Program& prog, 
     p.scopes = null;
     p.scopes_len = 0;
     p.scopes_cap = 0;
+    p.dtors = null;
+    p.dtors_len = 0;
+    p.dtors_cap = 0;
+    p.defer_body_dtors = false;
     p.this_cell = null;
     p.cur_qname = sve();
     p.failed = false;
@@ -291,6 +308,8 @@ pub Interp* session_new(libAether::v0::alloc::Arena& a, process::Program& prog, 
     p.mono.init();
     p.prog = &prog;
     p.arena = &a;
+    p.src_units = null;
+    p.src_unit_count = 0;
     p.unit_bases = null;
     p.unit_count = 0;
     p.ambiguous = false;
@@ -323,6 +342,7 @@ pub Interp* session_new(libAether::v0::alloc::Arena& a, process::Program& prog, 
     p.ct_call_disp = source::span_make(0, 0, 0);
     p.ct_parent_frame = 0;
     p.trait_active = false;
+    p.trait_hoist = false;
     p.trait_target = 0;
     p.trait_app = source::span_make(0, 0, 0);
     p.trait_def = source::span_make(0, 0, 0);
@@ -350,21 +370,20 @@ pub Interp* session_new(libAether::v0::alloc::Arena& a, process::Program& prog, 
     register_program(p, a, prog, units, count);
     ensure_exec_result_type(p, a);
     ensure_apex_match_type(p, a);
-    ensure_apex_slot_type(p, a);
+    ensure_var_type(p, a);
     ensure_pattern_type(p, a);
-    ensure_apex_result_type(p, a);
     ensure_apex_cache_stats_type(p, a);
     init_globals_prog(p, a, prog);
     return pp;
 };
 
-pub void session_bind(Interp& p, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView name, Value v) {
+pub void session_bind(Interp& p, libAether::v0::alloc::Arena& a, libAether::TL::String::View name, Value v) {
     bind_new(p, a, name, v);
 };
 
 // Evaluates a snippet (expression or statements) in a Session. Returns 0 on
 // success, or the runtime/diagnostic code. Output goes through p.rt limits.
-pub u32 session_eval(Interp& p, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView text, Value& out, libAether::v0::str::StrView& msg) {
+pub u32 session_eval(Interp& p, libAether::v0::alloc::Arena& a, libAether::TL::String::View text, Value& out, libAether::TL::String::View& msg) {
     if p.rt != null { p.rt->steps = 0; };
     out = val_void();
     msg = sve();

@@ -36,7 +36,7 @@ bool trait_decl_kw_at(Parser& p, usize off) {
     if p.kw_at(off, "namespace") || p.kw_at(off, "module") { return true; };
 return false; };
 
-bool trait_name_known(Parser& p, libAether::v0::str::StrView name) {
+bool trait_name_known(Parser& p, libAether::TL::String::View name) {
     for (usize i = 0; i < p.trait_len && i < 64; i = i + 1) {
         if libAether::v0::str::eq(p.trait_names[i], name) { return true; };
     };
@@ -53,7 +53,7 @@ bool trait_apply_ahead(Parser& p, bool allow_block, bool allow_decl) {
     let second_args = false;
     usize first_s = q.pos;
     usize first_e = q.pos;
-    libAether::v0::str::StrView first_name = empty_sv();
+    libAether::TL::String::View first_name = empty_sv();
     while true {
         if q.kind() != token::TokenKind::Ident { return false; };
         if trait_reserved_kw(q, 0) { return false; };
@@ -105,7 +105,7 @@ bool trait_apply_ahead(Parser& p, bool allow_block, bool allow_decl) {
     if nspec == 2 && !first_args && second_args && !trait_name_known(p, first_name) { return false; };
 return false; };
 
-void trait_remember(Parser& p, libAether::v0::str::StrView name) {
+void trait_remember(Parser& p, libAether::TL::String::View name) {
     if p.trait_names != null && p.trait_len < 64 {
         p.trait_names[p.trait_len] = name;
         p.trait_len = p.trait_len + 1;
@@ -124,7 +124,7 @@ u32 parse_trait_decl(Parser& p) {
         p.err_expected(2006, "a trait name", "write `trait name(params) { ... };`");
         return p.error_recover("bad trait", start);
     };
-    libAether::v0::str::StrView name = p.cur().text;
+    libAether::TL::String::View name = p.cur().text;
     p.adv();
     u32 fn_id = p.mk_node(ast::NodeKind::Function, p.span_between(start, p.pos), name, libAether::v0::str::from_cstr("void"));
     p.unit->set_trait(fn_id);
@@ -156,14 +156,20 @@ void parse_trait_type_args(Parser& p, u32 ta) {
     usize seg = p.pos + 1;
     i32 depth = 0;
     i32 pdepth = 0;
+    i32 bdepth = 0;
+    i32 sdepth = 0;
     usize i = seg;
     while i < close {
         token::TokenKind k = p.tokens->items[i].kind;
-        if k == token::TokenKind::Lt { depth = depth + 1; }
-        else if k == token::TokenKind::Gt { depth = depth - 1; }
+        if k == token::TokenKind::Lt && pdepth == 0 && bdepth == 0 && sdepth == 0 { depth = depth + 1; }
+        else if k == token::TokenKind::Gt && pdepth == 0 && bdepth == 0 && sdepth == 0 { depth = depth - 1; }
         else if k == token::TokenKind::LParen { pdepth = pdepth + 1; }
         else if k == token::TokenKind::RParen { pdepth = pdepth - 1; }
-        else if k == token::TokenKind::Comma && depth == 0 && pdepth == 0 {
+        else if k == token::TokenKind::LBrace { bdepth = bdepth + 1; }
+        else if k == token::TokenKind::RBrace { bdepth = bdepth - 1; }
+        else if k == token::TokenKind::LBracket { sdepth = sdepth + 1; }
+        else if k == token::TokenKind::RBracket { sdepth = sdepth - 1; }
+        else if k == token::TokenKind::Comma && depth == 0 && pdepth == 0 && bdepth == 0 && sdepth == 0 {
             if i > seg {
                 source::Span sp = p.span_between(seg, i);
                 u32 an = p.add_node(ta, ast::NodeKind::TypeArg, sp, p.text_between(seg, i), empty_sv());
@@ -186,7 +192,7 @@ u32 parse_trait_spec(Parser& p) {
         p.err_expected(2006, "a trait name", "write a trait name before the block");
         return ta;
     };
-    libAether::v0::str::StrView name = parse_path_text(p);
+    libAether::TL::String::View name = parse_path_text(p);
     ast::AstNode* tn = p.unit->get(ta);
     if tn != null { tn->text = name; };
     if p.kind() == token::TokenKind::Lt { parse_trait_type_args(p, ta); };
@@ -251,7 +257,7 @@ u32 parse_trait_apply_chain(Parser& p, bool allow_block, bool allow_decl) {
                     usize pa = scan_angles(p);
                     if pa != 0 { p.pos = pa; };
                 };
-                libAether::v0::str::StrView tname = p.text_between(ts, p.pos);
+                libAether::TL::String::View tname = p.text_between(ts, p.pos);
                 u32 tr = p.add_node(ta, ast::NodeKind::Ident, p.span_between(ts, p.pos), tname, empty_sv());
                 p.eat(token::TokenKind::Semi);
                 p.set_span(ta, p.span_between(chain_start, p.pos));
@@ -268,6 +274,8 @@ u32 parse_trait_apply_chain(Parser& p, bool allow_block, bool allow_decl) {
 
 u32 parse_item_core(Parser& p) {
     usize start = p.pos;
+    if p.kind() == token::TokenKind::HashIdent && text::sv_eq_cstr(p.cur().text, "#demote") { return parse_diag_directive(p, false, true); };
+    if p.kind() == token::TokenKind::HashIdent && text::sv_eq_cstr(p.cur().text, "#promote") { return parse_diag_directive(p, true, true); };
     if p.kind() == token::TokenKind::At { return parse_attribute(p); };
     // tolerant prefixes
     let guard = 0;
