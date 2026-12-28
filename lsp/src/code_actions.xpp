@@ -1,0 +1,387 @@
+// Quick fixes: missing semicolon, misspelled keyword, unknown type,
+// unknown field on a known struct/class, and macro expansion.
+pub module lsp_code_actions {
+    workspace::JsonWriter jw;
+    @static_root: true;
+
+struct SeenAction {
+        public:
+    u32 tag;
+    u32 start;
+    u32 end;
+};
+
+bool action_seen(SeenAction* seen, u32& seen_n, u32 tag, u32 s, u32 e) {
+    for (u32 i = 0; i < seen_n; i = i + 1) {
+        if seen[i].tag == tag && seen[i].start == s && seen[i].end == e { return true; };
+    };
+    if seen_n < 64 {
+        seen[seen_n] = SeenAction { .tag = tag, .start = s, .end = e };
+        seen_n = seen_n + 1;
+    };
+    return false;
+};
+
+void emit_edit(libAether::v0::alloc::Arena& a, text::TextBuf& b, bool& first, c8* title, query::Doc& d, u32 s, u32 e, libAether::v0::str::StrView new_text) {
+    if !first { b.putc(a, ','); };
+    first = false;
+    jw.str(a, b, "{\"title\":");
+    jw.sv(a, b, workspace::csv(title));
+    jw.str(a, b, ",\"kind\":\"quickfix\",\"edit\":{\"documentChanges\":[{\"textDocument\":{\"uri\":");
+    jw.sv(a, b, d.uri);
+    jw.str(a, b, ",\"version\":null},\"edits\":[{\"range\":");
+    b.view_add(a, workspace::range_json(a, d, s, e));
+    jw.str(a, b, ",\"newText\":");
+    jw.sv(a, b, new_text);
+    jw.str(a, b, "}]}],\"changes\":{");
+    jw.sv(a, b, d.uri);
+    jw.str(a, b, ":[{\"range\":");
+    b.view_add(a, workspace::range_json(a, d, s, e));
+    jw.str(a, b, ",\"newText\":");
+    jw.sv(a, b, new_text);
+    jw.str(a, b, "}]}}}");
+};
+
+void emit_insert_semi(libAether::v0::alloc::Arena& a, text::TextBuf& b, bool& first, query::Doc& d, u32 at) {
+    if !first { b.putc(a, ','); };
+    first = false;
+    jw.str(a, b, "{\"title\":\"Insert `;`\",\"kind\":\"quickfix\",\"edit\":{\"changes\":{");
+    jw.sv(a, b, d.uri);
+    jw.str(a, b, ":[{\"range\":");
+    b.view_add(a, workspace::range_json(a, d, at, at));
+    jw.str(a, b, ",\"newText\":\";\"}]}},\"data\":{\"uri\":");
+    jw.sv(a, b, d.uri);
+    jw.str(a, b, ",\"start\":");
+    jw.num(a, b, i64(at));
+    jw.str(a, b, "}");
+    // Attach the matching parser diagnostic when present.
+    for (usize di = 0; di < d.diags.len; di = di + 1) {
+        diag::Diagnostic one = d.diags.items[di];
+        if one.code == 2003 && one.span.start == at {
+            jw.str(a, b, ",\"diagnostics\":[");
+            workspace::write_diag_obj(a, b, d, one);
+            jw.str(a, b, "]");
+            break;
+        };
+    };
+    jw.str(a, b, "}");
+};
+
+bool keyword_close(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView cand, c8* kw, u32& out_dist) {
+    let k = workspace::csv(kw);
+    if workspace::seq(cand, k) { return false; };
+    u32 d = lsp_common::edit_distance(a, cand, k);
+    u32 maxd = 1;
+    if cand.length >= 5 { maxd = 2; };
+    if cand.length >= 8 { maxd = 3; };
+    if d == 0 || d > maxd { return false; };
+    out_dist = d;
+    return true;
+};
+
+bool suggest_keyword(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView cand, libAether::v0::str::StrView& out) {
+    if cand.length < 3 || lsp_common::is_keyword_sv(cand) { return false; };
+    if cand.data[0] >= 65 && cand.data[0] <= 90 { return false; };
+    u32 best = 999;
+    let found = false;
+    // Declaration and common statement keywords.
+    u32 dt = 0;
+        if keyword_close(a, cand, "struct", dt) && dt < best { best = dt; out = workspace::csv("struct"); found = true; };
+        if keyword_close(a, cand, "enum", dt) && dt < best { best = dt; out = workspace::csv("enum"); found = true; };
+        if keyword_close(a, cand, "class", dt) && dt < best { best = dt; out = workspace::csv("class"); found = true; };
+        if keyword_close(a, cand, "namespace", dt) && dt < best { best = dt; out = workspace::csv("namespace"); found = true; };
+        if keyword_close(a, cand, "module", dt) && dt < best { best = dt; out = workspace::csv("module"); found = true; };
+        if keyword_close(a, cand, "extension", dt) && dt < best { best = dt; out = workspace::csv("extension"); found = true; };
+        if keyword_close(a, cand, "extend", dt) && dt < best { best = dt; out = workspace::csv("extend"); found = true; };
+        if keyword_close(a, cand, "trait", dt) && dt < best { best = dt; out = workspace::csv("trait"); found = true; };
+        if keyword_close(a, cand, "comptime", dt) && dt < best { best = dt; out = workspace::csv("comptime"); found = true; };
+        if keyword_close(a, cand, "pub", dt) && dt < best { best = dt; out = workspace::csv("pub"); found = true; };
+        if keyword_close(a, cand, "public", dt) && dt < best { best = dt; out = workspace::csv("public"); found = true; };
+        if keyword_close(a, cand, "private", dt) && dt < best { best = dt; out = workspace::csv("private"); found = true; };
+        if keyword_close(a, cand, "static", dt) && dt < best { best = dt; out = workspace::csv("static"); found = true; };
+        if keyword_close(a, cand, "const", dt) && dt < best { best = dt; out = workspace::csv("const"); found = true; };
+        if keyword_close(a, cand, "let", dt) && dt < best { best = dt; out = workspace::csv("let"); found = true; };
+        if keyword_close(a, cand, "extern", dt) && dt < best { best = dt; out = workspace::csv("extern"); found = true; };
+        if keyword_close(a, cand, "return", dt) && dt < best { best = dt; out = workspace::csv("return"); found = true; };
+        if keyword_close(a, cand, "while", dt) && dt < best { best = dt; out = workspace::csv("while"); found = true; };
+        if keyword_close(a, cand, "using", dt) && dt < best { best = dt; out = workspace::csv("using"); found = true; };
+        if keyword_close(a, cand, "emit", dt) && dt < best { best = dt; out = workspace::csv("emit"); found = true; };
+        if keyword_close(a, cand, "provide", dt) && dt < best { best = dt; out = workspace::csv("provide"); found = true; };
+        if keyword_close(a, cand, "require", dt) && dt < best { best = dt; out = workspace::csv("require"); found = true; };
+    if keyword_close(a, cand, "define", dt) && dt < best { best = dt; out = workspace::csv("define"); found = true; };
+    return found;
+};
+
+void add_keyword_actions(libAether::v0::alloc::Arena& a, text::TextBuf& b, bool& first, query::Doc& d, u32 at, SeenAction* seen, u32& seen_n) {
+    usize ti = query::token_lower_bound(d, at);
+    let from = i64(ti) - 6;
+    if from < 1 { from = 1; };
+    let to = i64(ti) + 1;
+    if to >= i64(d.tokens.len) { to = i64(d.tokens.len) - 1; };
+    for (i64 k = from; k <= to; k = k + 1) {
+        token::Token t = d.tokens.items[usize(k)];
+        if t.kind != token::TokenKind::Ident { continue; };
+        let sug = workspace::esv();
+        if !suggest_keyword(a, t.text, sug) { continue; };
+        if action_seen(seen, seen_n, 2, t.span.start, t.span.end) { continue; };
+        text::TextBuf title;
+        title.init();
+        title.str(a, "Replace `");
+        title.view_add(a, t.text);
+        title.str(a, "` with `");
+        title.view_add(a, sug);
+        title.str(a, "`");
+        emit_edit(a, b, first, title.data, d, t.span.start, t.span.end, sug);
+    };
+};
+
+bool token_at_range_start(query::Doc& d, u32 rs, u32 re, token::Token& out) {
+    token::Token t = query::token_at(d, rs);
+    if t.kind != token::TokenKind::Eof { out = t; return true; };
+    if re > rs {
+        token::Token t2 = query::token_at(d, re - 1);
+        if t2.kind != token::TokenKind::Eof { out = t2; return true; };
+    };
+    usize ti = query::token_lower_bound(d, rs);
+    if ti < d.tokens.len && d.tokens.items[ti].kind != token::TokenKind::Eof {
+        t = d.tokens.items[ti];
+        if t.span.start <= re { out = t; return true; };
+    };
+    return false;
+};
+
+void add_unknown_type_actions(libAether::v0::alloc::Arena& a, text::TextBuf& b, bool& first, Workspace& s, query::Doc& d, i64 didx, token::Token t, SeenAction* seen, u32& seen_n) {
+    if t.kind != token::TokenKind::Ident { return; };
+    if lsp_common::is_keyword_sv(t.text) || token::token_is_type_keyword(t.text) { return; };
+    usize ti = query::token_lower_bound(d, t.span.start);
+    if ti == 0 || ti + 1 >= d.tokens.len { return; };
+    token::Token next = d.tokens.items[ti + 1];
+    if next.kind != token::TokenKind::Ident { return; };
+    if lsp_common::is_keyword_sv(next.text) { return; };
+    // Type position: previous token is a boundary or modifier, and the token
+    // after the declared name ends the declaration or starts a function.
+    if ti >= 1 {
+        token::TokenKind pk = d.tokens.items[ti - 1].kind;
+        if pk == token::TokenKind::Dot || pk == token::TokenKind::Arrow || pk == token::TokenKind::ColonColon { return; };
+    };
+    if ti + 2 >= d.tokens.len { return; };
+    token::Token after = d.tokens.items[ti + 2];
+    let after_ok = false;
+    if after.kind == token::TokenKind::Semi || after.kind == token::TokenKind::Assign || after.kind == token::TokenKind::Comma || after.kind == token::TokenKind::RParen || after.kind == token::TokenKind::LBracket || after.kind == token::TokenKind::LParen { after_ok = true; };
+    if !after_ok { return; };
+    // Known type check.
+    for (usize di = 0; di < s.docs.len; di = di + 1) {
+        query::Doc& od = s.docs.data[di];
+        for (usize k = 0; k < od.sym_count; k = k + 1) {
+            query::Symbol& sy = od.syms[k];
+            if lsp_common::is_type_symbol_kind(sy.kind) && workspace::seq(sy.name, t.text) { return; };
+        };
+    };
+    // Find closest type symbol name in the workspace index.
+    let found = false;
+    u32 best = 999;
+    let best_name = workspace::esv();
+    for (usize di = 0; di < s.docs.len; di = di + 1) {
+        query::Doc& od = s.docs.data[di];
+        for (usize k = 0; k < od.sym_count; k = k + 1) {
+            query::Symbol& sy = od.syms[k];
+            if !lsp_common::is_type_symbol_kind(sy.kind) { continue; };
+            if workspace::seq(sy.name, t.text) { return; };
+            u32 dist = lsp_common::edit_distance(a, t.text, sy.name);
+            u32 maxd = 1;
+            if t.text.length >= 4 { maxd = 2; };
+            if t.text.length >= 7 { maxd = 3; };
+            if dist <= maxd && dist < best { best = dist; best_name = sy.name; found = true; };
+        };
+    };
+    if !found { return; };
+    if action_seen(seen, seen_n, 2, t.span.start, t.span.end) { return; };
+    text::TextBuf title;
+    title.init();
+    title.str(a, "Change type to `");
+    title.view_add(a, best_name);
+    title.str(a, "`");
+    emit_edit(a, b, first, title.data, d, t.span.start, t.span.end, best_name);
+};
+
+bool member_exists(Workspace& s, query::Symbol& owner, libAether::v0::str::StrView name) {
+    for (usize di = 0; di < s.docs.len; di = di + 1) {
+        query::Doc& od = s.docs.data[di];
+        for (usize k = 0; k < od.sym_count; k = k + 1) {
+            query::Symbol& sy = od.syms[k];
+            if !workspace::seq(sy.scope, owner.qname) { continue; };
+            if sy.kind != query::SK_FIELD && sy.kind != query::SK_PROPERTY && sy.kind != query::SK_FUNCTION && sy.kind != query::SK_TRAIT { continue; };
+            if workspace::seq(sy.name, name) { return true; };
+        };
+    };
+    return false;
+};
+
+bool suggest_member(libAether::v0::alloc::Arena& a, Workspace& s, query::Symbol& owner, libAether::v0::str::StrView name, libAether::v0::str::StrView& out) {
+    u32 best = 999;
+    let found = false;
+    for (usize di = 0; di < s.docs.len; di = di + 1) {
+        query::Doc& od = s.docs.data[di];
+        for (usize k = 0; k < od.sym_count; k = k + 1) {
+            query::Symbol& sy = od.syms[k];
+            if !workspace::seq(sy.scope, owner.qname) { continue; };
+            if sy.kind != query::SK_FIELD && sy.kind != query::SK_PROPERTY && sy.kind != query::SK_FUNCTION && sy.kind != query::SK_TRAIT { continue; };
+            u32 dist = lsp_common::edit_distance(a, name, sy.name);
+            u32 maxd = 1;
+            if name.length >= 4 { maxd = 2; };
+            if name.length >= 7 { maxd = 3; };
+            if dist <= maxd && dist < best { best = dist; out = sy.name; found = true; };
+        };
+    };
+    return found;
+};
+
+void add_unknown_field_actions(libAether::v0::alloc::Arena& a, text::TextBuf& b, bool& first, Workspace& s, query::Doc& d, i64 didx, token::Token t, SeenAction* seen, u32& seen_n) {
+    if t.kind != token::TokenKind::Ident { return; };
+    usize ti = query::token_lower_bound(d, t.span.start);
+    if ti < 2 { return; };
+    token::TokenKind pk = d.tokens.items[ti - 1].kind;
+    if pk != token::TokenKind::Dot && pk != token::TokenKind::Arrow { return; };
+    token::Token recv = d.tokens.items[ti - 2];
+    if recv.kind != token::TokenKind::Ident { return; };
+    workspace::SymRef rr = workspace::resolve_ref(s, d, ti - 2, recv.span.start, didx);
+    if !rr.ok { return; };
+    query::Doc& rd = s.docs.data[usize(rr.doc)];
+    query::Symbol& rsym = rd.syms[usize(rr.sym)];
+    // Resolve the receiver's type to a known struct/class container.
+    workspace::SymRef tr = workspace::SymRef { .ok = false, .doc = -1, .sym = -1 };
+    if lsp_common::is_type_symbol_kind(rsym.kind) {
+        tr = rr;
+    } else {
+        libAether::v0::str::StrView ty = workspace::symbol_type_text(rsym);
+        if ty.length == 0 { return; };
+        tr = workspace::resolve_type_symbol(s, rd, rr.doc, ty);
+    };
+    if !tr.ok { return; };
+    query::Doc& td = s.docs.data[usize(tr.doc)];
+    query::Symbol& owner = td.syms[usize(tr.sym)];
+    if owner.kind != query::SK_STRUCT && owner.kind != query::SK_CLASS && owner.kind != query::SK_ENUM { return; };
+    if member_exists(s, owner, t.text) { return; };
+    let sug = workspace::esv();
+    if !suggest_member(a, s, owner, t.text, sug) { return; };
+    if action_seen(seen, seen_n, 2, t.span.start, t.span.end) { return; };
+    text::TextBuf title;
+    title.init();
+    title.str(a, "Change field to `");
+    title.view_add(a, sug);
+    title.str(a, "`");
+    emit_edit(a, b, first, title.data, d, t.span.start, t.span.end, sug);
+};
+
+void add_macro_action(libAether::v0::alloc::Arena& a, text::TextBuf& b, bool& first, Workspace& s, query::Doc& d, i64 didx, token::Token t, SeenAction* seen, u32& seen_n) {
+    if t.kind != token::TokenKind::Ident { return; };
+    workspace::SymRef rr = lsp_common::resolve_token(s, d, didx, t, t.span.start);
+    if !rr.ok { return; };
+    query::Doc& md = s.docs.data[usize(rr.doc)];
+    query::Symbol& ms = md.syms[usize(rr.sym)];
+    if !lsp_common::symbol_is_macro(ms) { return; };
+    let mname = workspace::esv();
+    let mtext = workspace::esv();
+    let mtmpl = workspace::esv();
+    let mrs = u32(0);
+    let mre = u32(0);
+    if !workspace::macro_expand_ref(s, a, d, didx, t, rr, mname, mtext, mrs, mre, mtmpl) { return; };
+    if action_seen(seen, seen_n, 3, mrs, mre) { return; };
+    text::TextBuf title;
+    title.init();
+    title.str(a, "Expand macro `");
+    title.view_add(a, mname);
+    title.str(a, "`");
+    emit_edit(a, b, first, title.data, d, mrs, mre, mtext);
+};
+
+pub libAether::v0::str::StrView code_action_json(Workspace& s, libAether::v0::alloc::Arena& a, json::JVal params) {
+    workspace::ensure_workspace(s, a);
+    libAether::v0::str::StrView uri = lsp_common::td_uri(params);
+    query::Doc* dp = workspace::doc_at(s, a, uri);
+    i64 didx = workspace::find_doc(s, uri);
+    query::Doc& d = *dp;
+    json::JVal rng = json::jget(params, "range");
+    json::JVal rstart = json::jget(rng, "start");
+    json::JVal rend = json::jget(rng, "end");
+    u32 rs = query::pos_offset(d.text, u32(json::jint(json::jget(rstart, "line"), 0)), u32(json::jint(json::jget(rstart, "character"), 0)));
+    u32 re = query::pos_offset(d.text, u32(json::jint(json::jget(rend, "line"), 0)), u32(json::jint(json::jget(rend, "character"), 0)));
+    if re < rs { re = rs; };
+    SeenAction* seen = libAether::v0::alloc::arena_alloc_type<SeenAction>(a, 64);
+    if seen == null { return workspace::csv("[]"); };
+    u32 seen_n = 0;
+    text::TextBuf b;
+    b.init();
+    jw.str(a, b, "[");
+    let first = true;
+    // 1. Missing semicolon from parser diagnostics in context or the document.
+    json::JVal ctx_diags = json::jget(json::jget(params, "context"), "diagnostics");
+    if ctx_diags.kind == json::JKind::Arr && ctx_diags.len > 0 {
+        for (usize i = 0; i < ctx_diags.len; i = i + 1) {
+            json::JVal dj = ctx_diags.items[i];
+            libAether::v0::str::StrView msg = json::jstr(json::jget(dj, "message"));
+            let dsj = json::jget(json::jget(dj, "range"), "start");
+            u32 at = query::pos_offset(d.text, u32(json::jint(json::jget(dsj, "line"), 0)), u32(json::jint(json::jget(dsj, "character"), 0)));
+            if text::sv_starts_with_cstr(msg, "expected `;`") {
+                if !action_seen(seen, seen_n, 1, at, at) { emit_insert_semi(a, b, first, d, at); };
+            };
+            add_keyword_actions(a, b, first, d, at, seen, seen_n);
+        };
+    } else {
+        for (usize i = 0; i < d.diags.len; i = i + 1) {
+            diag::Diagnostic one = d.diags.items[i];
+            let at = one.span.start;
+            if text::sv_starts_with_cstr(one.message, "expected `;`") {
+                if !action_seen(seen, seen_n, 1, at, at) { emit_insert_semi(a, b, first, d, at); };
+            };
+            add_keyword_actions(a, b, first, d, at, seen, seen_n);
+        };
+    };
+    // Always inspect document diagnostics for misspelled keywords too.
+    for (usize i = 0; i < d.diags.len; i = i + 1) {
+        add_keyword_actions(a, b, first, d, d.diags.items[i].span.start, seen, seen_n);
+    };
+    // 2. Selected token actions: misspelled keyword, unknown type, unknown field, macro.
+    token::Token sel = query::token_at(d, u32(d.text.length + 1));
+    if token_at_range_start(d, rs, re, sel) {
+        add_unknown_type_actions(a, b, first, s, d, didx, sel, seen, seen_n);
+        add_unknown_field_actions(a, b, first, s, d, didx, sel, seen, seen_n);
+        add_macro_action(a, b, first, s, d, didx, sel, seen, seen_n);
+        let sug = workspace::esv();
+        if suggest_keyword(a, sel.text, sug) {
+            if !action_seen(seen, seen_n, 2, sel.span.start, sel.span.end) {
+                text::TextBuf title;
+                title.init();
+                title.str(a, "Replace `");
+                title.view_add(a, sel.text);
+                title.str(a, "` with `");
+                title.view_add(a, sug);
+                title.str(a, "`");
+                emit_edit(a, b, first, title.data, d, sel.span.start, sel.span.end, sug);
+            };
+        };
+    };
+    // Also inspect all tokens in a non-empty selection range.
+    if re > rs {
+        usize ti = query::token_lower_bound(d, rs);
+        let max_tokens = u32(0);
+        while ti < d.tokens.len && max_tokens < 8 {
+            token::Token t = d.tokens.items[ti];
+            if t.span.start > re { break; };
+            if t.kind != token::TokenKind::Eof {
+                let same = sel.span.start == t.span.start && sel.span.end == t.span.end;
+                if !same {
+                    add_unknown_type_actions(a, b, first, s, d, didx, t, seen, seen_n);
+                    add_unknown_field_actions(a, b, first, s, d, didx, t, seen, seen_n);
+                    add_macro_action(a, b, first, s, d, didx, t, seen, seen_n);
+                };
+            };
+            ti = ti + 1;
+            max_tokens = max_tokens + 1;
+        };
+    };
+    jw.str(a, b, "]");
+    return b.view();
+};
+
+};

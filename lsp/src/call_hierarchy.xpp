@@ -1,0 +1,490 @@
+// Call hierarchy for functions, methods and macros; semantic token wrapper for `bounded`.
+pub module lsp_call_hierarchy {
+    workspace::JsonWriter jw;
+    @static_root: true;
+
+comptime u32 CH_MAX_ITEMS = 200;
+comptime u32 CH_MAX_RANGES = 64;
+
+struct CHGroup {
+        public:
+    i64 doc;
+    i64 sym;
+    u32 count;
+};
+
+bool ch_is_type_kind(u32 k) {
+    return k == query::SK_CLASS || k == query::SK_STRUCT || k == query::SK_ENUM || k == query::SK_EXTENSION || k == query::SK_TRAIT;
+};
+
+bool ch_owner_is_type(Workspace& s, query::Doc& d, libAether::v0::str::StrView scope) {
+    if scope.length == 0 { return false; }
+    for (usize i = 0; i < d.sym_count; i = i + 1) {
+        if workspace::seq(d.syms[i].qname, scope) && ch_is_type_kind(d.syms[i].kind) { return true; }
+    };
+    for (usize di = 0; di < s.docs.len; di = di + 1) {
+        query::Doc& od = s.docs.data[di];
+        for (usize i = 0; i < od.sym_count; i = i + 1) {
+            if workspace::seq(od.syms[i].qname, scope) && ch_is_type_kind(od.syms[i].kind) { return true; }
+        };
+    };
+    return false;
+};
+
+libAether::v0::str::StrView ch_detail(query::Symbol& sym) {
+    if sym.qname.length > 0 { return sym.qname; }
+    return sym.name;
+};
+
+void emit_call_item(libAether::v0::alloc::Arena& a, text::TextBuf& b, Workspace& s, query::Doc& d, query::Symbol& sym) {
+    let kind = u32(12);
+    if sym.kind == query::SK_FUNCTION && ch_owner_is_type(s, d, sym.scope) { kind = u32(6); }
+    let fs = sym.full_start;
+    let fe = sym.full_end;
+    if fe <= fs || fs > sym.start || fe < sym.end { fs = sym.start; fe = sym.end; }
+    jw.str(a, b, "{\"name\":");
+    jw.sv(a, b, sym.name);
+    jw.str(a, b, ",\"kind\":");
+    jw.num(a, b, i64(kind));
+    jw.str(a, b, ",\"detail\":");
+    jw.sv(a, b, ch_detail(sym));
+    jw.str(a, b, ",\"uri\":");
+    jw.sv(a, b, d.uri);
+    jw.str(a, b, ",\"range\":");
+    b.view_add(a, workspace::range_json(a, d, fs, fe));
+    jw.str(a, b, ",\"selectionRange\":");
+    b.view_add(a, workspace::range_json(a, d, sym.start, sym.end));
+    jw.str(a, b, "}");
+};
+
+bool ch_call_shape(query::Doc& d, usize ti) {
+    if ti >= d.tokens.len { return false; }
+    token::TokenKind tk = d.tokens.items[ti].kind;
+    if tk != token::TokenKind::Ident && tk != token::TokenKind::HashIdent { return false; }
+    let j = ti + 1;
+    if j >= d.tokens.len { return false; }
+    if d.tokens.items[j].kind == token::TokenKind::LParen { return true; }
+    if d.tokens.items[j].kind != token::TokenKind::Lt { return false; }
+    u32 depth = 0;
+    usize k = j;
+    while k < d.tokens.len {
+        token::TokenKind kk = d.tokens.items[k].kind;
+        if kk == token::TokenKind::Lt { depth = depth + 1; }
+        else if kk == token::TokenKind::Gt {
+            if depth > 0 { depth = depth - 1; }
+            if depth == 0 { k = k + 1; break; }
+        }
+        else if kk == token::TokenKind::Semi || kk == token::TokenKind::LBrace || kk == token::TokenKind::RBrace || kk == token::TokenKind::LParen || kk == token::TokenKind::RParen || kk == token::TokenKind::Assign || kk == token::TokenKind::Eq || kk == token::TokenKind::Ne || kk == token::TokenKind::Le || kk == token::TokenKind::Ge || kk == token::TokenKind::Plus || kk == token::TokenKind::Minus || kk == token::TokenKind::Slash || kk == token::TokenKind::Percent || kk == token::TokenKind::AmpAmp || kk == token::TokenKind::PipePipe || kk == token::TokenKind::Question { return false; }
+        k = k + 1;
+    };
+    if k < d.tokens.len && d.tokens.items[k].kind == token::TokenKind::LParen { return true; }
+    return false;
+};
+
+workspace::SymRef ch_none() {
+    return workspace::SymRef { .ok = false, .doc = -1, .sym = -1 };
+};
+
+workspace::SymRef ch_ref(i64 di, i64 si) {
+    return workspace::SymRef { .ok = true, .doc = di, .sym = si };
+};
+
+bool ch_find_name_token(query::Doc& d, query::Symbol& sym, usize& ni) {
+    usize i = query::token_lower_bound(d, sym.start);
+    while i + 1 < d.tokens.len {
+        token::Token t = d.tokens.items[i];
+        if t.span.start > sym.start && t.span.end > sym.end { break; }
+        if t.kind == token::TokenKind::Ident && t.span.start == sym.start && t.span.end == sym.end && workspace::seq(t.text, sym.name) {
+            ni = i;
+            return true;
+        };
+        i = i + 1;
+    };
+    return false;
+};
+
+bool ch_body_range(query::Doc& d, query::Symbol& sym, usize& open_i, usize& close_i) {
+    usize ni = 0;
+    if !ch_find_name_token(d, sym, ni) { return false; }
+    let j = ni + 1;
+    if j >= d.tokens.len { return false; }
+    let p = j;
+    if d.tokens.items[p].kind == token::TokenKind::Lt {
+        u32 gd = 1;
+        usize k = p + 1;
+        while k < d.tokens.len && gd > 0 {
+            token::TokenKind kk = d.tokens.items[k].kind;
+            if kk == token::TokenKind::Lt { gd = gd + 1; }
+            else if kk == token::TokenKind::Gt { gd = gd - 1; }
+            k = k + 1;
+        };
+        if k >= d.tokens.len || d.tokens.items[k].kind != token::TokenKind::LParen { return false; }
+        if d.paren_close != null {
+            usize pc = usize(d.paren_close[k]);
+            if pc == 0 || pc >= d.tokens.len { return false; }
+            if pc + 1 >= d.tokens.len || d.tokens.items[pc + 1].kind != token::TokenKind::LBrace { return false; }
+            open_i = pc + 1;
+        } else {
+            u32 pd = 0;
+            usize m = k;
+            while m < d.tokens.len {
+                token::TokenKind mk = d.tokens.items[m].kind;
+                if mk == token::TokenKind::LParen { pd = pd + 1; }
+                else if mk == token::TokenKind::RParen {
+                    if pd > 0 { pd = pd - 1; }
+                    if pd == 0 { m = m + 1; break; }
+                };
+                m = m + 1;
+            };
+            if m >= d.tokens.len || d.tokens.items[m].kind != token::TokenKind::LBrace { return false; }
+            open_i = m;
+        };
+    } else if d.tokens.items[p].kind == token::TokenKind::LParen {
+        if d.paren_close != null {
+            usize pc = usize(d.paren_close[p]);
+            if pc == 0 || pc >= d.tokens.len { return false; }
+            if pc + 1 >= d.tokens.len || d.tokens.items[pc + 1].kind != token::TokenKind::LBrace { return false; }
+            open_i = pc + 1;
+        } else {
+            u32 pd = 0;
+            usize m = p;
+            while m < d.tokens.len {
+                token::TokenKind mk = d.tokens.items[m].kind;
+                if mk == token::TokenKind::LParen { pd = pd + 1; }
+                else if mk == token::TokenKind::RParen {
+                    if pd > 0 { pd = pd - 1; }
+                    if pd == 0 { m = m + 1; break; }
+                };
+                m = m + 1;
+            };
+            if m >= d.tokens.len || d.tokens.items[m].kind != token::TokenKind::LBrace { return false; }
+            open_i = m;
+        };
+    } else { return false; }
+    if open_i >= d.tokens.len || d.tokens.items[open_i].kind != token::TokenKind::LBrace { return false; }
+    close_i = 0;
+    if d.brace_close != null {
+        usize ci = usize(d.brace_close[open_i]);
+        if ci != 0 && ci < d.tokens.len { close_i = ci; }
+    };
+    if close_i == 0 {
+        u32 bd = 0;
+        usize m = open_i;
+        while m < d.tokens.len {
+            token::TokenKind mk = d.tokens.items[m].kind;
+            if mk == token::TokenKind::LBrace { bd = bd + 1; }
+            else if mk == token::TokenKind::RBrace {
+                if bd > 0 { bd = bd - 1; }
+                if bd == 0 { close_i = m; break; }
+            };
+            m = m + 1;
+        };
+    };
+    return close_i != 0 && close_i < d.tokens.len;
+};
+
+bool ch_enclosing_callable(query::Doc& d, u32 off, i64& out) {
+    let best = i64(-1);
+    let best_len = u32(4294967295);
+    for (usize i = 0; i < d.sym_count; i = i + 1) {
+        query::Symbol& sy = d.syms[i];
+        if sy.kind != query::SK_FUNCTION { continue; }
+        if sy.full_start <= off && off <= sy.full_end {
+            u32 len = sy.full_end - sy.full_start;
+            if len < best_len { best_len = len; best = i64(i); }
+        };
+    };
+    if best < 0 { return false; }
+    out = best;
+    return true;
+};
+
+workspace::SymRef ch_resolve_callable(Workspace& s, query::Doc& d, i64 didx, usize ti, token::Token t) {
+    if t.kind != token::TokenKind::Ident { return ch_none(); }
+    workspace::SymRef r = workspace::resolve_ref(s, d, ti, t.span.start, didx);
+    if r.ok {
+        query::Symbol& sy = s.docs.data[usize(r.doc)].syms[usize(r.sym)];
+        if sy.kind == query::SK_FUNCTION { return r; }
+        return ch_none();
+    };
+    if !ch_call_shape(d, ti) { return ch_none(); }
+    for (usize i = 0; i < d.sym_count; i = i + 1) {
+        if d.syms[i].kind == query::SK_FUNCTION && workspace::seq(d.syms[i].name, t.text) { return ch_ref(didx, i64(i)); }
+    };
+    for (usize di = 0; di < s.docs.len; di = di + 1) {
+        query::Doc& od = s.docs.data[di];
+        for (usize i = 0; i < od.sym_count; i = i + 1) {
+            if od.syms[i].kind == query::SK_FUNCTION && workspace::seq(od.syms[i].name, t.text) { return ch_ref(i64(di), i64(i)); }
+        };
+    };
+    return ch_none();
+};
+
+workspace::SymRef ch_resolve_any(Workspace& s, query::Doc& d, i64 didx, token::Token t, usize ti) {
+    if t.kind != token::TokenKind::Ident { return ch_none(); }
+    workspace::SymRef r = workspace::resolve_ref(s, d, ti, t.span.start, didx);
+    if r.ok {
+        query::Symbol& sy = s.docs.data[usize(r.doc)].syms[usize(r.sym)];
+        if sy.kind == query::SK_FUNCTION { return r; }
+    };
+    // Exact declaration name span.
+    for (usize i = 0; i < d.sym_count; i = i + 1) {
+        if d.syms[i].kind == query::SK_FUNCTION && d.syms[i].start == t.span.start && d.syms[i].end == t.span.end { return ch_ref(didx, i64(i)); }
+    };
+    if ch_call_shape(d, ti) {
+        for (usize i = 0; i < d.sym_count; i = i + 1) {
+            if d.syms[i].kind == query::SK_FUNCTION && workspace::seq(d.syms[i].name, t.text) { return ch_ref(didx, i64(i)); }
+        };
+        for (usize di = 0; di < s.docs.len; di = di + 1) {
+            query::Doc& od = s.docs.data[di];
+            for (usize i = 0; i < od.sym_count; i = i + 1) {
+                if od.syms[i].kind == query::SK_FUNCTION && workspace::seq(od.syms[i].name, t.text) { return ch_ref(i64(di), i64(i)); }
+            };
+        };
+    };
+    return ch_none();
+};
+
+void ch_add(CHGroup* groups, u32& ng, u32* rs, u32* re, i64 doc, i64 sym, u32 s, u32 e) {
+    for (u32 g = 0; g < ng; g = g + 1) {
+        if groups[g].doc == doc && groups[g].sym == sym {
+            if groups[g].count < CH_MAX_RANGES {
+                u32 idx = g * CH_MAX_RANGES + groups[g].count;
+                rs[idx] = s;
+                re[idx] = e;
+                groups[g].count = groups[g].count + 1;
+            };
+            return;
+        };
+    };
+    if ng >= CH_MAX_ITEMS { return; }
+    groups[ng] = CHGroup { .doc = doc, .sym = sym, .count = 0 };
+    u32 idx = ng * CH_MAX_RANGES;
+    rs[idx] = s;
+    re[idx] = e;
+    groups[ng].count = 1;
+    ng = ng + 1;
+};
+
+workspace::SymRef ch_item_target(Workspace& s, libAether::v0::alloc::Arena& a, json::JVal params) {
+    json::JVal item = json::jget(params, "item");
+    libAether::v0::str::StrView uri = json::jstr(json::jget(item, "uri"));
+    libAether::v0::str::StrView name = json::jstr(json::jget(item, "name"));
+    if uri.length == 0 { return ch_none(); }
+    workspace::ensure_workspace(s, a);
+    i64 di = workspace::find_doc(s, uri);
+    if di < 0 {
+        workspace::doc_at(s, a, uri);
+        di = workspace::find_doc(s, uri);
+    };
+    if di < 0 { return ch_none(); }
+    query::Doc& d = s.docs.data[usize(di)];
+    json::JVal sr = json::jget(item, "selectionRange");
+    if sr.kind == json::JKind::Obj {
+        json::JVal st = json::jget(sr, "start");
+        json::JVal en = json::jget(sr, "end");
+        u32 so = query::pos_offset(d.text, u32(json::jint(json::jget(st, "line"), 0)), u32(json::jint(json::jget(st, "character"), 0)));
+        u32 eo = query::pos_offset(d.text, u32(json::jint(json::jget(en, "line"), 0)), u32(json::jint(json::jget(en, "character"), 0)));
+        for (usize i = 0; i < d.sym_count; i = i + 1) {
+            if d.syms[i].kind == query::SK_FUNCTION && d.syms[i].start == so && d.syms[i].end == eo && workspace::seq(d.syms[i].name, name) { return ch_ref(di, i64(i)); }
+        };
+        for (usize i = 0; i < d.sym_count; i = i + 1) {
+            if d.syms[i].kind == query::SK_FUNCTION && d.syms[i].start == so && d.syms[i].end == eo { return ch_ref(di, i64(i)); }
+        };
+    };
+    libAether::v0::str::StrView det = json::jstr(json::jget(item, "detail"));
+    if det.length > 0 {
+        for (usize i = 0; i < d.sym_count; i = i + 1) {
+            if d.syms[i].kind == query::SK_FUNCTION && workspace::seq(d.syms[i].qname, det) && workspace::seq(d.syms[i].name, name) { return ch_ref(di, i64(i)); }
+        };
+    };
+    if name.length > 0 {
+        for (usize i = 0; i < d.sym_count; i = i + 1) {
+            if d.syms[i].kind == query::SK_FUNCTION && workspace::seq(d.syms[i].name, name) { return ch_ref(di, i64(i)); }
+        };
+    };
+    return ch_none();
+};
+
+libAether::v0::str::StrView ch_emit_groups(libAether::v0::alloc::Arena& a, Workspace& s, CHGroup* groups, u32 ng, u32* rs, u32* re, bool incoming) {
+    text::TextBuf b;
+    b.init();
+    jw.str(a, b, "[");
+    for (u32 g = 0; g < ng; g = g + 1) {
+        if g != 0 { b.putc(a, ','); }
+        query::Doc& gd = s.docs.data[usize(groups[g].doc)];
+        query::Symbol& gs = gd.syms[usize(groups[g].sym)];
+        if incoming { jw.str(a, b, "{\"from\":"); } else { jw.str(a, b, "{\"to\":"); }
+        emit_call_item(a, b, s, gd, gs);
+        jw.str(a, b, ",\"fromRanges\":[");
+        for (u32 r = 0; r < groups[g].count; r = r + 1) {
+            if r != 0 { b.putc(a, ','); }
+            u32 idx = g * CH_MAX_RANGES + r;
+            b.view_add(a, workspace::range_json(a, gd, rs[idx], re[idx]));
+        };
+        jw.str(a, b, "]}");
+    };
+    jw.str(a, b, "]");
+    return b.view();
+};
+
+pub libAether::v0::str::StrView prepare_call_hierarchy_json(Workspace& s, libAether::v0::alloc::Arena& a, json::JVal params) {
+    workspace::ensure_workspace(s, a);
+    libAether::v0::str::StrView uri = lsp_common::td_uri(params);
+    query::Doc* dp = workspace::doc_at(s, a, uri);
+    query::Doc& d = *dp;
+    i64 didx = workspace::find_doc(s, uri);
+    u32 off = lsp_common::params_offset(d, params);
+    token::Token t = query::token_at(d, off);
+    if t.kind != token::TokenKind::Ident { return workspace::csv("[]"); }
+    usize ti = query::token_lower_bound(d, t.span.start);
+    if ti >= d.tokens.len || d.tokens.items[ti].span.start != t.span.start { return workspace::csv("[]"); }
+    workspace::SymRef r = ch_resolve_any(s, d, didx, t, ti);
+    if !r.ok { return workspace::csv("[]"); }
+    query::Doc& td = s.docs.data[usize(r.doc)];
+    query::Symbol& ts = td.syms[usize(r.sym)];
+    text::TextBuf b;
+    b.init();
+    jw.str(a, b, "[");
+    emit_call_item(a, b, s, td, ts);
+    jw.str(a, b, "]");
+    return b.view();
+};
+
+pub libAether::v0::str::StrView incoming_calls_json(Workspace& s, libAether::v0::alloc::Arena& a, json::JVal params) {
+    workspace::SymRef target = ch_item_target(s, a, params);
+    if !target.ok { return workspace::csv("[]"); }
+    i64 tdoc = target.doc;
+    i64 tsym = target.sym;
+    libAether::v0::str::StrView tname = s.docs.data[usize(tdoc)].syms[usize(tsym)].name;
+    CHGroup* groups = libAether::v0::alloc::arena_alloc_type<CHGroup>(a, usize(CH_MAX_ITEMS));
+    u32* rs = libAether::v0::alloc::arena_alloc_type<u32>(a, usize(CH_MAX_ITEMS) * usize(CH_MAX_RANGES));
+    u32* re = libAether::v0::alloc::arena_alloc_type<u32>(a, usize(CH_MAX_ITEMS) * usize(CH_MAX_RANGES));
+    if groups == null || rs == null || re == null { return workspace::csv("[]"); }
+    u32 ng = 0;
+    for (usize di = 0; di < s.docs.len; di = di + 1) {
+        query::Doc& d = s.docs.data[di];
+        for (usize ti = 1; ti + 1 < d.tokens.len; ti = ti + 1) {
+            token::Token t = d.tokens.items[ti];
+            if t.kind != token::TokenKind::Ident || !workspace::seq(t.text, tname) { continue; }
+            if !ch_call_shape(d, ti) { continue; }
+            workspace::SymRef rr = ch_resolve_callable(s, d, i64(di), ti, t);
+            if !rr.ok { continue; }
+            if rr.doc != tdoc || rr.sym != tsym { continue; }
+            i64 caller = -1;
+            if !ch_enclosing_callable(d, t.span.start, caller) { continue; }
+            if i64(di) == tdoc && caller == tsym { continue; }
+            ch_add(groups, ng, rs, re, i64(di), caller, t.span.start, t.span.end);
+        };
+    };
+    return ch_emit_groups(a, s, groups, ng, rs, re, true);
+};
+
+pub libAether::v0::str::StrView outgoing_calls_json(Workspace& s, libAether::v0::alloc::Arena& a, json::JVal params) {
+    workspace::SymRef target = ch_item_target(s, a, params);
+    if !target.ok { return workspace::csv("[]"); }
+    i64 tdoc = target.doc;
+    i64 tsym = target.sym;
+    query::Doc& d = s.docs.data[usize(tdoc)];
+    query::Symbol& sym = d.syms[usize(tsym)];
+    usize open_i = 0;
+    usize close_i = 0;
+    if !ch_body_range(d, sym, open_i, close_i) { return workspace::csv("[]"); }
+    CHGroup* groups = libAether::v0::alloc::arena_alloc_type<CHGroup>(a, usize(CH_MAX_ITEMS));
+    u32* rs = libAether::v0::alloc::arena_alloc_type<u32>(a, usize(CH_MAX_ITEMS) * usize(CH_MAX_RANGES));
+    u32* re = libAether::v0::alloc::arena_alloc_type<u32>(a, usize(CH_MAX_ITEMS) * usize(CH_MAX_RANGES));
+    if groups == null || rs == null || re == null { return workspace::csv("[]"); }
+    u32 ng = 0;
+    for (usize ti = open_i + 1; ti < close_i; ti = ti + 1) {
+        token::Token t = d.tokens.items[ti];
+        if t.kind != token::TokenKind::Ident { continue; }
+        let member_pos = false;
+        if ti > 0 {
+            token::TokenKind pk = d.tokens.items[ti - 1].kind;
+            if pk == token::TokenKind::Dot || pk == token::TokenKind::Arrow { member_pos = true; }
+        };
+        if !member_pos && (token::token_is_keyword(t.text) || token::token_is_type_keyword(t.text)) { continue; }
+        if !member_pos && (workspace::seqc(t.text, "trait") || workspace::seqc(t.text, "bounded") || workspace::seqc(t.text, "safe") || workspace::seqc(t.text, "operator")) { continue; }
+        if !ch_call_shape(d, ti) { continue; }
+        workspace::SymRef rr = ch_resolve_callable(s, d, tdoc, ti, t);
+        if !rr.ok { continue; }
+        if rr.doc == tdoc && rr.sym == tsym { continue; }
+        query::Doc& cd = s.docs.data[usize(rr.doc)];
+        query::Symbol& cs = cd.syms[usize(rr.sym)];
+        if rr.doc == tdoc && cs.start == t.span.start && cs.end == t.span.end { continue; }
+        ch_add(groups, ng, rs, re, rr.doc, rr.sym, t.span.start, t.span.end);
+    };
+    return ch_emit_groups(a, s, groups, ng, rs, re, false);
+};
+
+// ------------------------------------------------------------------ semantic tokens
+
+bool ch_bounded_use(query::Doc& d, usize ti) {
+    if ti == 0 || ti + 1 >= d.tokens.len { return false; }
+    token::Token t = d.tokens.items[ti];
+    if t.kind != token::TokenKind::Ident || !workspace::seqc(t.text, "bounded") { return false; }
+    token::Token pv = d.tokens.items[ti - 1];
+    if pv.kind == token::TokenKind::Ident && workspace::seqc(pv.text, "trait") { return false; }
+    if pv.kind == token::TokenKind::Dot || pv.kind == token::TokenKind::ColonColon || pv.kind == token::TokenKind::At { return false; }
+    token::Token nv = d.tokens.items[ti + 1];
+    if nv.kind == token::TokenKind::Assign || nv.kind == token::TokenKind::Semi { return false; }
+    return true;
+};
+
+pub libAether::v0::str::StrView semantic_tokens_json(Workspace& s, libAether::v0::alloc::Arena& a, json::JVal params) {
+    libAether::v0::str::StrView raw = workspace::semantic_tokens_json(s, a, params);
+    libAether::v0::str::StrView uri = lsp_common::td_uri(params);
+    i64 di = workspace::find_doc(s, uri);
+    if di < 0 { return raw; }
+    query::Doc& d = s.docs.data[usize(di)];
+    libAether::v0::vec::Vec<u32> bl;
+    libAether::v0::vec::Vec<u32> bc;
+    bl.init();
+    bc.init();
+    for (usize ti = 1; ti + 1 < d.tokens.len; ti = ti + 1) {
+        if !ch_bounded_use(d, ti) { continue; }
+        query::LspPos p = query::doc_pos(d, d.tokens.items[ti].span.start);
+        bl.push(a, p.line);
+        bc.push(a, p.character);
+    };
+    if bl.len == 0 { return raw; }
+    json::JVal root = json::parse(a, raw);
+    json::JVal data = json::jget(root, "data");
+    if data.kind != json::JKind::Arr || data.len % 5 != 0 { return raw; }
+    text::TextBuf b;
+    b.init();
+    jw.str(a, b, "{\"data\":[");
+    u32 line = 0;
+    u32 col = 0;
+    usize count = data.len / 5;
+    for (usize i = 0; i < count; i = i + 1) {
+        i64 dl = json::jint(data.items[i * 5], 0);
+        i64 dc = json::jint(data.items[i * 5 + 1], 0);
+        i64 ln = json::jint(data.items[i * 5 + 2], 0);
+        i64 typ = json::jint(data.items[i * 5 + 3], 0);
+        i64 mods = json::jint(data.items[i * 5 + 4], 0);
+        if dl != 0 { line = line + u32(dl); col = u32(dc); } else { col = col + u32(dc); }
+        let hit = false;
+        for (usize k = 0; k < bl.len; k = k + 1) {
+            if bl.data[k] == line && bc.data[k] == col && ln == 7 { hit = true; break; }
+        };
+        if hit {
+            typ = 8; // trait
+            mods = i64((u32(mods) & u32(4294967292u32)) | u32(64)); // comptime, no declaration/definition
+        };
+        if i != 0 { b.putc(a, ','); }
+        jw.num(a, b, dl);
+        b.putc(a, ',');
+        jw.num(a, b, dc);
+        b.putc(a, ',');
+        jw.num(a, b, ln);
+        b.putc(a, ',');
+        jw.num(a, b, typ);
+        b.putc(a, ',');
+        jw.num(a, b, mods);
+    };
+    jw.str(a, b, "]}");
+    return b.view();
+};
+
+};

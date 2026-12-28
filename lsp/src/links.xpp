@@ -1,0 +1,120 @@
+// Document links for include paths and file:/// URLs in comments.
+pub module lsp_links {
+    workspace::JsonWriter jw;
+    @static_root: true;
+
+libAether::v0::str::StrView trim_spaces(libAether::v0::str::StrView s) {
+    let a = usize(0);
+    let b = s.length;
+    while a < b && (s.data[a] == 32 || s.data[a] == 9 || s.data[a] == 10 || s.data[a] == 13) { a = a + 1; };
+    while b > a && (s.data[b - 1] == 32 || s.data[b - 1] == 9 || s.data[b - 1] == 10 || s.data[b - 1] == 13) { b = b - 1; };
+    return libAether::v0::str::slice(s, a, b);
+};
+
+void emit_link(libAether::v0::alloc::Arena& a, text::TextBuf& b, bool& first, query::Doc& d, u32 s, u32 e, libAether::v0::str::StrView target, c8* tooltip) {
+    if e <= s { return; };
+    if !first { b.putc(a, ','); };
+    first = false;
+    jw.str(a, b, "{\"range\":");
+    b.view_add(a, workspace::range_json(a, d, s, e));
+    jw.str(a, b, ",\"target\":");
+    jw.sv(a, b, target);
+    jw.str(a, b, ",\"tooltip\":");
+    jw.sv(a, b, workspace::csv(tooltip));
+    jw.str(a, b, "}");
+};
+
+bool url_delim(u8 c) {
+    return c == 32 || c == 9 || c == 10 || c == 13 || c == 34 || c == 39 || c == 96 || c == 40 || c == 41 || c == 91 || c == 93 || c == 123 || c == 125 || c == 60 || c == 62 || c == 44 || c == 59;
+};
+
+bool url_prefix_at(u8* data, usize n, usize i) {
+    if i + 8 > n { return false; };
+    return data[i] == 102 && data[i + 1] == 105 && data[i + 2] == 108 && data[i + 3] == 101 && data[i + 4] == 58 && data[i + 5] == 47 && data[i + 6] == 47 && data[i + 7] == 47;
+};
+
+void scan_comment_for_links(libAether::v0::alloc::Arena& a, text::TextBuf& b, bool& first, query::Doc& d, u8* data, usize n, usize start, usize end, u32& out_links) {
+    let i = start;
+    while i < end {
+        if url_prefix_at(data, n, i) {
+            let j = i;
+            let stop = j;
+            while j < end && !url_delim(data[j]) { j = j + 1; stop = j; };
+            while stop > i + 8 && (data[stop - 1] == 46 || data[stop - 1] == 58) { stop = stop - 1; };
+            if stop > i + 8 {
+                libAether::v0::str::StrView url = libAether::v0::str::StrView { .data = (c8*)data + i, .length = stop - i };
+                emit_link(a, b, first, d, u32(i), u32(stop), url, "Open file link");
+                out_links = out_links + 1;
+            };
+            i = j;
+        } else { i = i + 1; };
+    };
+};
+
+pub libAether::v0::str::StrView document_link_json(Workspace& s, libAether::v0::alloc::Arena& a, json::JVal params) {
+    libAether::v0::str::StrView uri = lsp_common::td_uri(params);
+    query::Doc* dp = workspace::doc_at(s, a, uri);
+    query::Doc& d = *dp;
+    text::TextBuf b;
+    b.init();
+    jw.str(a, b, "[");
+    let first = true;
+    // Include strings: @static_include, @include, #include, include, c_include.
+    for (usize i = 1; i + 1 < d.tokens.len; i = i + 1) {
+        token::Token t = d.tokens.items[i];
+        if t.kind != token::TokenKind::String { continue; };
+        if !workspace::token_is_include_string(d, i) { continue; };
+        let rel = trim_spaces(lsp_common::string_token_value(t));
+        if rel.length == 0 { continue; };
+        let found = workspace::esv();
+        if !lsp_common::resolve_include(s, a, d, rel, found) { continue; };
+        libAether::v0::str::StrView target = workspace::uri_for_path(s, a, found);
+        u32 rs = t.span.start;
+        u32 re = t.span.end;
+        if re > rs + 1 && (u8(d.text.data[rs]) == 34 || u8(d.text.data[rs]) == 39) && u8(d.text.data[re - 1]) == u8(d.text.data[rs]) {
+            rs = rs + 1;
+            re = re - 1;
+        };
+        emit_link(a, b, first, d, rs, re, target, "Open included file");
+    };
+    // file:/// URLs inside // line comments and /* ... */ block comments.
+    u8* data = (u8*)d.text.data;
+    usize n = d.text.length;
+    let i = usize(0);
+    u32 dummy = 0;
+    while i + 1 < n {
+        let c = data[i];
+        let c2 = data[i + 1];
+        if c == 47 && c2 == 47 {
+            let cs = i + 2;
+            let ce = cs;
+            while ce < n && data[ce] != 10 { ce = ce + 1; };
+            scan_comment_for_links(a, b, first, d, data, n, cs, ce, dummy);
+            i = ce;
+        } else if c == 47 && c2 == 42 {
+            let cs = i + 2;
+            let ce = cs;
+            while ce + 1 < n {
+                if data[ce] == 42 && data[ce + 1] == 47 { break; };
+                ce = ce + 1;
+            };
+            scan_comment_for_links(a, b, first, d, data, n, cs, ce, dummy);
+            i = ce + 2;
+        } else if c == 34 || c == 39 {
+            // Skip string or char literal (not a comment).
+            let quote = c;
+            i = i + 1;
+            while i < n {
+                if data[i] == 92 && i + 1 < n { i = i + 2; continue; };
+                if data[i] == quote { i = i + 1; break; };
+                i = i + 1;
+            };
+        } else {
+            i = i + 1;
+        };
+    };
+    jw.str(a, b, "]");
+    return b.view();
+};
+
+};

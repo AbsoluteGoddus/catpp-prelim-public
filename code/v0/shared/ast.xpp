@@ -212,12 +212,155 @@ pub struct AstUnit {
         cap = c;
         return true;
     };
-};
 
-pub void au_init(AstUnit& u) {
-    u.nodes = null;
-    u.len = 0;
-    u.cap = 0;
+    void init() {
+        using this;
+        nodes = null;
+        len = 0;
+        cap = 0;
+    };
+
+    // Adds a node and returns its id (1-based).
+    u32 new_node(libAether::v0::alloc::Arena& a, NodeKind kind, source::Span sp, libAether::v0::str::StrView text, libAether::v0::str::StrView text2) {
+        using this;
+        AstNode node = AstNode {
+            .kind = kind,
+            .span = sp,
+            .parent = 0,
+            .first_child = 0,
+            .last_child = 0,
+            .next_sibling = 0,
+            .text = text,
+            .text2 = text2,
+            .payload = 0,
+            .folded = folded_none(),
+            .flags = node_flags_empty(),
+            .gen = 0,
+            .gen_macro = source::span_make(0, 0, 0),
+            .gen_emit = source::span_make(0, 0, 0),
+            .gen_call = source::span_make(0, 0, 0),
+            .gen_frame = 0
+        };
+        if !this.push(a, node) { return 0; };
+        return u32(len);
+    };
+
+    // Node pointer for an id; null for id 0 or an unknown id.
+    AstNode* get(u32 id) {
+        using this;
+        if id == 0 || usize(id) > len { return null; };
+        AstNode* n = &nodes[usize(id - 1)];
+        return n;
+    };
+
+    // Links `child` as the last child of `parent` (0 = top level). Returns `child`.
+    u32 append(u32 parent, u32 child) {
+        if child == 0 { return 0; };
+        AstNode* cn = this.get(child);
+        if cn == null { return 0; };
+        cn->parent = parent;
+        if parent == 0 { return child; };
+        AstNode* pn = this.get(parent);
+        if pn == null { return child; };
+        if pn->first_child == 0 {
+            pn->first_child = child;
+            pn->last_child = child;
+            return child;
+        };
+        AstNode* last = this.get(pn->last_child);
+        if last != null && last->next_sibling == 0 {
+            last->next_sibling = child;
+            pn->last_child = child;
+            return child;
+        };
+        u32 cur = pn->first_child;
+        while true {
+            AstNode* cur_node = this.get(cur);
+            if cur_node == null { break; };
+            if cur_node->next_sibling == 0 { break; };
+            cur = cur_node->next_sibling;
+        };
+        last = this.get(cur);
+        if last != null {
+            last->next_sibling = child;
+            pn->last_child = child;
+        };
+        return child;
+    };
+
+    void set_payload(u32 id, u64 v) {
+        AstNode* n = this.get(id);
+        if n != null { n->payload = v; };
+    };
+
+    void set_text2(u32 id, libAether::v0::str::StrView t) {
+        AstNode* n = this.get(id);
+        if n != null { n->text2 = t; };
+    };
+
+    void set_pub(u32 id) {
+        AstNode* n = this.get(id);
+        if n != null { n->flags.is_pub = true; };
+    };
+
+    void set_tag(u32 id) {
+        AstNode* n = this.get(id);
+        if n != null { n->flags.is_tag = true; };
+    };
+
+    void set_override(u32 id) {
+        AstNode* n = this.get(id);
+        if n != null { n->flags.is_override = true; };
+    };
+
+    void set_default_variant(u32 id) {
+        AstNode* n = this.get(id);
+        if n != null { n->flags.is_default_variant = true; };
+    };
+
+    void set_trait(u32 id) {
+        AstNode* n = this.get(id);
+        if n != null { n->flags.is_trait = true; };
+    };
+
+    void set_comptime(u32 id) {
+        AstNode* n = this.get(id);
+        if n != null { n->flags.is_comptime = true; };
+    };
+
+    void set_lax(u32 id) {
+        AstNode* n = this.get(id);
+        if n != null { n->flags.is_lax = true; };
+    };
+
+    void set_safe(u32 id) {
+        AstNode* n = this.get(id);
+        if n != null { n->flags.is_safe = true; };
+    };
+
+    void set_proof(u32 id) {
+        AstNode* n = this.get(id);
+        if n != null { n->flags.is_proof = true; };
+    };
+
+    void set_layer(u32 id, u32 layer) {
+        AstNode* n = this.get(id);
+        if n != null {
+            if layer > 0 { n->flags.layer = u8((layer + 1) % 256); } else { n->flags.layer = 0; };
+        };
+    };
+
+    u32 depth(u32 id) {
+        u32 depth = 0;
+        u32 cur = id;
+        while cur != 0 {
+            AstNode* n = this.get(cur);
+            if n == null { break; };
+            cur = n->parent;
+            depth = depth + 1;
+        };
+        return depth;
+    };
 };
 
 pub libAether::v0::str::StrView au_empty() {
@@ -225,76 +368,8 @@ pub libAether::v0::str::StrView au_empty() {
 };
 
 // Adds a node and returns its id (1-based).
-pub u32 ast_new(AstUnit& u, libAether::v0::alloc::Arena& a, NodeKind kind, source::Span sp, libAether::v0::str::StrView text, libAether::v0::str::StrView text2) {
-    AstNode node = AstNode {
-        .kind = kind,
-        .span = sp,
-        .parent = 0,
-        .first_child = 0,
-        .last_child = 0,
-        .next_sibling = 0,
-        .text = text,
-        .text2 = text2,
-        .payload = 0,
-        .folded = folded_none(),
-        .flags = node_flags_empty(),
-        .gen = 0,
-        .gen_macro = source::span_make(0, 0, 0),
-        .gen_emit = source::span_make(0, 0, 0),
-        .gen_call = source::span_make(0, 0, 0),
-        .gen_frame = 0
-    };
-    if !u.push(a, node) { return 0; };
-    return u32(u.len);
-};
-
 // Node pointer for an id; null for id 0 or an unknown id.
-pub AstNode* ast_get(AstUnit& u, u32 id) {
-    if id == 0 || usize(id) > u.len { return null; };
-    AstNode* n = &u.nodes[usize(id - 1)];
-    return n;
-};
-
 // Links `child` as the last child of `parent` (0 = top level). Returns `child`.
-pub u32 ast_append(AstUnit& u, u32 parent, u32 child) {
-    if child == 0 { return 0; };
-    AstNode* cn = ast_get(u, child);
-    if cn == null { return 0; };
-    cn->parent = parent;
-    if parent == 0 { return child; };
-    AstNode* pn = ast_get(u, parent);
-    if pn == null { return child; };
-    if pn->first_child == 0 {
-        pn->first_child = child;
-        pn->last_child = child;
-        return child;
-    };
-    AstNode* last = ast_get(u, pn->last_child);
-    if last != null && last->next_sibling == 0 {
-        last->next_sibling = child;
-        pn->last_child = child;
-        return child;
-    };
-    u32 cur = pn->first_child;
-    while true {
-        AstNode* cur_node = ast_get(u, cur);
-        if cur_node == null { break; };
-        if cur_node->next_sibling == 0 { break; };
-        cur = cur_node->next_sibling;
-    };
-    last = ast_get(u, cur);
-    if last != null {
-        last->next_sibling = child;
-        pn->last_child = child;
-    };
-    return child;
-};
-
-pub void ast_set_payload(AstUnit& u, u32 id, u64 v) {
-    AstNode* n = ast_get(u, id);
-    if n != null { n->payload = v; };
-};
-
 pub FoldedValue folded_none() {
     return FoldedValue::None;
 };
@@ -379,11 +454,6 @@ pub void node_clear_folded(AstNode& n) {
     n.folded = FoldedValue::None;
 };
 
-pub void ast_set_text2(AstUnit& u, u32 id, libAether::v0::str::StrView t) {
-    AstNode* n = ast_get(u, id);
-    if n != null { n->text2 = t; };
-};
-
 pub NodeFlags node_flags_empty() {
     return NodeFlags {
         .is_pub = false,
@@ -412,83 +482,17 @@ pub NodeFlags node_flags_empty() {
 };
 
 // Bit 1 of `flags`: the declaration is marked `pub`.
-pub void ast_set_pub(AstUnit& u, u32 id) {
-    AstNode* n = ast_get(u, id);
-    if n != null { n->flags.is_pub = true; };
-};
-
 // True when the declaration is a block trait.
-pub void ast_set_tag(AstUnit& u, u32 id) {
-    AstNode* n = ast_get(u, id);
-    if n != null { n->flags.is_tag = true; };
-};
-
-pub void ast_set_override(AstUnit& u, u32 id) {
-    AstNode* n = ast_get(u, id);
-    if n != null { n->flags.is_override = true; };
-};
-
-pub void ast_set_default_variant(AstUnit& u, u32 id) {
-    AstNode* n = ast_get(u, id);
-    if n != null { n->flags.is_default_variant = true; };
-};
-
-pub void ast_set_trait(AstUnit& u, u32 id) {
-    AstNode* n = ast_get(u, id);
-    if n != null { n->flags.is_trait = true; };
-};
-
 // Bit 2 of `flags`: the declaration is marked `comptime`.
-pub void ast_set_comptime(AstUnit& u, u32 id) {
-    AstNode* n = ast_get(u, id);
-    if n != null { n->flags.is_comptime = true; };
-};
-
 // Bit 32 of `flags`: the declaration is marked `lax`.
-pub void ast_set_lax(AstUnit& u, u32 id) {
-    AstNode* n = ast_get(u, id);
-    if n != null { n->flags.is_lax = true; };
-};
-
 // Block trait `safe`: block, function, class, namespace or module.
-pub void ast_set_safe(AstUnit& u, u32 id) {
-    AstNode* n = ast_get(u, id);
-    if n != null { n->flags.is_safe = true; };
-};
-
 // Block trait `lax proof("reason") { ... }` on a block node.
-pub void ast_set_proof(AstUnit& u, u32 id) {
-    AstNode* n = ast_get(u, id);
-    if n != null { n->flags.is_proof = true; };
-};
-
 // Comptime layer `comptime(N)`: stored in flags.layer as N+1
 // (0 means layer 0 / no explicit layer).
 pub u32 ast_node_layer(const AstNode& n) {
     u32 b = u32(n.flags.layer);
     if b == 0 { return 0; };
     return b - 1;
-};
-
-pub void ast_set_node_layer(AstNode& n, u32 layer) {
-    if layer > 0 { n.flags.layer = u8((layer + 1) % 256); } else { n.flags.layer = 0; };
-};
-
-pub void ast_set_layer(AstUnit& u, u32 id, u32 layer) {
-    AstNode* n = ast_get(u, id);
-    if n != null { ast_set_node_layer(*n, layer); };
-};
-
-pub u32 ast_depth(AstUnit& u, u32 id) {
-    u32 depth = 0;
-    u32 cur = id;
-    while cur != 0 {
-        AstNode* n = ast_get(u, cur);
-        if n == null { break; };
-        cur = n->parent;
-        depth = depth + 1;
-    };
-    return depth;
 };
 
 pub libAether::v0::str::StrView node_kind_name(NodeKind kind) {

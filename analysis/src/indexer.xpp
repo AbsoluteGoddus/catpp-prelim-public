@@ -1,0 +1,1533 @@
+// Project indexer: walks .xpp files, parses them, extracts symbols/references,
+// saves a JSON cache and updates only changed files and their dependents.
+pub module indexer {
+    workspace::JsonWriter jw;
+    @static_root: true;
+
+pub struct BuildStats {
+        public:
+    usize files;
+    usize reused;
+    usize parsed;
+    usize reparsed;
+    usize symbols;
+    usize references;
+    usize unresolved;
+    usize syntax_errors;
+    libAether::v0::str::StrView* reparsed_paths;
+    usize reparsed_count;
+    i64 scan_us;
+    i64 load_us;
+    i64 parse_us;
+    i64 resolve_us;
+    i64 save_us;
+};
+
+pub usize token_lower_bound(token::TokenList& tl, u32 start) {
+    if tl.len < 3 { return 1; };
+    let lo = usize(1);
+    let hi = tl.len - 1;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if tl.items[mid].span.start < start { lo = mid + 1; } else { hi = mid; };
+    };
+    return lo;
+};
+
+pub source::Span find_name_token(token::TokenList& tl, source::Span sp, libAether::v0::str::StrView name) {
+    let i = token_lower_bound(tl, sp.start);
+    while i + 1 < tl.len {
+        token::Token t = tl.items[i];
+        if t.span.start >= sp.end { break; };
+        if t.span.end <= sp.end && t.kind == token::TokenKind::Ident {
+            if util::sv_eq(t.text, name) { return t.span; };
+        };
+        i = i + 1;
+    };
+    // Operator names: point at the `operator` keyword.
+    i = token_lower_bound(tl, sp.start);
+    while i + 1 < tl.len {
+        token::Token t = tl.items[i];
+        if t.span.start >= sp.end { break; };
+        if t.span.end <= sp.end && t.kind == token::TokenKind::Ident && util::seqc(t.text, "operator") { return t.span; };
+        i = i + 1;
+    };
+    return sp;
+};
+
+pub source::Span find_segment_token(token::TokenList& tl, source::Span sp, libAether::v0::str::StrView seg) {
+    let i = token_lower_bound(tl, sp.start);
+    while i + 1 < tl.len {
+        token::Token t = tl.items[i];
+        if t.span.start >= sp.end { break; };
+        if t.span.end <= sp.end && t.kind == token::TokenKind::Ident && util::sv_eq(t.text, seg) { return t.span; };
+        i = i + 1;
+    };
+    return sp;
+};
+
+bool span_has_word(token::TokenList& tl, source::Span sp, c8* word) {
+    let i = token_lower_bound(tl, sp.start);
+    while i + 1 < tl.len {
+        token::Token t = tl.items[i];
+        if t.span.start >= sp.end { break; };
+        if t.kind == token::TokenKind::Ident && util::seqc(t.text, word) { return true; };
+        i = i + 1;
+    };
+    return false;
+};
+
+// ---------------------------------------------------------------- doc comments
+
+pub libAether::v0::str::StrView doc_before(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView text, u32 offset) {
+    u8* data = (u8*)text.data;
+    usize off = usize(offset);
+    if off > text.length { off = text.length; };
+    // Start of the declaration line.
+    let ls = off;
+    while ls > 0 && data[ls - 1] != 10 { ls = ls - 1; };
+    if ls == 0 { return util::esv(); };
+    // Previous line range [pls, ple) without its newline / CR.
+    let ple = ls - 1;
+    if ple > 0 && data[ple - 1] == 13 { ple = ple - 1; };
+    let pls = ple;
+    while pls > 0 && data[pls - 1] != 10 { pls = pls - 1; };
+    // Check for a `/** ... */` ending on the previous line.
+    let pt = ple;
+    while pt > pls && (data[pt - 1] == 32 || data[pt - 1] == 9) { pt = pt - 1; };
+    if pt >= pls + 2 && data[pt - 1] == 47 && data[pt - 2] == 42 {
+        let bs = pt - 2;
+        let found = false;
+        let bstart = usize(0);
+        while bs > 0 {
+            bs = bs - 1;
+            if data[bs] == 47 && bs + 1 < pt && data[bs + 1] == 42 { found = true; bstart = bs; break; };
+        };
+        if found && bstart + 2 < pt && data[bstart + 2] == 42 {
+            text::TextBuf bb;
+            bb.init();
+            let i = bstart + 3;
+            let bend = pt - 2;
+            while i < bend {
+                let s0 = i;
+                while i < bend && data[i] != 10 { i = i + 1; };
+                let e0 = i;
+                let s1 = s0;
+                while s1 < e0 && (data[s1] == 32 || data[s1] == 9 || data[s1] == 13) { s1 = s1 + 1; };
+                if s1 < e0 && data[s1] == 42 {
+                    s1 = s1 + 1;
+                    if s1 < e0 && data[s1] == 32 { s1 = s1 + 1; };
+                };
+                let e1 = e0;
+                while e1 > s1 && (data[e1 - 1] == 13 || data[e1 - 1] == 32 || data[e1 - 1] == 9) { e1 = e1 - 1; };
+                for (usize k = s1; k < e1; k = k + 1) { bb.putc(a, c8(data[k])); };
+                if i < bend { bb.putc(a, '\n'); i = i + 1; };
+            };
+            let out = bb.view();
+            let s2 = usize(0);
+            let e2 = out.length;
+            while s2 < e2 && (out.data[s2] == 10 || out.data[s2] == 32 || out.data[s2] == 13) { s2 = s2 + 1; };
+            while e2 > s2 && (out.data[e2 - 1] == 10 || out.data[e2 - 1] == 32 || out.data[e2 - 1] == 13) { e2 = e2 - 1; };
+            return util::dup_sv(a, libAether::v0::str::slice(out, s2, e2));
+        };
+    };
+    // `///` or `//!` line comment block above the declaration.
+    libAether::v0::vec::Vec<libAether::v0::str::StrView> lines;
+    lines.init();
+    let le = ple;
+    let guard = 0;
+    while guard < 256 {
+        let start = le;
+        let lstart = start;
+        while lstart > 0 && data[lstart - 1] != 10 { lstart = lstart - 1; };
+        let s0 = lstart;
+        let e0 = start;
+        while s0 < e0 && (data[s0] == 32 || data[s0] == 9) { s0 = s0 + 1; };
+        while e0 > s0 && (data[e0 - 1] == 13 || data[e0 - 1] == 32 || data[e0 - 1] == 9) { e0 = e0 - 1; };
+        let is_doc = false;
+        if e0 >= s0 + 3 && data[s0] == 47 && data[s0 + 1] == 47 && (data[s0 + 2] == 47 || data[s0 + 2] == 33) { is_doc = true; };
+        if !is_doc { break; };
+        let ds = s0 + 3;
+        if ds < e0 && data[ds] == 32 { ds = ds + 1; };
+        lines.push(a, libAether::v0::str::StrView { .data = (c8*)data + ds, .length = e0 - ds });
+        if lstart == 0 { break; };
+        le = lstart - 1;
+        if le > 0 && data[le - 1] == 13 { le = le - 1; };
+        if le == 0 { break; };
+        guard = guard + 1;
+    };
+    if lines.len == 0 { return util::esv(); };
+    text::TextBuf b;
+    b.init();
+    for (usize i = lines.len; i > 0; i = i - 1) {
+        if i != lines.len { b.putc(a, '\n'); };
+        b.view_add(a, lines.data[i - 1]);
+    };
+    return util::dup_sv(a, b.view());
+};
+
+// ---------------------------------------------------------------- extraction helpers
+
+u64 sym_hash_u32(u32 x) {
+    let h = u64(x) * u64(2654435761);
+    return h;
+};
+
+bool decl_map_has(i64* slots, u32 cap, u32 start, u32 end) {
+    if slots == null || cap == 0 { return false; };
+    let h = u32(sym_hash_u32(start) % u64(cap));
+    let guard = u32(0);
+    while guard < cap {
+        i64 slot = slots[usize(h)];
+        if slot < 0 { return false; };
+        if slot == i64(start) { return true; };
+        h = (h + 1) % cap;
+        guard = guard + 1;
+    };
+    return false;
+};
+
+bool is_assign_kind(token::TokenKind k) {
+    if k == token::TokenKind::Assign || k == token::TokenKind::PlusEq || k == token::TokenKind::MinusEq || k == token::TokenKind::StarEq || k == token::TokenKind::SlashEq || k == token::TokenKind::PercentEq || k == token::TokenKind::AmpEq || k == token::TokenKind::PipeEq || k == token::TokenKind::CaretEq { return true; };
+    return false;
+};
+
+// True when a `<...>` generic argument list follows token `i` and a `(` follows it.
+bool generic_call_after(token::TokenList& tl, usize i) {
+    if i + 1 >= tl.len || tl.items[i + 1].kind != token::TokenKind::Lt { return false; };
+    let depth = 0;
+    let j = i + 1;
+    let guard = usize(0);
+    while j < tl.len && guard < 256 {
+        token::TokenKind k = tl.items[j].kind;
+        if k == token::TokenKind::Lt { depth = depth + 1; }
+        else if k == token::TokenKind::Gt {
+            depth = depth - 1;
+            if depth == 0 { return j + 1 < tl.len && tl.items[j + 1].kind == token::TokenKind::LParen; };
+        }
+        else if k == token::TokenKind::Semi || k == token::TokenKind::LBrace || k == token::TokenKind::RBrace || k == token::TokenKind::Eof { return false; };
+        j = j + 1;
+        guard = guard + 1;
+    };
+    return false;
+};
+
+bool line_is_hash_line(libAether::v0::str::StrView text, u32 off) {
+    u8* data = (u8*)text.data;
+    let p = usize(off);
+    if p > text.length { p = text.length; };
+    while p > 0 && data[p - 1] != 10 { p = p - 1; };
+    while p < text.length && (data[p] == 32 || data[p] == 9) { p = p + 1; };
+    return p < text.length && data[p] == 35;
+};
+
+void add_param_text(libAether::v0::alloc::Arena& a, text::TextBuf& b, ast::AstNode* pn) {
+    if pn == null { return; };
+    if pn->text2.length > 0 {
+        b.view_add(a, pn->text2);
+        if pn->text.length > 0 { b.putc(a, ' '); b.view_add(a, pn->text); };
+    } else {
+        b.view_add(a, pn->text);
+    };
+};
+
+libAether::v0::str::StrView function_signature(libAether::v0::alloc::Arena& a, ast::AstUnit& au, ast::AstNode* n, libAether::v0::str::StrView display_name, bool is_trait, bool is_macro, bool is_ctor, bool is_dtor) {
+    text::TextBuf b;
+    b.init();
+    if is_trait { b.str(a, "comptime trait "); }
+    else {
+        if n->flags.is_pub { b.str(a, "pub "); };
+        if n->flags.is_comptime { b.str(a, "comptime "); };
+        if n->flags.is_safe { b.str(a, "safe "); };
+        if is_macro && util::seqc(n->text2, "let") { b.str(a, "let "); }
+        else if is_ctor || is_dtor { }
+        else if n->text2.length > 0 { b.view_add(a, n->text2); b.putc(a, ' '); };
+    };
+    if is_dtor { b.putc(a, '~'); };
+    b.view_add(a, display_name);
+    // Type parameters.
+    let has_tp = false;
+    u32 ch = n->first_child;
+    while ch != 0 {
+        ast::AstNode* c = au.get(ch);
+        if c == null { break; };
+        if c->kind == ast::NodeKind::TypeParam {
+            if !has_tp { b.putc(a, '<'); has_tp = true; } else { b.str(a, ", "); };
+            b.view_add(a, c->text);
+            if c->text2.length > 0 { b.str(a, ": "); b.view_add(a, c->text2); };
+        };
+        ch = c->next_sibling;
+    };
+    if has_tp { b.putc(a, '>'); };
+    b.putc(a, '(');
+    let first_p = true;
+    ch = n->first_child;
+    while ch != 0 {
+        ast::AstNode* c = au.get(ch);
+        if c == null { break; };
+        if c->kind == ast::NodeKind::Param {
+            if !first_p { b.str(a, ", "); };
+            first_p = false;
+            add_param_text(a, b, c);
+        };
+        ch = c->next_sibling;
+    };
+    b.putc(a, ')');
+    return util::dup_sv(a, b.view());
+};
+
+bool function_has_emit(ast::AstUnit& au, ast::AstNode* n) {
+    u32 ch = n->first_child;
+    while ch != 0 {
+        ast::AstNode* c = au.get(ch);
+        if c == null { break; };
+        if c->kind == ast::NodeKind::Emit { return true; };
+        if c->kind == ast::NodeKind::Block {
+            let cc = c->first_child;
+            while cc != 0 {
+                ast::AstNode* cn = au.get(cc);
+                if cn == null { break; };
+                if cn->kind == ast::NodeKind::Emit { return true; };
+                cc = cn->next_sibling;
+            };
+        };
+        ch = c->next_sibling;
+    };
+    return false;
+};
+
+// Builds one document index by lexing/parsing `text`.
+pub model::DocIndex parse_doc(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView path, libAether::v0::str::StrView text) {
+    util::LineMap lm = util::line_map_build(a, text);
+    libAether::v0::str::StrView path_dup = util::dup_sv(a, path);
+    // Lex and parse with the shared Catpp front end.
+    source::SourceManager sm;
+    sm.init();
+    diag::DiagList diags;
+    diags.init();
+    c8* pc = util::cstr_dup(a, path_dup);
+    u32 fid = sm.add_file(a, pc, text);
+    token::TokenList tl = lexer::lex_file(sm, a, fid, diags);
+    parser::Parser _pp311;
+    _pp311.bind(sm, a, tl, diags, fid);
+    ast::AstUnit au = _pp311.parse_unit();
+    // Count syntax errors (severity 1).
+    let syn_err = u32(0);
+    for (usize i = 0; i < diags.len; i = i + 1) {
+        if diags.items[i].severity == u8(1) { syn_err = syn_err + 1; };
+    };
+    libAether::v0::vec::Vec<model::Sym> syms;
+    syms.init();
+    libAether::v0::vec::Vec<model::RawRef> raws;
+    raws.init();
+    libAether::v0::vec::Vec<model::ExtendRec> extrecs;
+    extrecs.init();
+    let n = au.len;
+    // Per-node scopes and outer scopes.
+    libAether::v0::str::StrView* xs = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(a, n + 2);
+    libAether::v0::str::StrView* outer = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(a, n + 2);
+    libAether::v0::str::StrView* ckind = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(a, n + 2);
+    bool* in_fn = libAether::v0::alloc::arena_alloc_type<bool>(a, n + 2);
+    libAether::v0::str::StrView* tok_scope = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(a, tl.len + 2);
+    if xs == null || outer == null || ckind == null || in_fn == null || tok_scope == null {
+        return model::DocIndex { .path = path_dup, .text = text, .hash_hex = util::esv(), .syms = null, .sym_count = 0, .refs = null, .ref_count = 0, .includes = null, .include_count = 0, .extends = null, .extend_count = 0, .lm = lm, .syntax_errors = syn_err, .reused = false };
+    };
+    for (usize i = 0; i <= n; i = i + 1) { xs[i] = util::esv(); outer[i] = util::esv(); ckind[i] = util::esv(); in_fn[i] = false; };
+    for (usize i = 0; i < tl.len; i = i + 1) { tok_scope[i] = util::esv(); };
+    let root = u32(1);
+    for (usize id = 1; id <= n; id = id + 1) {
+        ast::AstNode* node = au.get(u32(id));
+        if node == null { continue; };
+        let parent = node->parent;
+        libAether::v0::str::StrView base = xs[usize(parent)];
+        libAether::v0::str::StrView parent_ck = ckind[usize(parent)];
+        let is_in_fn = in_fn[usize(parent)];
+        outer[id] = base;
+        ckind[id] = parent_ck;
+        in_fn[id] = is_in_fn;
+        let generated = false;
+        if node->gen != 0 || node->flags.is_generated { generated = true; };
+        if generated { xs[id] = base; continue; };
+        libAether::v0::str::StrView next_scope = base;
+        let boundary = false;
+        let new_ck = parent_ck;
+        let new_in_fn = is_in_fn;
+        ast::NodeKind k = node->kind;
+        if k == ast::NodeKind::Module {
+            if id == 1 {
+                next_scope = util::esv();
+                boundary = true;
+                new_ck = util::csv("module");
+            } else {
+                // Path segments become module symbols.
+                let cur_scope = base;
+                let is_static_root = node->payload == u64(2);
+                let start_ti = token_lower_bound(tl, node->span.start);
+                let ti = start_ti;
+                libAether::v0::vec::Vec<libAether::v0::str::StrView> segs;
+                segs.init();
+                let g = 0;
+                while g < 64 {
+                    let ns = ti;
+                    while ti + 1 < tl.len && tl.items[ti].span.start < node->span.end {
+                        token::Token tt = tl.items[ti];
+                        if tt.kind == token::TokenKind::LBrace || tt.kind == token::TokenKind::Semi { break; };
+                        if tt.kind == token::TokenKind::Ident && !util::seqc(tt.text, "module") {
+                            segs.push(a, tt.text);
+                        };
+                        ti = ti + 1;
+                    };
+                    break;
+                };
+                let first = true;
+                for (usize si = 0; si < segs.len; si = si + 1) {
+                    libAether::v0::str::StrView seg = segs.data[si];
+                    libAether::v0::str::StrView qn = model::join_qname(a, cur_scope, seg);
+                    source::Span sp = find_segment_token(tl, node->span, seg);
+                    text::TextBuf db;
+                    db.init();
+                    db.str(a, "module ");
+                    db.view_add(a, qn);
+                    model::Sym s = model::Sym {
+                        .kind = util::csv("module"),
+                        .name = util::dup_sv(a, seg),
+                        .qname = util::dup_sv(a, qn),
+                        .scope = util::dup_sv(a, cur_scope),
+                        .signature = util::dup_sv(a, db.view()),
+                        .doc = doc_before(a, text, node->span.start),
+                        .start = sp.start, .end = sp.end,
+                        .full_start = node->span.start, .full_end = node->span.end,
+                        .template_flag = false, .is_pub = node->flags.is_pub
+                    };
+                    syms.push(a, s);
+                    cur_scope = qn;
+                    first = false;
+                };
+                if is_static_root { next_scope = base; } else { next_scope = cur_scope; };
+                boundary = true;
+                new_ck = util::csv("module");
+            };
+        } else if k == ast::NodeKind::Namespace {
+            let cur_scope = base;
+            let ti = token_lower_bound(tl, node->span.start);
+            let cursor = ti;
+            let guard = 0;
+            while guard < 128 {
+                let ns = cursor;
+                while cursor < tl.len && cursor + 1 < tl.len {
+                    token::Token tt = tl.items[cursor];
+                    if tt.kind == token::TokenKind::LBrace || tt.kind == token::TokenKind::Semi { break; };
+                    if tt.kind == token::TokenKind::ColonColon || util::seqc(tt.text, "namespace") { cursor = cursor + 1; continue; };
+                    if tt.kind == token::TokenKind::Ident {
+                        libAether::v0::str::StrView seg = tt.text;
+                        libAether::v0::str::StrView qn = model::join_qname(a, cur_scope, seg);
+                        text::TextBuf db;
+                        db.init();
+                        db.str(a, "namespace ");
+                        db.view_add(a, qn);
+                        model::Sym s = model::Sym {
+                            .kind = util::csv("namespace"),
+                            .name = util::dup_sv(a, seg),
+                            .qname = util::dup_sv(a, qn),
+                            .scope = util::dup_sv(a, cur_scope),
+                            .signature = util::dup_sv(a, db.view()),
+                            .doc = doc_before(a, text, node->span.start),
+                            .start = tt.span.start, .end = tt.span.end,
+                            .full_start = node->span.start, .full_end = node->span.end,
+                            .template_flag = false, .is_pub = node->flags.is_pub
+                        };
+                        syms.push(a, s);
+                        cur_scope = qn;
+                    };
+                    cursor = cursor + 1;
+                };
+                break;
+            };
+            next_scope = cur_scope;
+            boundary = true;
+            new_ck = util::csv("namespace");
+        } else if k == ast::NodeKind::Struct {
+            let is_class = span_has_word(tl, node->span, "class");
+            libAether::v0::str::StrView qn = model::join_qname(a, base, node->text);
+            source::Span sp = find_name_token(tl, node->span, node->text);
+            text::TextBuf db;
+            db.init();
+            if is_class { db.str(a, "class "); } else { db.str(a, "struct "); };
+            db.view_add(a, node->text);
+            db.view_add(a, node->text2);
+            let is_tmpl = node->text2.length > 0;
+            model::Sym s = model::Sym {
+                .kind = util::csv("class"),
+                .name = util::dup_sv(a, node->text),
+                .qname = util::dup_sv(a, qn),
+                .scope = util::dup_sv(a, base),
+                .signature = util::dup_sv(a, db.view()),
+                .doc = doc_before(a, text, node->span.start),
+                .start = sp.start, .end = sp.end,
+                .full_start = node->span.start, .full_end = node->span.end,
+                .template_flag = is_tmpl, .is_pub = node->flags.is_pub
+            };
+            if !is_class { s.kind = util::csv("struct"); };
+            syms.push(a, s);
+            // Struct/class generic parameters are stored as text2 ("<T: type, U: type>");
+            // create type_param symbols for them.
+            if is_tmpl {
+                libAether::v0::str::StrView t2 = node->text2;
+                let pi = usize(0);
+                if pi < t2.length && u8(t2.data[pi]) == 60 { pi = pi + 1; };
+                while pi < t2.length {
+                    while pi < t2.length && (u8(t2.data[pi]) == 32 || u8(t2.data[pi]) == 9 || u8(t2.data[pi]) == 10 || u8(t2.data[pi]) == 44) { pi = pi + 1; };
+                    if pi >= t2.length || u8(t2.data[pi]) == 62 { break; };
+                    let ns = pi;
+                    while pi < t2.length {
+                        let cc = u8(t2.data[pi]);
+                        if (cc >= 65 && cc <= 90) || (cc >= 97 && cc <= 122) || (cc >= 48 && cc <= 57) || cc == 95 { pi = pi + 1; } else { break; };
+                    };
+                    libAether::v0::str::StrView pname = libAether::v0::str::slice(t2, ns, pi);
+                    // Skip the optional ": constraint" up to the next ',' or '>'.
+                    let cs = pi;
+                    while pi < t2.length && u8(t2.data[pi]) != 44 && u8(t2.data[pi]) != 62 { pi = pi + 1; };
+                    libAether::v0::str::StrView cons = util::sv_trim(libAether::v0::str::slice(t2, cs, pi));
+                    if pname.length > 0 {
+                        libAether::v0::str::StrView tq = model::join_qname(a, qn, pname);
+                        source::Span tsp = find_segment_token(tl, node->span, pname);
+                        text::TextBuf db2;
+                        db2.init();
+                        db2.str(a, "type ");
+                        db2.view_add(a, pname);
+                        if cons.length > 0 { db2.view_add(a, cons); };
+                        model::Sym tp = model::Sym {
+                            .kind = util::csv("type_param"),
+                            .name = util::dup_sv(a, pname),
+                            .qname = util::dup_sv(a, tq),
+                            .scope = util::dup_sv(a, qn),
+                            .signature = util::dup_sv(a, db2.view()),
+                            .doc = util::esv(),
+                            .start = tsp.start, .end = tsp.end,
+                            .full_start = node->span.start, .full_end = node->span.end,
+                            .template_flag = false, .is_pub = false
+                        };
+                        syms.push(a, tp);
+                    };
+                    if pi < t2.length && u8(t2.data[pi]) == 44 { pi = pi + 1; } else { if pi < t2.length && u8(t2.data[pi]) == 62 { break; }; };
+                };
+            };
+            next_scope = qn;
+            boundary = true;
+            new_ck = util::csv("struct");
+            if is_class { new_ck = util::csv("class"); };
+        } else if k == ast::NodeKind::EnumDecl || k == ast::NodeKind::EnumStruct {
+            libAether::v0::str::StrView qn = model::join_qname(a, base, node->text);
+            source::Span sp = find_name_token(tl, node->span, node->text);
+            text::TextBuf db;
+            db.init();
+            if k == ast::NodeKind::EnumStruct { db.str(a, "enum struct "); } else { db.str(a, "enum "); };
+            db.view_add(a, node->text);
+            db.view_add(a, node->text2);
+            model::Sym s = model::Sym {
+                .kind = util::csv("enum"),
+                .name = util::dup_sv(a, node->text),
+                .qname = util::dup_sv(a, qn),
+                .scope = util::dup_sv(a, base),
+                .signature = util::dup_sv(a, db.view()),
+                .doc = doc_before(a, text, node->span.start),
+                .start = sp.start, .end = sp.end,
+                .full_start = node->span.start, .full_end = node->span.end,
+                .template_flag = node->text2.length > 0, .is_pub = node->flags.is_pub
+            };
+            syms.push(a, s);
+            next_scope = qn;
+            boundary = true;
+            new_ck = util::csv("enum");
+        } else if k == ast::NodeKind::Extension {
+            libAether::v0::str::StrView qn = model::join_qname(a, base, node->text);
+            source::Span sp = find_name_token(tl, node->span, node->text);
+            text::TextBuf db;
+            db.init();
+            db.str(a, "extension ");
+            db.view_add(a, node->text);
+            model::Sym s = model::Sym {
+                .kind = util::csv("extension"),
+                .name = util::dup_sv(a, node->text),
+                .qname = util::dup_sv(a, qn),
+                .scope = util::dup_sv(a, base),
+                .signature = util::dup_sv(a, db.view()),
+                .doc = doc_before(a, text, node->span.start),
+                .start = sp.start, .end = sp.end,
+                .full_start = node->span.start, .full_end = node->span.end,
+                .template_flag = false, .is_pub = node->flags.is_pub
+            };
+            syms.push(a, s);
+            next_scope = qn;
+            boundary = true;
+            new_ck = util::csv("extension");
+        } else if k == ast::NodeKind::Function {
+            libAether::v0::str::StrView qn = model::join_qname(a, base, node->text);
+            source::Span sp = find_name_token(tl, node->span, node->text);
+            let is_trait = node->flags.is_trait;
+            let is_ctor = node->payload == u64(4);
+            let is_dtor = node->payload == u64(5);
+            let is_method = false;
+            if !is_trait {
+                if util::seqc(parent_ck, "struct") || util::seqc(parent_ck, "class") || util::seqc(parent_ck, "enum") || util::seqc(parent_ck, "extension") { is_method = true; };
+            };
+            let has_emit = false;
+            if node->flags.is_comptime { has_emit = function_has_emit(au, node); };
+            let is_macro = false;
+            if !is_trait && !is_method && node->flags.is_comptime {
+                if util::seqc(node->text2, "let") || has_emit { is_macro = true; };
+            };
+            libAether::v0::str::StrView kind = util::csv("function");
+            if is_trait { kind = util::csv("trait"); }
+            else if is_method { kind = util::csv("method"); }
+            else if is_macro { kind = util::csv("macro"); };
+            libAether::v0::str::StrView disp = node->text;
+            if util::sv_starts_c(node->text, "operator@") {
+                disp = util::concat2(a, util::csv("operator "), libAether::v0::str::slice(node->text, 9, node->text.length));
+            } else if util::sv_starts_c(node->text, "operator\"") {
+                disp = util::concat2(a, util::csv("operator "), libAether::v0::str::slice(node->text, 8, node->text.length));
+            };
+            let has_tp = false;
+            let pc = node->first_child;
+            while pc != 0 {
+                ast::AstNode* pn = au.get(pc);
+                if pn == null { break; };
+                if pn->kind == ast::NodeKind::TypeParam { has_tp = true; break; };
+                pc = pn->next_sibling;
+            };
+            libAether::v0::str::StrView sig = function_signature(a, au, node, disp, is_trait, is_macro, is_ctor, is_dtor);
+            model::Sym s = model::Sym {
+                .kind = util::dup_sv(a, kind),
+                .name = util::dup_sv(a, node->text),
+                .qname = util::dup_sv(a, qn),
+                .scope = util::dup_sv(a, base),
+                .signature = sig,
+                .doc = doc_before(a, text, node->span.start),
+                .start = sp.start, .end = sp.end,
+                .full_start = node->span.start, .full_end = node->span.end,
+                .template_flag = has_tp, .is_pub = node->flags.is_pub
+            };
+            syms.push(a, s);
+            next_scope = qn;
+            boundary = true;
+            new_ck = util::csv("function");
+            new_in_fn = true;
+        } else if k == ast::NodeKind::ExternFn {
+            libAether::v0::str::StrView qn = model::join_qname(a, base, node->text);
+            source::Span sp = find_name_token(tl, node->span, node->text);
+            text::TextBuf db;
+            db.init();
+            db.str(a, "extern(\"C\") ");
+            if node->text2.length > 0 { db.view_add(a, node->text2); db.putc(a, ' '); };
+            db.view_add(a, node->text);
+            db.putc(a, '(');
+            let first_p = true;
+            let ch = node->first_child;
+            while ch != 0 {
+                ast::AstNode* c = au.get(ch);
+                if c == null { break; };
+                if c->kind == ast::NodeKind::Param {
+                    if !first_p { db.str(a, ", "); };
+                    first_p = false;
+                    add_param_text(a, db, c);
+                };
+                ch = c->next_sibling;
+            };
+            db.putc(a, ')');
+            model::Sym s = model::Sym {
+                .kind = util::csv("function"),
+                .name = util::dup_sv(a, node->text),
+                .qname = util::dup_sv(a, qn),
+                .scope = util::dup_sv(a, base),
+                .signature = util::dup_sv(a, db.view()),
+                .doc = doc_before(a, text, node->span.start),
+                .start = sp.start, .end = sp.end,
+                .full_start = node->span.start, .full_end = node->span.end,
+                .template_flag = false, .is_pub = node->flags.is_pub
+            };
+            syms.push(a, s);
+            next_scope = qn;
+            boundary = true;
+            new_ck = util::csv("function");
+            new_in_fn = true;
+        } else if k == ast::NodeKind::Param {
+            if node->text.length > 0 {
+                libAether::v0::str::StrView qn = model::join_qname(a, base, node->text);
+                source::Span sp = find_name_token(tl, node->span, node->text);
+                text::TextBuf db;
+                db.init();
+                if node->text2.length > 0 {
+                    db.view_add(a, node->text2);
+                    db.putc(a, ' ');
+                };
+                db.view_add(a, node->text);
+                model::Sym s = model::Sym {
+                    .kind = util::csv("parameter"),
+                    .name = util::dup_sv(a, node->text),
+                    .qname = util::dup_sv(a, qn),
+                    .scope = util::dup_sv(a, base),
+                    .signature = util::dup_sv(a, db.view()),
+                    .doc = util::esv(),
+                    .start = sp.start, .end = sp.end,
+                    .full_start = node->span.start, .full_end = node->span.end,
+                    .template_flag = false, .is_pub = false
+                };
+                syms.push(a, s);
+            };
+        } else if k == ast::NodeKind::TypeParam {
+            if node->text.length > 0 {
+                libAether::v0::str::StrView qn = model::join_qname(a, base, node->text);
+                source::Span sp = find_name_token(tl, node->span, node->text);
+                text::TextBuf db;
+                db.init();
+                db.view_add(a, node->text);
+                db.str(a, ": ");
+                if node->text2.length > 0 { db.view_add(a, node->text2); } else { db.str(a, "type"); };
+                model::Sym s = model::Sym {
+                    .kind = util::csv("type_param"),
+                    .name = util::dup_sv(a, node->text),
+                    .qname = util::dup_sv(a, qn),
+                    .scope = util::dup_sv(a, base),
+                    .signature = util::dup_sv(a, db.view()),
+                    .doc = util::esv(),
+                    .start = sp.start, .end = sp.end,
+                    .full_start = node->span.start, .full_end = node->span.end,
+                    .template_flag = false, .is_pub = false
+                };
+                syms.push(a, s);
+            };
+        } else if k == ast::NodeKind::Field {
+            if node->text.length > 0 {
+                libAether::v0::str::StrView qn = model::join_qname(a, base, node->text);
+                source::Span sp = find_name_token(tl, node->span, node->text);
+                text::TextBuf db;
+                db.init();
+                if node->text2.length > 0 { db.view_add(a, node->text2); db.putc(a, ' '); };
+                db.view_add(a, node->text);
+                model::Sym s = model::Sym {
+                    .kind = util::csv("field"),
+                    .name = util::dup_sv(a, node->text),
+                    .qname = util::dup_sv(a, qn),
+                    .scope = util::dup_sv(a, base),
+                    .signature = util::dup_sv(a, db.view()),
+                    .doc = doc_before(a, text, node->span.start),
+                    .start = sp.start, .end = sp.end,
+                    .full_start = node->span.start, .full_end = node->span.end,
+                    .template_flag = false, .is_pub = node->flags.is_pub
+                };
+                syms.push(a, s);
+            };
+        } else if k == ast::NodeKind::Variant {
+            if node->text.length > 0 {
+                libAether::v0::str::StrView qn = model::join_qname(a, base, node->text);
+                source::Span sp = find_name_token(tl, node->span, node->text);
+                text::TextBuf db;
+                db.init();
+                db.str(a, "variant ");
+                db.view_add(a, node->text);
+                model::Sym s = model::Sym {
+                    .kind = util::csv("enum_member"),
+                    .name = util::dup_sv(a, node->text),
+                    .qname = util::dup_sv(a, qn),
+                    .scope = util::dup_sv(a, base),
+                    .signature = util::dup_sv(a, db.view()),
+                    .doc = doc_before(a, text, node->span.start),
+                    .start = sp.start, .end = sp.end,
+                    .full_start = node->span.start, .full_end = node->span.end,
+                    .template_flag = false, .is_pub = node->flags.is_pub
+                };
+                syms.push(a, s);
+                next_scope = qn;
+                boundary = true;
+                new_ck = util::csv("enum");
+            };
+        } else if k == ast::NodeKind::Global {
+            if node->text.length > 0 {
+                libAether::v0::str::StrView qn = model::join_qname(a, base, node->text);
+                source::Span sp = find_name_token(tl, node->span, node->text);
+                text::TextBuf db;
+                db.init();
+                if node->flags.is_pub { db.str(a, "pub "); };
+                if node->flags.is_comptime { db.str(a, "comptime "); };
+                if node->text2.length > 0 { db.view_add(a, node->text2); db.putc(a, ' '); };
+                db.view_add(a, node->text);
+                model::Sym s = model::Sym {
+                    .kind = util::csv("global"),
+                    .name = util::dup_sv(a, node->text),
+                    .qname = util::dup_sv(a, qn),
+                    .scope = util::dup_sv(a, base),
+                    .signature = util::dup_sv(a, db.view()),
+                    .doc = doc_before(a, text, node->span.start),
+                    .start = sp.start, .end = sp.end,
+                    .full_start = node->span.start, .full_end = node->span.end,
+                    .template_flag = false, .is_pub = node->flags.is_pub
+                };
+                syms.push(a, s);
+            };
+        } else if k == ast::NodeKind::Let {
+            if node->text.length > 0 {
+                libAether::v0::str::StrView kind = util::csv("global");
+                if is_in_fn { kind = util::csv("local"); };
+                libAether::v0::str::StrView qn = model::join_qname(a, base, node->text);
+                source::Span sp = find_name_token(tl, node->span, node->text);
+                text::TextBuf db;
+                db.init();
+                if node->text2.length > 0 { db.view_add(a, node->text2); db.putc(a, ' '); }
+                else { db.str(a, "let "); };
+                db.view_add(a, node->text);
+                model::Sym s = model::Sym {
+                    .kind = util::dup_sv(a, kind),
+                    .name = util::dup_sv(a, node->text),
+                    .qname = util::dup_sv(a, qn),
+                    .scope = util::dup_sv(a, base),
+                    .signature = util::dup_sv(a, db.view()),
+                    .doc = doc_before(a, text, node->span.start),
+                    .start = sp.start, .end = sp.end,
+                    .full_start = node->span.start, .full_end = node->span.end,
+                    .template_flag = false, .is_pub = false
+                };
+                syms.push(a, s);
+            };
+        } else if k == ast::NodeKind::TypeAlias {
+            if node->text.length > 0 {
+                libAether::v0::str::StrView alias_scope = base;
+                if parent != 0 {
+                    ast::AstNode* pn = au.get(parent);
+                    if pn != null && pn->kind == ast::NodeKind::Function { alias_scope = outer[usize(parent)]; };
+                };
+                libAether::v0::str::StrView qn = model::join_qname(a, alias_scope, node->text);
+                source::Span sp = find_name_token(tl, node->span, node->text);
+                text::TextBuf db;
+                db.init();
+                db.str(a, "type ");
+                db.view_add(a, node->text);
+                db.str(a, " = ");
+                db.view_add(a, node->text2);
+                model::Sym s = model::Sym {
+                    .kind = util::csv("type_alias"),
+                    .name = util::dup_sv(a, node->text),
+                    .qname = util::dup_sv(a, qn),
+                    .scope = util::dup_sv(a, alias_scope),
+                    .signature = util::dup_sv(a, db.view()),
+                    .doc = doc_before(a, text, node->span.start),
+                    .start = sp.start, .end = sp.end,
+                    .full_start = node->span.start, .full_end = node->span.end,
+                    .template_flag = false, .is_pub = false
+                };
+                syms.push(a, s);
+            };
+        } else if k == ast::NodeKind::Extend {
+            source::Span sp = find_name_token(tl, node->span, node->text);
+            text::TextBuf db;
+            db.init();
+            db.str(a, "extend ");
+            db.view_add(a, node->text);
+            db.str(a, " by ");
+            let first_e = true;
+            let ch = node->first_child;
+            while ch != 0 {
+                ast::AstNode* c = au.get(ch);
+                if c == null { break; };
+                if c->kind == ast::NodeKind::Ident {
+                    if !first_e { db.str(a, ", "); };
+                    first_e = false;
+                    db.view_add(a, c->text);
+                    model::ExtendRec er = model::ExtendRec {
+                        .target = util::dup_sv(a, node->text),
+                        .ext = util::dup_sv(a, c->text),
+                        .start = node->span.start,
+                        .end = node->span.end
+                    };
+                    extrecs.push(a, er);
+                };
+                ch = c->next_sibling;
+            };
+            libAether::v0::str::StrView qn = model::join_qname(a, base, util::concat2(a, util::csv("extend "), node->text));
+            model::Sym s = model::Sym {
+                .kind = util::csv("extend"),
+                .name = util::dup_sv(a, node->text),
+                .qname = util::dup_sv(a, qn),
+                .scope = util::dup_sv(a, base),
+                .signature = util::dup_sv(a, db.view()),
+                .doc = doc_before(a, text, node->span.start),
+                .start = sp.start, .end = sp.end,
+                .full_start = node->span.start, .full_end = node->span.end,
+                .template_flag = false, .is_pub = node->flags.is_pub
+            };
+            syms.push(a, s);
+        };
+        xs[id] = next_scope;
+        ckind[id] = new_ck;
+        in_fn[id] = new_in_fn;
+        if boundary {
+            let ti = token_lower_bound(tl, node->span.start);
+            while ti + 1 < tl.len && tl.items[ti].span.start < node->span.end {
+                tok_scope[ti] = next_scope;
+                ti = ti + 1;
+            };
+        };
+    };
+    // Declaration-name map for skipping declaration tokens in the ref scan.
+    i64* decl_slots = null;
+    let decl_cap = u32(64);
+    while decl_cap < u32(syms.len) * 2 + 16 { decl_cap = decl_cap * 2; };
+    decl_slots = libAether::v0::alloc::arena_alloc_type<i64>(a, usize(decl_cap));
+    if decl_slots != null {
+        for (u32 i = 0; i < decl_cap; i = i + 1) { decl_slots[usize(i)] = -1; };
+        for (usize i = 0; i < syms.len; i = i + 1) {
+            model::Sym* s = &syms.data[i];
+            let h = u32(sym_hash_u32(s->start) % u64(decl_cap));
+            let guard = u32(0);
+            while guard < decl_cap {
+                if decl_slots[usize(h)] < 0 { decl_slots[usize(h)] = i64(s->start); break; };
+                if decl_slots[usize(h)] == i64(s->start) { break; };
+                h = (h + 1) % decl_cap;
+                guard = guard + 1;
+            };
+        };
+    };
+    // Raw reference scan over the token stream.
+    let ti = usize(1);
+    while ti + 1 < tl.len {
+        token::Token t = tl.items[ti];
+        if t.kind != token::TokenKind::Ident { ti = ti + 1; continue; };
+        if line_is_hash_line(text, t.span.start) { ti = ti + 1; continue; };
+        if token::token_is_keyword(t.text) || token::token_is_type_keyword(t.text) { ti = ti + 1; continue; };
+        if decl_map_has(decl_slots, decl_cap, t.span.start, t.span.end) { ti = ti + 1; continue; };
+        if ti > 0 && tl.items[ti - 1].kind == token::TokenKind::ColonColon {
+            // A malformed or already consumed qualified path.
+            ti = ti + 1; continue;
+        };
+        if ti + 2 < tl.len && tl.items[ti + 1].kind == token::TokenKind::ColonColon && tl.items[ti + 2].kind == token::TokenKind::Ident {
+            // Qualified path group.
+            let group_start = ti;
+            libAether::v0::vec::Vec<usize> idxs;
+            idxs.init();
+            let cur = ti;
+            let ok = true;
+            let guard = 0;
+            while guard < 64 {
+                if tl.items[cur].kind != token::TokenKind::Ident { ok = false; break; };
+                if token::token_is_keyword(tl.items[cur].text) { ok = false; break; };
+                if line_is_hash_line(text, tl.items[cur].span.start) { ok = false; break; };
+                if decl_map_has(decl_slots, decl_cap, tl.items[cur].span.start, tl.items[cur].span.end) { ok = false; break; };
+                idxs.push(a, cur);
+                if cur + 2 < tl.len && tl.items[cur + 1].kind == token::TokenKind::ColonColon && tl.items[cur + 2].kind == token::TokenKind::Ident {
+                    cur = cur + 2;
+                } else { break; };
+                guard = guard + 1;
+            };
+            if !ok || idxs.len == 0 { ti = ti + 1; continue; };
+            let after = cur + 1;
+            text::TextBuf gb;
+            gb.init();
+            for (usize si = 0; si < idxs.len; si = si + 1) {
+                if si > 0 { gb.str(a, "::"); };
+                gb.view_add(a, tl.items[idxs.data[si]].text);
+            };
+            libAether::v0::str::StrView group = util::dup_sv(a, gb.view());
+            let call = false;
+            if after < tl.len {
+                if tl.items[after].kind == token::TokenKind::LParen { call = true; };
+                if tl.items[after].kind == token::TokenKind::Lt { call = generic_call_after(tl, cur); };
+            };
+            let write = false;
+            if after < tl.len && (is_assign_kind(tl.items[after].kind) || tl.items[after].kind == token::TokenKind::PlusPlus || tl.items[after].kind == token::TokenKind::MinusMinus) { write = true; };
+            if tl.items[group_start].kind == token::TokenKind::Ident && ti > 0 && tl.items[ti - 1].kind == token::TokenKind::PlusPlus { write = true; };
+            for (usize si = 0; si < idxs.len; si = si + 1) {
+                let tok_i = idxs.data[si];
+                token::Token segt = tl.items[tok_i];
+                let is_last = si + 1 == idxs.len;
+                model::RawRef r = model::RawRef {
+                    .name = util::dup_sv(a, segt.text),
+                    .group = group,
+                    .scope = util::dup_sv(a, tok_scope[tok_i]),
+                    .start = segt.span.start,
+                    .end = segt.span.end,
+                    .seg_index = u16(si),
+                    .seg_count = u16(idxs.len),
+                    .flag = u8(0),
+                    .call = false,
+                    .member = false
+                };
+                if is_last && write { r.flag = u8(1); };
+                if is_last && call { r.call = true; };
+                raws.push(a, r);
+            };
+            ti = after;
+            continue;
+        };
+        // Plain identifier or member access.
+        token::Token next = tl.items[ti + 1];
+        token::Token prev = tl.items[ti - 1];
+        let call = false;
+        if next.kind == token::TokenKind::LParen { call = true; };
+        if next.kind == token::TokenKind::Lt { call = generic_call_after(tl, ti); };
+        let write = false;
+        if is_assign_kind(next.kind) || next.kind == token::TokenKind::PlusPlus || next.kind == token::TokenKind::MinusMinus { write = true; };
+        if prev.kind == token::TokenKind::PlusPlus || prev.kind == token::TokenKind::MinusMinus { write = true; };
+        let member = false;
+        if prev.kind == token::TokenKind::Dot || prev.kind == token::TokenKind::Arrow { member = true; };
+        model::RawRef r = model::RawRef {
+            .name = util::dup_sv(a, t.text),
+            .group = util::esv(),
+            .scope = util::dup_sv(a, tok_scope[ti]),
+            .start = t.span.start,
+            .end = t.span.end,
+            .seg_index = u16(0),
+            .seg_count = u16(1),
+            .flag = u8(0),
+            .call = call,
+            .member = member
+        };
+        if write { r.flag = u8(1); };
+        raws.push(a, r);
+        ti = ti + 1;
+    };
+    // Includes from @static_include attributes and raw #include lines.
+    libAether::v0::vec::Vec<libAether::v0::str::StrView> incs;
+    incs.init();
+    for (usize id = 1; id <= n; id = id + 1) {
+        ast::AstNode* node = au.get(u32(id));
+        if node == null { continue; };
+        if node->kind == ast::NodeKind::Attribute && util::seqc(node->text, "static_include") {
+            let ch = node->first_child;
+            while ch != 0 {
+                ast::AstNode* c = au.get(ch);
+                if c == null { break; };
+                if c->kind == ast::NodeKind::StringLit && c->text2.length > 0 { incs.push(a, util::dup_sv(a, c->text2)); };
+                ch = c->next_sibling;
+            };
+        };
+    };
+    // Raw #include "..." lines.
+    u8* raw_data = (u8*)text.data;
+    let pos = usize(0);
+    while pos < text.length {
+        let ls = pos;
+        while pos < text.length && raw_data[pos] != 10 { pos = pos + 1; };
+        let le = pos;
+        if pos < text.length { pos = pos + 1; };
+        let p = ls;
+        while p < le && (raw_data[p] == 32 || raw_data[p] == 9) { p = p + 1; };
+        if p + 8 <= le && raw_data[p] == 35 {
+            // `#include`
+            let is_inc = false;
+            if p + 8 <= le && raw_data[p + 1] == 105 && raw_data[p + 2] == 110 && raw_data[p + 3] == 99 && raw_data[p + 4] == 108 && raw_data[p + 5] == 117 && raw_data[p + 6] == 100 && raw_data[p + 7] == 101 { is_inc = true; };
+            if is_inc {
+                let q = p + 8;
+                while q < le && raw_data[q] != 34 && raw_data[q] != 60 { q = q + 1; };
+                if q < le {
+                    let close = q + 1;
+                    while close < le && raw_data[close] != 34 && raw_data[close] != 62 { close = close + 1; };
+                    if close < le && close > q + 1 {
+                        incs.push(a, util::dup_sv(a, libAether::v0::str::StrView { .data = (c8*)raw_data + q + 1, .length = close - q - 1 }));
+                    };
+                };
+            };
+        };
+    };
+    // Move vectors into the document index.
+    model::DocIndex doc;
+    doc.path = path_dup;
+    doc.text = text;
+    doc.hash_hex = util::esv();
+    doc.syms = syms.data;
+    doc.sym_count = syms.len;
+    doc.refs = raws.data;
+    doc.ref_count = raws.len;
+    doc.includes = incs.data;
+    doc.include_count = incs.len;
+    doc.extends = extrecs.data;
+    doc.extend_count = extrecs.len;
+    doc.lm = lm;
+    doc.syntax_errors = syn_err;
+    doc.reused = false;
+    return doc;
+};
+
+// ---------------------------------------------------------------- include resolution
+
+pub libAether::v0::str::StrView resolve_include(libAether::v0::alloc::Arena& a, model::Index& idx, u32 di, libAether::v0::str::StrView rel) {
+    if rel.length == 0 { return util::esv(); };
+    model::DocIndex& d = idx.docs[usize(di)];
+    // Relative to the including file.
+    libAether::v0::str::StrView dir = util::path_dir(util::cstr_dup(a, d.path));
+    if dir.length > 0 {
+        libAether::v0::str::StrView cand = util::join_path(a, dir, rel);
+        let cp = util::cstr_dup(a, cand);
+        if util::analysis_path_exists(cp) == 1 { return cand; };
+        for (usize k = 0; k < idx.doc_count; k = k + 1) {
+            if util::path_eq(a, idx.docs[k].path, cand) { return util::dup_sv(a, idx.docs[k].path); };
+        };
+    };
+    for (usize ii = 0; ii < idx.include_count; ii = ii + 1) {
+        libAether::v0::str::StrView cand = util::join_path(a, idx.include_paths[ii], rel);
+        let cp = util::cstr_dup(a, cand);
+        if util::analysis_path_exists(cp) == 1 { return cand; };
+        for (usize k = 0; k < idx.doc_count; k = k + 1) {
+            if util::path_eq(a, idx.docs[k].path, cand) { return util::dup_sv(a, idx.docs[k].path); };
+        };
+        // Also try the include path as a directory prefix for paths like `../x`.
+        libAether::v0::str::StrView rel2 = rel;
+        if util::sv_starts_c(rel, "..") {
+            // Skipping `../` segments is handled by join_path normalisation.
+        };
+    };
+    if idx.root.length > 0 {
+        libAether::v0::str::StrView cand = util::join_path(a, idx.root, rel);
+        let cp = util::cstr_dup(a, cand);
+        if util::analysis_path_exists(cp) == 1 { return cand; };
+        for (usize k = 0; k < idx.doc_count; k = k + 1) {
+            if util::path_eq(a, idx.docs[k].path, cand) { return util::dup_sv(a, idx.docs[k].path); };
+        };
+    };
+    return util::normalize_path(a, rel);
+};
+
+// ---------------------------------------------------------------- cache save/load
+
+pub bool save_cache(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView cache_path, model::Index& idx) {
+    if cache_path.length == 0 { return false; };
+    text::TextBuf b;
+    b.init();
+    util::jw.str(a, b, "{\"version\":1,\"root\":");
+    util::jw.sv(a, b, idx.root);
+    util::jw.str(a, b, ",\"files\":[");
+    for (usize di = 0; di < idx.doc_count; di = di + 1) {
+        model::DocIndex& d = idx.docs[di];
+        if di != 0 { b.putc(a, ','); };
+        util::jw.str(a, b, "{\"path\":");
+        util::jw.sv(a, b, d.path);
+        util::jw.str(a, b, ",\"hash\":");
+        util::jw.sv(a, b, d.hash_hex);
+        util::jw.str(a, b, ",\"syntax_errors\":");
+        util::jw.num(a, b, i64(d.syntax_errors));
+        util::jw.str(a, b, ",\"symbols\":[");
+        for (usize si = 0; si < d.sym_count; si = si + 1) {
+            model::Sym* s = &d.syms[si];
+            if si != 0 { b.putc(a, ','); };
+            util::jw.str(a, b, "{\"kind\":");
+            util::jw.sv(a, b, s->kind);
+            util::jw.str(a, b, ",\"name\":");
+            util::jw.sv(a, b, s->name);
+            util::jw.str(a, b, ",\"qname\":");
+            util::jw.sv(a, b, s->qname);
+            util::jw.str(a, b, ",\"scope\":");
+            util::jw.sv(a, b, s->scope);
+            util::jw.str(a, b, ",\"signature\":");
+            util::jw.sv(a, b, s->signature);
+            util::jw.str(a, b, ",\"doc\":");
+            util::jw.sv(a, b, s->doc);
+            util::jw.str(a, b, ",\"start\":");
+            util::jw.num(a, b, i64(s->start));
+            util::jw.str(a, b, ",\"end\":");
+            util::jw.num(a, b, i64(s->end));
+            util::jw.str(a, b, ",\"full_start\":");
+            util::jw.num(a, b, i64(s->full_start));
+            util::jw.str(a, b, ",\"full_end\":");
+            util::jw.num(a, b, i64(s->full_end));
+            util::jw.str(a, b, ",\"template\":");
+            util::jw.bool_(a, b, s->template_flag);
+            util::jw.str(a, b, ",\"public\":");
+            util::jw.bool_(a, b, s->is_pub);
+            util::jw.str(a, b, "}");
+        };
+        util::jw.str(a, b, "],\"refs\":[");
+        for (usize ri = 0; ri < d.ref_count; ri = ri + 1) {
+            model::RawRef* r = &d.refs[ri];
+            if ri != 0 { b.putc(a, ','); };
+            util::jw.str(a, b, "{\"name\":");
+            util::jw.sv(a, b, r->name);
+            util::jw.str(a, b, ",\"group\":");
+            util::jw.sv(a, b, r->group);
+            util::jw.str(a, b, ",\"scope\":");
+            util::jw.sv(a, b, r->scope);
+            util::jw.str(a, b, ",\"start\":");
+            util::jw.num(a, b, i64(r->start));
+            util::jw.str(a, b, ",\"end\":");
+            util::jw.num(a, b, i64(r->end));
+            util::jw.str(a, b, ",\"flag\":");
+            util::jw.num(a, b, i64(r->flag));
+            util::jw.str(a, b, ",\"seg_index\":");
+            util::jw.num(a, b, i64(r->seg_index));
+            util::jw.str(a, b, ",\"seg_count\":");
+            util::jw.num(a, b, i64(r->seg_count));
+            util::jw.str(a, b, ",\"call\":");
+            util::jw.bool_(a, b, r->call);
+            util::jw.str(a, b, ",\"member\":");
+            util::jw.bool_(a, b, r->member);
+            util::jw.str(a, b, "}");
+        };
+        util::jw.str(a, b, "],\"includes\":[");
+        for (usize ii = 0; ii < d.include_count; ii = ii + 1) {
+            if ii != 0 { b.putc(a, ','); };
+            util::jw.sv(a, b, d.includes[ii]);
+        };
+        util::jw.str(a, b, "],\"extends\":[");
+        for (usize ei = 0; ei < d.extend_count; ei = ei + 1) {
+            model::ExtendRec* er = &d.extends[ei];
+            if ei != 0 { b.putc(a, ','); };
+            util::jw.str(a, b, "{\"target\":");
+            util::jw.sv(a, b, er->target);
+            util::jw.str(a, b, ",\"ext\":");
+            util::jw.sv(a, b, er->ext);
+            util::jw.str(a, b, ",\"start\":");
+            util::jw.num(a, b, i64(er->start));
+            util::jw.str(a, b, ",\"end\":");
+            util::jw.num(a, b, i64(er->end));
+            util::jw.str(a, b, "}");
+        };
+        util::jw.str(a, b, "]}");
+    };
+    util::jw.str(a, b, "]}");
+    // Make sure the cache directory exists when there is a slash in the path.
+    let last_slash = i64(-1);
+    for (usize i = 0; i < cache_path.length; i = i + 1) {
+        if cache_path.data[i] == '/' || cache_path.data[i] == 92 { last_slash = i64(i); };
+    };
+    if last_slash > 0 {
+        libAether::v0::str::StrView dir = libAether::v0::str::slice(cache_path, 0, usize(last_slash));
+        // Create parent directories one segment at a time.
+        let start = usize(0);
+        if dir.length >= 2 && dir.data[1] == 58 { start = 2; };
+        for (usize i = start; i < dir.length; i = i + 1) {
+            if dir.data[i] == '/' || dir.data[i] == 92 {
+                if i > start {
+                    libAether::v0::str::StrView part = libAether::v0::str::slice(dir, 0, i);
+                    util::analysis_make_dir(util::cstr_dup(a, part));
+                };
+            };
+        };
+        util::analysis_make_dir(util::cstr_dup(a, dir));
+    };
+    c8* cp = util::cstr_dup(a, cache_path);
+    return util::write_text(cp, util::dup_sv(a, b.view()));
+};
+
+libAether::v0::str::StrView jsv(libAether::v0::alloc::Arena& a, json::JVal obj, c8* key) {
+    return util::dup_sv(a, json::jstr(json::jget(obj, key)));
+};
+
+bool load_doc_from_json(libAether::v0::alloc::Arena& a, json::JVal entry, libAether::v0::str::StrView path, libAether::v0::str::StrView text, model::DocIndex& out) {
+    util::LineMap lm = util::line_map_build(a, text);
+    json::JVal jsyms = json::jget(entry, "symbols");
+    json::JVal jrefs = json::jget(entry, "refs");
+    json::JVal jincs = json::jget(entry, "includes");
+    json::JVal jexts = json::jget(entry, "extends");
+    usize sn = 0;
+    if jsyms.kind == json::JKind::Arr { sn = jsyms.len; };
+    model::Sym* arr = libAether::v0::alloc::arena_alloc_type<model::Sym>(a, sn + 1);
+    if arr == null { return false; };
+    for (usize i = 0; i < sn; i = i + 1) {
+        json::JVal o = jsyms.items[i];
+        model::Sym s;
+        s.kind = jsv(a, o, "kind");
+        s.name = jsv(a, o, "name");
+        s.qname = jsv(a, o, "qname");
+        s.scope = jsv(a, o, "scope");
+        s.signature = jsv(a, o, "signature");
+        s.doc = jsv(a, o, "doc");
+        s.start = u32(json::jint(json::jget(o, "start"), 0));
+        s.end = u32(json::jint(json::jget(o, "end"), 0));
+        s.full_start = u32(json::jint(json::jget(o, "full_start"), 0));
+        s.full_end = u32(json::jint(json::jget(o, "full_end"), 0));
+        s.template_flag = json::jbool(json::jget(o, "template"), false);
+        s.is_pub = json::jbool(json::jget(o, "public"), false);
+        arr[i] = s;
+    };
+    usize rn = 0;
+    if jrefs.kind == json::JKind::Arr { rn = jrefs.len; };
+    model::RawRef* rarr = libAether::v0::alloc::arena_alloc_type<model::RawRef>(a, rn + 1);
+    if rarr == null { return false; };
+    for (usize i = 0; i < rn; i = i + 1) {
+        json::JVal o = jrefs.items[i];
+        model::RawRef r = model::RawRef {
+            .name = jsv(a, o, "name"),
+            .group = jsv(a, o, "group"),
+            .scope = jsv(a, o, "scope"),
+            .start = u32(json::jint(json::jget(o, "start"), 0)),
+            .end = u32(json::jint(json::jget(o, "end"), 0)),
+            .seg_index = u16(json::jint(json::jget(o, "seg_index"), 0)),
+            .seg_count = u16(json::jint(json::jget(o, "seg_count"), 1)),
+            .flag = u8(json::jint(json::jget(o, "flag"), 0)),
+            .call = json::jbool(json::jget(o, "call"), false),
+            .member = json::jbool(json::jget(o, "member"), false)
+        };
+        rarr[i] = r;
+    };
+    usize in_n = 0;
+    if jincs.kind == json::JKind::Arr { in_n = jincs.len; };
+    libAether::v0::str::StrView* iarr = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(a, in_n + 1);
+    if iarr == null { return false; };
+    for (usize i = 0; i < in_n; i = i + 1) { iarr[i] = util::dup_sv(a, json::jstr(jincs.items[i])); };
+    usize en = 0;
+    if jexts.kind == json::JKind::Arr { en = jexts.len; };
+    model::ExtendRec* earr = libAether::v0::alloc::arena_alloc_type<model::ExtendRec>(a, en + 1);
+    if earr == null { return false; };
+    for (usize i = 0; i < en; i = i + 1) {
+        json::JVal o = jexts.items[i];
+        model::ExtendRec er = model::ExtendRec {
+            .target = jsv(a, o, "target"),
+            .ext = jsv(a, o, "ext"),
+            .start = u32(json::jint(json::jget(o, "start"), 0)),
+            .end = u32(json::jint(json::jget(o, "end"), 0))
+        };
+        earr[i] = er;
+    };
+    out.path = util::dup_sv(a, path);
+    out.text = text;
+    out.hash_hex = util::esv();
+    out.syms = arr;
+    out.sym_count = sn;
+    out.refs = rarr;
+    out.ref_count = rn;
+    out.includes = iarr;
+    out.include_count = in_n;
+    out.extends = earr;
+    out.extend_count = en;
+    out.lm = lm;
+    out.syntax_errors = u32(json::jint(json::jget(entry, "syntax_errors"), 0));
+    out.reused = true;
+    return true;
+};
+
+// ---------------------------------------------------------------- workspace build
+
+pub void scan_workspace(libAether::v0::alloc::Arena& a, model::Index& idx, libAether::v0::vec::Vec<libAether::v0::str::StrView>& paths) {
+    libAether::v0::vec::Vec<libAether::v0::str::StrView> raw;
+    raw.init();
+    c8** roots = libAether::v0::alloc::arena_alloc_ptr_array<c8>(a, 65);
+    if roots == null { return; };
+    u32 root_n = 0;
+    if idx.root.length > 0 && root_n < 64 { roots[usize(root_n)] = util::cstr_dup(a, idx.root); root_n = root_n + 1; };
+    for (usize i = 0; i < idx.include_count && root_n < 64; i = i + 1) {
+        roots[usize(root_n)] = util::cstr_dup(a, idx.include_paths[i]);
+        root_n = root_n + 1;
+    };
+    for (u32 r = 0; r < root_n; r = r + 1) {
+        u64 cnt = 0;
+        c8** items = util::analysis_scan_xpp(roots[usize(r)], &cnt);
+        for (u64 k = 0; k < cnt; k = k + 1) {
+            libAether::v0::str::StrView p = util::normalize_path(a, util::csv(items[k]));
+            raw.push(a, util::dup_sv(a, p));
+        };
+        util::analysis_free_scan(items, cnt);
+    };
+    // Dedupe while keeping sorted order.
+    usize n = raw.len;
+    // Insertion sort by path.
+    for (usize i = 1; i < n; i = i + 1) {
+        libAether::v0::str::StrView key = raw.data[i];
+        let j = i;
+        while j > 0 {
+            // compare raw.data[j-1] > key lexicographically
+            libAether::v0::str::StrView a1 = raw.data[j - 1];
+            let greater = false;
+            let minlen = a1.length;
+            if key.length < minlen { minlen = key.length; };
+            for (usize k = 0; k < minlen; k = k + 1) {
+                if u8(a1.data[k]) > u8(key.data[k]) { greater = true; break; };
+                if u8(a1.data[k]) < u8(key.data[k]) { break; };
+            };
+            if !greater && a1.length > key.length && minlen == key.length { greater = true; };
+            if !greater { break; };
+            raw.data[j] = raw.data[j - 1];
+            j = j - 1;
+        };
+        raw.data[j] = key;
+    };
+    for (usize i = 0; i < n; i = i + 1) {
+        let dup = false;
+        if paths.len > 0 && util::sv_eq(paths.data[paths.len - 1], raw.data[i]) { dup = true; };
+        if !dup { paths.push(a, raw.data[i]); };
+    };
+};
+
+pub bool build_index(libAether::v0::alloc::Arena& a, model::Index& idx, libAether::v0::str::StrView cache_path, bool force_reparse, BuildStats& stats) {
+    idx.arena = &a;
+    let t0 = util::now_us();
+    libAether::v0::vec::Vec<libAether::v0::str::StrView> paths;
+    paths.init();
+    scan_workspace(a, idx, paths);
+    let t1 = util::now_us();
+    stats.scan_us = t1 - t0;
+    stats.files = paths.len;
+    // Load cache entries if available.
+    libAether::v0::str::StrView cache_text = util::esv();
+    let have_cache = false;
+    let cache_us = i64(0);
+    json::JVal entries = json::jnull();
+    let cache_t0 = util::now_us();
+    if !force_reparse && cache_path.length > 0 {
+        if util::read_text(util::cstr_dup(a, cache_path), cache_text) {
+            json::JVal rootj;
+            if json::parse_ok(a, cache_text, rootj) {
+                json::JVal ver = json::jget(rootj, "version");
+                json::JVal filesj = json::jget(rootj, "files");
+                if json::jint(ver, 0) == 1 && filesj.kind == json::JKind::Arr {
+                    entries = filesj;
+                    have_cache = true;
+                };
+            };
+        };
+    };
+    cache_us = util::now_us() - cache_t0;
+    let doc_cap = paths.len + 4;
+    idx.docs = libAether::v0::alloc::arena_alloc_type<model::DocIndex>(a, doc_cap);
+    idx.doc_count = 0;
+    if idx.docs == null { stats.files = 0; return false; };
+    let parse_n = u32(0);
+    let reused_n = u32(0);
+    // Build a lookup from normalised path -> entry object by linear scan of cache entries.
+    for (usize pi = 0; pi < paths.len; pi = pi + 1) {
+        libAether::v0::str::StrView path = paths.data[pi];
+        libAether::v0::str::StrView text = util::esv();
+        c8* pc = util::cstr_dup(a, path);
+        if !util::read_text(pc, text) {
+            continue;
+        };
+        let hash = util::hash_hex(a, util::hash_bytes(text));
+        let loaded = false;
+        if have_cache {
+            for (usize ei = 0; ei < entries.len; ei = ei + 1) {
+                json::JVal entry = entries.items[ei];
+                libAether::v0::str::StrView ep = json::jstr(json::jget(entry, "path"));
+                if util::path_eq(a, ep, path) {
+                    libAether::v0::str::StrView eh = json::jstr(json::jget(entry, "hash"));
+                    if util::sv_eq(eh, hash) {
+                        model::DocIndex d;
+                        if load_doc_from_json(a, entry, path, text, d) {
+                            d.hash_hex = util::dup_sv(a, hash);
+                            idx.docs[idx.doc_count] = d;
+                            idx.doc_count = idx.doc_count + 1;
+                            loaded = true;
+                            reused_n = reused_n + 1;
+                        };
+                    };
+                    break;
+                };
+            };
+        };
+        if !loaded {
+            model::DocIndex d = parse_doc(a, path, text);
+            d.hash_hex = util::dup_sv(a, hash);
+            idx.docs[idx.doc_count] = d;
+            idx.doc_count = idx.doc_count + 1;
+            parse_n = parse_n + 1;
+        };
+    };
+    stats.load_us = cache_us;
+    // Build table once to resolve includes and dependents.
+    model::table_build(a, idx);
+    // Collect changed docs (those parsed now) and their dependents.
+    libAether::v0::vec::Vec<u32> changed;
+    changed.init();
+    for (usize di = 0; di < idx.doc_count; di = di + 1) {
+        if !idx.docs[di].reused { changed.push(a, u32(di)); };
+    };
+    // Fixed-point: any doc that includes a changed doc is also reparsed.
+    let extra = false;
+    let guard = u32(0);
+    while guard < 64 {
+        extra = false;
+        for (usize di = 0; di < idx.doc_count; di = di + 1) {
+            model::DocIndex& d = idx.docs[di];
+            let already = false;
+            for (usize ci = 0; ci < changed.len; ci = ci + 1) { if changed.data[ci] == u32(di) { already = true; break; }; };
+            if already { continue; };
+            let depends = false;
+            for (usize ii = 0; ii < d.include_count; ii = ii + 1) {
+                libAether::v0::str::StrView rp = resolve_include(a, idx, u32(di), d.includes[ii]);
+                for (usize ci = 0; ci < changed.len; ci = ci + 1) {
+                    if util::path_eq(a, rp, idx.docs[usize(changed.data[ci])].path) { depends = true; break; };
+                };
+                if depends { break; };
+            };
+            if depends {
+                changed.push(a, u32(di));
+                extra = true;
+            };
+        };
+        if !extra { break; };
+        guard = guard + 1;
+    };
+    // Reparse dependents that were loaded from cache.
+    let reparse_n = parse_n;
+    libAether::v0::vec::Vec<libAether::v0::str::StrView> repaths;
+    repaths.init();
+    for (usize di = 0; di < idx.doc_count; di = di + 1) {
+        let is_changed = false;
+        for (usize ci = 0; ci < changed.len; ci = ci + 1) { if changed.data[ci] == u32(di) { is_changed = true; break; }; };
+        if !is_changed { continue; };
+        model::DocIndex& d = idx.docs[di];
+        if d.reused {
+            libAether::v0::str::StrView text2 = util::esv();
+            if util::read_text(util::cstr_dup(a, d.path), text2) {
+                model::DocIndex nd = parse_doc(a, d.path, text2);
+                nd.hash_hex = util::dup_sv(a, d.hash_hex);
+                idx.docs[di] = nd;
+                reparse_n = reparse_n + 1;
+                if reused_n > 0 { reused_n = reused_n - 1; };
+            };
+        };
+        repaths.push(a, util::dup_sv(a, idx.docs[di].path));
+    };
+    stats.reused = reused_n;
+    stats.parsed = reparse_n;
+    stats.reparsed = reparse_n;
+    stats.reparsed_paths = repaths.data;
+    stats.reparsed_count = repaths.len;
+    let t3 = util::now_us();
+    stats.parse_us = t3 - t1;
+    let t2_ignore = t3;
+    let unused_t2 = t2_ignore;
+    // Rebuild the symbol table and resolve references.
+    model::table_build(a, idx);
+    model::build_refs(a, idx);
+    let t4 = util::now_us();
+    stats.resolve_us = t4 - t3;
+    stats.symbols = idx.sym_count;
+    stats.references = idx.ref_count;
+    stats.unresolved = idx.unresolved;
+    let syn = usize(0);
+    for (usize di = 0; di < idx.doc_count; di = di + 1) { syn = syn + usize(idx.docs[di].syntax_errors); };
+    stats.syntax_errors = syn;
+    let t5 = util::now_us();
+    if cache_path.length > 0 && (parse_n > 0 || !have_cache) { save_cache(a, cache_path, idx); };
+    let t6 = util::now_us();
+    stats.save_us = t6 - t5;
+    return true;
+};
+
+pub i64 find_doc(model::Index& idx, libAether::v0::str::StrView file) {
+    libAether::v0::alloc::Arena& a = *idx.arena;
+    for (usize di = 0; di < idx.doc_count; di = di + 1) {
+        if util::path_eq(a, idx.docs[di].path, file) { return i64(di); };
+    };
+    // Try as a relative path under root.
+    if idx.root.length > 0 {
+        libAether::v0::str::StrView cand = util::join_path(a, idx.root, file);
+        for (usize di = 0; di < idx.doc_count; di = di + 1) {
+            if util::path_eq(a, idx.docs[di].path, cand) { return i64(di); };
+        };
+    };
+    // Unique suffix match.
+    libAether::v0::str::StrView nf = util::normalize_path(a, file);
+    let found = i64(-1);
+    let count = u32(0);
+    for (usize di = 0; di < idx.doc_count; di = di + 1) {
+        libAether::v0::str::StrView dp = idx.docs[di].path;
+        if dp.length >= nf.length {
+            if util::sv_eq(libAether::v0::str::slice(dp, dp.length - nf.length, dp.length), nf) {
+                if dp.length == nf.length || dp.data[dp.length - nf.length - 1] == '/' {
+                    found = i64(di);
+                    count = count + 1;
+                };
+            };
+        };
+    };
+    if count == 1 { return found; };
+    return -1;
+};
+};

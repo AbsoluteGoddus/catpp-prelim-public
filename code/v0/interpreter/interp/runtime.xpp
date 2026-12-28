@@ -223,7 +223,7 @@ pub class Interp {
     ExtBind* exts;
     usize exts_len;
     usize exts_cap;
-    process::MonoCache mono;
+    process::Mono mono;
     process::Program* prog;
     libAether::v0::alloc::Arena* arena;
     u32* unit_bases;
@@ -475,6 +475,328 @@ pub class Interp {
         allocs_cap = c;
         return true;
     };
+
+    void scope_pop() {
+        using this;
+        if scopes_len > 0 { scopes_len = scopes_len - 1; };
+    };
+
+    void bind_cell(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView name, Value* cell) {
+        using this;
+        if scopes_len == 0 { return; };
+        Scope* s = &scopes[scopes_len - 1];
+        Bind rec = Bind { .name = name, .cell = cell };
+        s->push(a, rec);
+    };
+
+    Value* lookup(libAether::v0::str::StrView name) {
+        using this;
+        usize si = scopes_len;
+        while si > 0 {
+            si = si - 1;
+            Scope* s = &scopes[si];
+            usize k = s->len;
+            while k > 0 {
+                k = k - 1;
+                if libAether::v0::str::eq(s->items[k].name, name) { return s->items[k].cell; };
+            };
+        };
+        return null;
+    };
+
+    u32 count_call_args(u32 start) {
+        u32 n = 0;
+        u32 c = start;
+        while c != 0 {
+            ast::AstNode* nd = null;
+            if usize(c) <= unit->len { nd = &unit->nodes[usize(c - 1)]; };
+            if nd == null || nd->kind != ast::NodeKind::TypeArg { n = n + 1; };
+            if nd == null { c = 0; } else { c = nd->next_sibling; };
+        };
+        return n;
+    };
+
+    u32 fill_call_args(u32 start, u32* ids) {
+        u32 n = 0;
+        u32 c = start;
+        while c != 0 {
+            ast::AstNode* nd = null;
+            if usize(c) <= unit->len { nd = &unit->nodes[usize(c - 1)]; };
+            if nd == null || nd->kind != ast::NodeKind::TypeArg {
+                ids[n] = c;
+                n = n + 1;
+            };
+            if nd == null { c = 0; } else { c = nd->next_sibling; };
+        };
+        return n;
+    };
+
+    interp::Value** ref_param_cells(libAether::v0::alloc::Arena& a, u32 fn_node, u32* argids, u32 nargs, interp::Value* argv) {
+        Interp& p = *this;u32 np = 0;
+    u32 ch = c0(p, fn_node);
+    while ch != 0 {
+        if nkind(p, ch) == ast::NodeKind::Param {
+            ast::AstNode* pn = nd(p, ch);
+            if pn != null && sv_eq(pn->text2, "...") { break; };
+            np = np + 1;
+        };
+        ch = sib(p, ch);
+    };
+    if np == 0 { return null; };
+    interp::Value** cells = libAether::v0::alloc::arena_alloc_ptr_array<interp::Value>(a, usize(np));
+    if cells == null { return null; };
+    u32 q = 0;
+    while q < np { cells[q] = null; q = q + 1; };
+    u32 pi = 0;
+    ch = c0(p, fn_node);
+    while ch != 0 {
+        if nkind(p, ch) == ast::NodeKind::Param {
+            ast::AstNode* pn = nd(p, ch);
+            if pn != null && sv_eq(pn->text2, "...") { break; };
+            if pn != null && type_is_ref(p, pn->text2) && pi < nargs {
+                interp::Value* cell = null;
+                if argids != null { cell = try_lvalue(p, a, argids[pi]); };
+                if cell == null { cell = ref_arg_tmp_cell(p, a, argv[pi]); };
+                cells[pi] = cell;
+            };
+            pi = pi + 1;
+        };
+        ch = sib(p, ch);
+    };
+    return cells;
+};
+
+    pub Value call_user(libAether::v0::alloc::Arena& a, interp::FuncEntry* fe, Value* this_cell, u32* argids, u32 nargs, Value* argv, source::Span sp, libAether::v0::str::StrView* targs, usize ntargs) {
+        Interp& p = *this;if fe == null { rt(p, a, 10005, sp, "unknown function"); return val_void(); };
+    libAether::v0::str::StrView saved_qname = p.cur_qname;
+    libAether::v0::str::StrView saved_ret = p.cur_ret;
+    ast::AstNode* fn0 = nd(p, fe->node_id);
+    if fn0 != null { p.cur_ret = fn0->text2; };
+    p.cur_qname = fe->qname;
+    bool saved_priv = p.policy_privileged;
+    u32 saved_traits_ctx = p.policy_traits;
+    if p.policy_skip_entry {
+        p.policy_skip_entry = false;
+    } else if p.policy_on {
+        if !policy_symbol_allowed(p, a, fe, targs, ntargs, sp) { return val_void(); };
+        if !p.policy_privileged { p.policy_privileged = true; };
+    };
+    p.policy_traits = pol_node_traits(p, fe->node_id);
+    if (saved_traits_ctx & 8u32) != 0 { p.policy_traits = p.policy_traits | 13u32; };
+    if p.depth > depth_limit(p) { rt(p, a, 10007, sp, "recursion too deep"); p.cur_qname = saved_qname; p.policy_privileged = saved_priv; p.policy_traits = saved_traits_ctx; return val_void(); };
+    p.depth = p.depth + 1;
+    interp::Value** refcells = p.ref_param_cells(a, fe->node_id, argids, nargs, argv);
+    scope_push(p, a);
+    u32 pi = 0;
+    u32 tp_i = 0;
+    u32 ch = c0(p, fe->node_id);
+    while ch != 0 {
+        ast::AstNode* pn = nd(p, ch);
+        if pn != null {
+            if pn->kind == ast::NodeKind::TypeParam {
+                if process::is_type_array_constraint(pn->text2) {
+                    // Variadic type array: it consumes all remaining type args.
+                    tp_i = u32(ntargs);
+                } else {
+                    // Value parameters (`<N: u32>`) are bound as local constants.
+                    if !sv_eq(pn->text2, "type") && targs != null && usize(tp_i) < ntargs {
+                        i64 pv = parse_i64_text(targs[usize(tp_i)]);
+                        if sv_eq(pn->text2, "bool") { if pv != 0 { pv = 1; } else { pv = 0; }; };
+                        bind_new(p, a, pn->text, val_int(pv));
+                    };
+                    tp_i = tp_i + 1;
+                };
+            } else if pn->kind == ast::NodeKind::Param {
+                if sv_eq(pn->text2, "...") { break; };
+                if type_is_ref(p, pn->text2) {
+                    if pi < nargs {
+                        interp::Value* cell = null;
+                        if refcells != null { cell = refcells[pi]; };
+                        if argids != null { if cell == null { cell = try_lvalue(p, a, argids[pi]); }; };
+                        if cell == null { cell = ref_arg_tmp_cell(p, a, argv[pi]); };
+                        if cell == null {
+                            rt(p, a, 10007, sp, "reference argument must be a variable");
+                            p.scope_pop();
+                            p.depth = p.depth - 1;
+                            p.cur_qname = saved_qname;
+                            p.cur_ret = saved_ret;
+                            p.policy_privileged = saved_priv;
+                            p.policy_traits = saved_traits_ctx;
+                            return val_void();
+                        };
+                        p.bind_cell(a, pn->text, cell);
+                    } else {
+                        rt(p, a, 10007, sp, "too few arguments");
+                        p.scope_pop();
+                        p.depth = p.depth - 1;
+                        p.cur_qname = saved_qname;
+                        p.policy_privileged = saved_priv;
+                        p.policy_traits = saved_traits_ctx;
+                        return val_void();
+                    };
+                } else {
+                    if pi < nargs {
+                        Value av = value_copy(p, a, argv[pi], 0);
+                        if p.policy_on && value_is_str(av) { av = value_trust_str(av); };
+                        if !(p.policy_operator_dot > 0 && sv_eq(fe->name, "operator.") && pi == 0) {
+                            av = coerce_decl(p, a, pn->text2, av);
+                        };
+                        bind_new(p, a, pn->text, av);
+                    } else {
+                        if !fn_is_variadic(p, fe->node_id) {
+                            rt(p, a, 10007, sp, "too few arguments");
+                            p.scope_pop();
+                            p.depth = p.depth - 1;
+                            p.cur_qname = saved_qname;
+                            p.policy_privileged = saved_priv;
+                            p.policy_traits = saved_traits_ctx;
+                            return val_void();
+                        };
+                    };
+                };
+                pi = pi + 1;
+            };
+        };
+        ch = sib(p, ch);
+    };
+    u32 body = 0;
+    ch = c0(p, fe->node_id);
+    while ch != 0 {
+        if nkind(p, ch) == ast::NodeKind::Block { body = ch; };
+        ch = sib(p, ch);
+    };
+    let start_ok = true;
+    u32 cnode = c0(p, body);
+    while cnode != 0 && start_ok {
+        ast::AstNode* cn = nd(p, cnode);
+        if cn != null && cn->kind == ast::NodeKind::Contract {
+            if !interp_contract_parts(p, a, cnode, false, sp) { start_ok = false; };
+        } else if cn != null && cn->kind == ast::NodeKind::Block && cn->flags.is_proof {
+            u32 pc = c0(p, cnode);
+            while pc != 0 && start_ok {
+                ast::AstNode* pcn = nd(p, pc);
+                if pcn != null && pcn->kind == ast::NodeKind::Contract {
+                    if !interp_contract_parts(p, a, pc, false, sp) { start_ok = false; };
+                };
+                pc = sib(p, pc);
+            };
+        };
+        cnode = sib(p, cnode);
+    };
+    if !start_ok {
+        p.scope_pop();
+        p.depth = p.depth - 1;
+        p.cur_qname = saved_qname;
+        p.policy_privileged = saved_priv;
+        p.policy_traits = saved_traits_ctx;
+        return val_void();
+    };
+    interp::Value* saved_this = p.this_cell;
+    p.this_cell = this_cell;
+    Ctl r = ctl_normal();
+    p.try_unwind = false;
+    if body != 0 { r = exec_stmt(p, a, body); };
+    if p.try_unwind { r = ctl_return(p.try_value); p.try_unwind = false; };
+    Value cresult = val_void();
+    if r.kind == CtlKind::Return {
+        cresult = r.ret;
+        ast::AstNode* fnode = nd(p, fe->node_id);
+        if fnode != null && fnode->text2.length > 0 && !sv_eq(fnode->text2, "void") {
+            cresult = coerce_decl(p, a, fnode->text2, cresult);
+        };
+    };
+    let end_ok = !p.failed;
+    if end_ok {
+        let any_end = false;
+        u32 cch = c0(p, body);
+        while cch != 0 {
+            ast::AstNode* cn = nd(p, cch);
+            if cn != null && cn->kind == ast::NodeKind::Contract {
+                if interp_contract_has_part(p, cch, true) { any_end = true; };
+            } else if cn != null && cn->kind == ast::NodeKind::Block && cn->flags.is_proof {
+                u32 pc = c0(p, cch);
+                while pc != 0 {
+                    ast::AstNode* pcn = nd(p, pc);
+                    if pcn != null && pcn->kind == ast::NodeKind::Contract {
+                        if interp_contract_has_part(p, pc, true) { any_end = true; };
+                    };
+                    pc = sib(p, pc);
+                };
+            };
+            cch = sib(p, cch);
+        };
+        if any_end {
+            bind_new(p, a, sv("#res"), cresult);
+            cch = c0(p, body);
+            while cch != 0 && end_ok {
+                ast::AstNode* cn = nd(p, cch);
+                if cn != null && cn->kind == ast::NodeKind::Contract {
+                    if !interp_contract_parts(p, a, cch, true, sp) { end_ok = false; };
+                } else if cn != null && cn->kind == ast::NodeKind::Block && cn->flags.is_proof {
+                    u32 pc = c0(p, cch);
+                    while pc != 0 && end_ok {
+                        ast::AstNode* pcn = nd(p, pc);
+                        if pcn != null && pcn->kind == ast::NodeKind::Contract {
+                            if !interp_contract_parts(p, a, pc, true, sp) { end_ok = false; };
+                        };
+                        pc = sib(p, pc);
+                    };
+                };
+                cch = sib(p, cch);
+            };
+        };
+    };
+    p.this_cell = saved_this;
+    p.scope_pop();
+    p.depth = p.depth - 1;
+    p.cur_qname = saved_qname;
+    p.cur_ret = saved_ret;
+    p.policy_privileged = saved_priv;
+    p.policy_traits = saved_traits_ctx;
+    if !end_ok || p.failed { return val_void(); };
+    if r.kind == CtlKind::Return { return cresult; };
+    return val_void();
+};
+
+    pub Value eval_lambda(libAether::v0::alloc::Arena& a, u32 id) {
+        Interp& p = *this;ast::AstNode* ln = nd(p, id);
+    if ln == null { return val_void(); };
+    u32 ncap = 0;
+    u32 ch = c0(p, id);
+    while ch != 0 {
+        ast::AstNode* c = nd(p, ch);
+        if c == null || c->kind != ast::NodeKind::Capture { break; };
+        ncap = ncap + 1;
+        ch = sib(p, ch);
+    };
+    if ncap == 0 { return val_fn(i64(id)); };
+    interp::Value* caps = libAether::v0::alloc::arena_alloc_type<interp::Value>(a, usize(ncap));
+    if caps == null { rt(p, a, 10007, ln->span, "out of memory"); return val_void(); };
+    u32 k = 0;
+    ch = c0(p, id);
+    while ch != 0 {
+        ast::AstNode* c = nd(p, ch);
+        if c == null || c->kind != ast::NodeKind::Capture { break; };
+        interp::Value* cell = p.lookup(c->text);
+        if cell == null { cell = this_field_cell(p, a, c->text); };
+        if cell == null {
+            rt(p, a, 10007, c->span, "lambda captures an unknown name");
+            return val_void();
+        };
+        if c->payload == 1 {
+            if p.policy_on {
+                pol_ptr_deny(p, a, c->span, "closure capture &");
+                return val_void();
+            };
+            caps[usize(k)] = val_ptr(cell);
+        } else {
+            caps[usize(k)] = value_copy(p, a, *cell, 0);
+        };
+        k = k + 1;
+        ch = sib(p, ch);
+    };
+    return val_closure(id, caps, usize(ncap));
+};
 };
 
 // ---------------------------------------------------------------- policy
@@ -524,7 +846,7 @@ bool pol_sep(u8 c) { return c == 47 || c == 92; };
 // Normalises slashes, `.` and `..` lexically. Returns a copy in `a`.
 libAether::v0::str::StrView pol_norm_path(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView raw) {
     text::TextBuf dst;
-    text::tb_init(dst);
+    dst.init();
     libAether::v0::str::StrView s = sv_trim(raw);
     usize* seg_starts = libAether::v0::alloc::arena_alloc_type<usize>(a, 64);
     if seg_starts == null { return sve(); };
@@ -538,11 +860,11 @@ libAether::v0::str::StrView pol_norm_path(libAether::v0::alloc::Arena& a, libAet
         abs = true;
     };
     if drive {
-        text::tb_putc(a, dst, s.data[0]);
-        text::tb_putc(a, dst, ':');
+        dst.putc(a, s.data[0]);
+        dst.putc(a, ':');
         i = 2;
     };
-    if abs { text::tb_putc(a, dst, '/'); };
+    if abs { dst.putc(a, '/'); };
     usize base_len = usize(dst.len);
     u32 depth = 0;
     while i < s.length {
@@ -557,17 +879,17 @@ libAether::v0::str::StrView pol_norm_path(libAether::v0::alloc::Arena& a, libAet
                 depth = depth - 1;
                 dst.len = seg_starts[usize(depth)];
             } else {
-                if usize(dst.len) > base_len { text::tb_putc(a, dst, '/'); };
+                if usize(dst.len) > base_len { dst.putc(a, '/'); };
                 if depth < 64 { seg_starts[usize(depth)] = usize(dst.len); depth = depth + 1; };
-                text::tb_str(a, dst, "..");
+                dst.str(a, "..");
             };
             continue;
         };
-        if usize(dst.len) > base_len { text::tb_putc(a, dst, '/'); };
+        if usize(dst.len) > base_len { dst.putc(a, '/'); };
         if depth < 64 { seg_starts[usize(depth)] = usize(dst.len); depth = depth + 1; };
-        for (usize k = st; k < i; k = k + 1) { text::tb_putc(a, dst, s.data[k]); };
+        for (usize k = st; k < i; k = k + 1) { dst.putc(a, s.data[k]); };
     };
-    return text::tb_view(dst);
+    return dst.view();
 };
 
 // Extracts the first string argument of an `AllowDirectory<"...", _>` pattern.
@@ -702,56 +1024,56 @@ libAether::v0::str::StrView pol_canon_rec(Interp& p, libAether::v0::alloc::Arena
     };
     while i < s.length && pol_space(u8(s.data[i])) { i = i + 1; };
     text::TextBuf out;
-    text::tb_init(out);
+    out.init();
     if sv_eq(base, "_") {
-        text::tb_str(a, out, "_");
+        out.str(a, "_");
     } else if sv_eq(base, "true") || sv_eq(base, "false") {
-        text::tb_view_add(a, out, base);
+        out.view_add(a, base);
     } else {
         libAether::v0::str::StrView sc = scope;
         if is_pattern { sc = sve(); };
         libAether::v0::str::StrView r = pol_resolve_name(p, base, sc);
-        text::tb_view_add(a, out, r);
+        out.view_add(a, r);
     };
     if i < s.length && (s.data[i] == '<' || s.data[i] == '(') {
         u8 open = u8(s.data[i]);
         u8 close = 62;
         if open == 40 { close = 41; };
         i = i + 1;
-        text::tb_putc(a, out, c8(open));
+        out.putc(a, c8(open));
         let first = true;
         while i < s.length {
             while i < s.length && pol_space(u8(s.data[i])) { i = i + 1; };
             if i < s.length && u8(s.data[i]) == close { i = i + 1; break; };
             libAether::v0::str::StrView arg = pol_canon_rec(p, a, s, i, is_pattern, scope);
-            if !first { text::tb_putc(a, out, ','); };
+            if !first { out.putc(a, ','); };
             first = false;
-            text::tb_view_add(a, out, arg);
+            out.view_add(a, arg);
             while i < s.length && pol_space(u8(s.data[i])) { i = i + 1; };
             if i < s.length && u8(s.data[i]) == 44 { i = i + 1; continue; };
             if i < s.length && u8(s.data[i]) == close { i = i + 1; break; };
             if i >= s.length { break; };
             i = i + 1;
         };
-        text::tb_putc(a, out, c8(close));
+        out.putc(a, c8(close));
     };
     while i < s.length && pol_space(u8(s.data[i])) { i = i + 1; };
     while i < s.length {
         u8 c = u8(s.data[i]);
         if c == 42 || c == 38 {
-            text::tb_putc(a, out, c8(c));
+            out.putc(a, c8(c));
             i = i + 1;
             while i < s.length && pol_space(u8(s.data[i])) { i = i + 1; };
             continue;
         };
         if c == 91 && i + 1 < s.length && s.data[i + 1] == 93 {
-            text::tb_str(a, out, "[]");
+            out.str(a, "[]");
             i = i + 2;
             continue;
         };
         break;
     };
-    return text::tb_view(out);
+    return out.view();
 };
 
 pub libAether::v0::str::StrView pol_canon(Interp& p, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView raw, bool is_pattern, libAether::v0::str::StrView scope) {
@@ -914,36 +1236,36 @@ libAether::v0::str::StrView pol_method_type_canon(Interp& p, libAether::v0::allo
 libAether::v0::str::StrView pol_symbol_canon(Interp& p, libAether::v0::alloc::Arena& a, interp::FuncEntry* fe, libAether::v0::str::StrView* targs, usize ntargs) {
     libAether::v0::str::StrView tcanon = pol_method_type_canon(p, a, fe);
     text::TextBuf out;
-    text::tb_init(out);
+    out.init();
     if tcanon.length > 0 {
-        text::tb_view_add(a, out, tcanon);
-        text::tb_str(a, out, "::");
-        text::tb_view_add(a, out, fe->name);
+        out.view_add(a, tcanon);
+        out.str(a, "::");
+        out.view_add(a, fe->name);
     } else if fe->qname.length > 0 {
-        text::tb_view_add(a, out, fe->qname);
+        out.view_add(a, fe->qname);
     } else {
-        text::tb_view_add(a, out, fe->name);
+        out.view_add(a, fe->name);
     };
     if ntargs > 0 && targs != null {
-        text::tb_putc(a, out, '<');
+        out.putc(a, '<');
         for (usize i = 0; i < ntargs; i = i + 1) {
-            if i > 0 { text::tb_putc(a, out, ','); };
-            text::tb_view_add(a, out, pol_canon(p, a, targs[i], false, sve()));
+            if i > 0 { out.putc(a, ','); };
+            out.view_add(a, pol_canon(p, a, targs[i], false, sve()));
         };
-        text::tb_putc(a, out, '>');
+        out.putc(a, '>');
     };
-    return text::tb_view(out);
+    return out.view();
 };
 
 void pol_deny_msg(Interp& p, libAether::v0::alloc::Arena& a, source::Span sp, libAether::v0::str::StrView sym) {
     text::TextBuf msg;
-    text::tb_init(msg);
-    text::tb_str(a, msg, "symbol `");
-    text::tb_view_add(a, msg, sym);
-    text::tb_str(a, msg, "` is not available in this environment; allow it with make_symbol_available<");
-    text::tb_view_add(a, msg, sym);
-    text::tb_str(a, msg, ">()");
-    rt(p, a, 10020, sp, nul_copy(a, text::tb_view(msg)));
+    msg.init();
+    msg.str(a, "symbol `");
+    msg.view_add(a, sym);
+    msg.str(a, "` is not available in this environment; allow it with make_symbol_available<");
+    msg.view_add(a, sym);
+    msg.str(a, ">()");
+    rt(p, a, 10020, sp, nul_copy(a, msg.view()));
 };
 
 bool pol_trait_held(Interp& p, libAether::v0::str::StrView item) {
@@ -978,19 +1300,19 @@ bool pol_traits_held_all(Interp& p, libAether::v0::str::StrView raw, libAether::
 
 void pol_trait_deny_msg(Interp& p, libAether::v0::alloc::Arena& a, source::Span sp, libAether::v0::str::StrView sym, libAether::v0::str::StrView missing, libAether::v0::str::StrView traits_raw) {
     text::TextBuf msg;
-    text::tb_init(msg);
-    text::tb_str(a, msg, "symbol `");
-    text::tb_view_add(a, msg, sym);
-    text::tb_str(a, msg, "` requires block trait `");
-    text::tb_view_add(a, msg, missing);
-    text::tb_str(a, msg, "`, which the caller does not hold; call it inside that block trait or allow it with add_symbol<");
-    text::tb_view_add(a, msg, sym);
-    text::tb_str(a, msg, ", ");
+    msg.init();
+    msg.str(a, "symbol `");
+    msg.view_add(a, sym);
+    msg.str(a, "` requires block trait `");
+    msg.view_add(a, missing);
+    msg.str(a, "`, which the caller does not hold; call it inside that block trait or allow it with add_symbol<");
+    msg.view_add(a, sym);
+    msg.str(a, ", ");
     libAether::v0::str::StrView tr = sv_trim(traits_raw);
-    if tr.length == 0 { text::tb_str(a, msg, "[safe]"); }
-    else { text::tb_view_add(a, msg, tr); };
-    text::tb_str(a, msg, ">()");
-    rt(p, a, 10023, sp, nul_copy(a, text::tb_view(msg)));
+    if tr.length == 0 { msg.str(a, "[safe]"); }
+    else { msg.view_add(a, tr); };
+    msg.str(a, ">()");
+    rt(p, a, 10023, sp, nul_copy(a, msg.view()));
 };
 
 // Checks one call against the Environment capability patterns. A method is
@@ -1214,11 +1536,11 @@ bool pol_value_is_handle(Interp& p, Value v) {
 
 void pol_ptr_deny(Interp& p, libAether::v0::alloc::Arena& a, source::Span sp, c8* source_name) {
     text::TextBuf msg;
-    text::tb_init(msg);
-    text::tb_str(a, msg, "pointer source `");
-    text::tb_str(a, msg, source_name);
-    text::tb_str(a, msg, "` is not allowed in a sandbox; only `&` into libAether::Sandbox::Pointer is allowed");
-    rt(p, a, 10024, sp, nul_copy(a, text::tb_view(msg)));
+    msg.init();
+    msg.str(a, "pointer source `");
+    msg.str(a, source_name);
+    msg.str(a, "` is not allowed in a sandbox; only `&` into libAether::Sandbox::Pointer is allowed");
+    rt(p, a, 10024, sp, nul_copy(a, msg.view()));
 };
 
 // Rejects every pointer value conversion except an address already placed
@@ -1778,7 +2100,8 @@ pub void rt(Interp& p, libAether::v0::alloc::Arena& a, u32 code, source::Span sp
     p.failed = true;
     p.error_code = code;
     usize before = p.diags->len;
-    diag::diag_error(*(p.diags), a, code, sp, sv(msg), diag::diag_empty());
+    diag::DiagList& _r1809 = *p.diags;
+    _r1809.error(a, code, sp, sv(msg), diag::diag_empty());
     if p.diags->len <= before || p.prog == null { return; };
     u32 fr = 0;
     ast::AstNode* cn = nd(p, p.cur_node);
@@ -1942,7 +2265,7 @@ pub void register_program(Interp& p, libAether::v0::alloc::Arena& a, process::Pr
             ast::AstNode* xn = nd(p, mn);
             if xn == null { continue; };
             libAether::v0::str::StrView sc = process::extend_scope(s.qname);
-            u32 tid = find_type(p, process::type_base(prog, a, xn->text));
+            u32 tid = find_type(p, prog.type_base(a, xn->text));
             if tid == 0 { continue; };
             u32 ec = c0(p, mn);
             while ec != 0 {

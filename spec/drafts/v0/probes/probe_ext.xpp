@@ -1,0 +1,79 @@
+// Probe 6: extensions on structs with require/provide/define, using this, overloads.
+@c_include: ["stdio.h", "stdlib.h"];
+
+extern("C") {
+    void* malloc(usize size);
+    void free(void* ptr);
+    i32 printf(c8* fmt, ...);
+};
+
+enum struct AllocResult {
+    Ok { u8* ptr; };
+    OutOfMemory { };
+};
+
+extension Allocator {
+    require: {
+        AllocResult alloc(usize size, usize align);
+        bool resize(u8* old_ptr, usize old_size, usize new_size, usize align);
+        void free(u8* ptr, usize size, usize align);
+    };
+    provide: {
+        void reset() {
+            using this;
+            this->used = 0;
+        };
+    };
+    define: {
+        u32 version() { return 1; };
+    };
+};
+
+struct Arena {
+    u8* block;
+    usize used;
+    usize capacity;
+
+    AllocResult alloc(usize size, usize align) {
+        using this;
+        if used + size > capacity { return AllocResult::OutOfMemory; };
+        u8* p = block + used;
+        used += size;
+        return AllocResult::Ok { .ptr = p };
+    };
+    bool resize(u8* old_ptr, usize old_size, usize new_size, usize align) {
+        using this;
+        if old_size >= new_size { return true; };
+        return false;
+    };
+    void free(u8* ptr, usize size, usize align) { };
+
+    // Overload inside a struct.
+    u32 used_bytes() { using this; return u32(used); };
+    u32 used_bytes(u32 pad) { using this; return u32(used) + pad; };
+};
+
+extend Arena by Allocator;
+
+i32 main() {
+    let raw = malloc(1024);
+    if raw == null { return 1; };
+    Arena arena = Arena { .block = (u8*)raw, .used = 0, .capacity = 1024 };
+    let r = arena.alloc(16, 8);
+    switch (r) {
+        AllocResult::Ok: {
+            if r.ptr == null { return 2; };
+            if arena.used_bytes() != 16 { return 3; };
+            if arena.used_bytes(1) != 17 { return 4; };
+            if arena.version() != 1 { return 5; };
+            arena.reset();
+            if arena.used != 0 { return 6; };
+            printf("probe_ext ok\n");
+            free(raw);
+            return 0;
+        };
+        AllocResult::OutOfMemory: { free(raw); return 7; };
+    };
+    free(raw);
+    return 8;
+};

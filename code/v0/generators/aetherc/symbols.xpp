@@ -6,21 +6,21 @@ pub module aetherc {
 
 void oi(Generator* g, usize ind) {
     for (usize i = 0; i < ind; i = i + 1) {
-        text::tb_putc(*g->arena, g->out, ' ');
-        text::tb_putc(*g->arena, g->out, ' ');
+        g->out.putc(*g->arena, ' ');
+        g->out.putc(*g->arena, ' ');
     };
 };
 
 void oc(Generator* g, c8* s) {
-    text::tb_str(*g->arena, g->out, s);
+    g->out.str(*g->arena, s);
 };
 
 void ov(Generator* g, libAether::v0::str::StrView v) {
-    text::tb_view_add(*g->arena, g->out, v);
+    g->out.view_add(*g->arena, v);
 };
 
 void ou(Generator* g, u64 v) {
-    text::tb_u64(*g->arena, g->out, v);
+    g->out.add_u64(*g->arena, v);
 };
 
 void emit_int_lit(Generator* g, i64 v) {
@@ -36,46 +36,46 @@ void emit_int_lit(Generator* g, i64 v) {
 
 void emit_float_lit(Generator* g, f64 v) {
     text::TextBuf b = new_tb();
-    text::tb_f64(*g->arena, b, v);
-    ov(g, text::tb_view(b));
+    b.add_f64(*g->arena, v);
+    ov(g, b.view());
 };
 
 void emit_c_string(Generator* g, libAether::v0::str::StrView s) {
     text::TextBuf b = new_tb();
-    text::tb_putc(*g->arena, b, '"');
+    b.putc(*g->arena, '"');
     for (usize i = 0; i < s.length; i = i + 1) {
         u8 c = u8(s.data[i]);
-        if c == 34 { text::tb_str(*g->arena, b, "\\\""); }
-        else if c == 92 { text::tb_str(*g->arena, b, "\\\\"); }
-        else if c == 10 { text::tb_str(*g->arena, b, "\n"); }
-        else if c == 13 { text::tb_str(*g->arena, b, "\r"); }
-        else if c == 9 { text::tb_str(*g->arena, b, "\t"); }
-        else { text::tb_putc(*g->arena, b, c8(c)); };
+        if c == 34 { b.str(*g->arena, "\\\""); }
+        else if c == 92 { b.str(*g->arena, "\\\\"); }
+        else if c == 10 { b.str(*g->arena, "\n"); }
+        else if c == 13 { b.str(*g->arena, "\r"); }
+        else if c == 9 { b.str(*g->arena, "\t"); }
+        else { b.putc(*g->arena, c8(c)); };
     };
-    text::tb_putc(*g->arena, b, '"');
-    ov(g, text::tb_view(b));
+    b.putc(*g->arena, '"');
+    ov(g, b.view());
 };
 
 source::Span ae_span(Generator* g, u32 id) {
-    ast::AstNode* n = ast::ast_get(*g->unit, id);
+    ast::AstNode* n = g->unit->get(id);
     if n == null { return source::span_make(0, 0, 0); };
     return n->span;
 };
 
 void aerr(Generator* g, u32 node, c8* msg) {
-    diag::diag_error(*g->diags, *g->arena, 2006, ae_span(g, node), sv(msg), emptyv());
+    g->diags->error(*g->arena, 2006, ae_span(g, node), sv(msg), emptyv());
     g->errors = g->errors + 1;
     // Generated macro code carries the origin chain (macro definition, emit
     // scope, call site) so both error views can show it.
     if node != 0 {
-        ast::AstNode* an = ast::ast_get(*g->unit, node);
+        ast::AstNode* an = g->unit->get(node);
         if an != null && an->gen_frame != 0 && g->prog != null {
             process::gen_diag_attach(*g->prog, *g->arena, *g->diags, g->diags->len - 1, an->gen_frame);
         } else if an != null && an->gen != 0 {
             diag::OriginFrame* arr = libAether::v0::alloc::arena_alloc_type<diag::OriginFrame>(*g->arena, 1);
             if arr != null {
                 arr[0] = diag::OriginFrame { .macro = an->gen_macro, .emit = an->gen_emit, .call = an->gen_call, .name = emptyv() };
-                diag::diag_set_origin_list(*g->diags, g->diags->len - 1, arr, 1);
+                g->diags->set_origin_list(g->diags->len - 1, arr, 1);
             };
         };
     };
@@ -98,7 +98,7 @@ u32 node_unit(Generator* g, u32 node) {
             };
             return 0;
         };
-        ast::AstNode* n = ast::ast_get(*g->unit, node);
+        ast::AstNode* n = g->unit->get(node);
         if n != null && usize(n->span.file) < g->unit_count { return n->span.file; };
     };
     return 0;
@@ -241,10 +241,10 @@ void idx_sync(Generator* g) {
 libAether::v0::str::StrView qual_join(Generator* g, libAether::v0::str::StrView scope, libAether::v0::str::StrView name) {
     if scope.length == 0 { return name; };
     text::TextBuf b = new_tb();
-    text::tb_view_add(*g->arena, b, scope);
-    text::tb_str(*g->arena, b, "::");
-    text::tb_view_add(*g->arena, b, name);
-    return text::tb_view(b);
+    b.view_add(*g->arena, scope);
+    b.str(*g->arena, "::");
+    b.view_add(*g->arena, name);
+    return b.view();
 };
 
 // ---------------------------------------------------------------- Itanium mangling
@@ -254,8 +254,8 @@ libAether::v0::str::StrView qual_join(Generator* g, libAether::v0::str::StrView 
 // encodings. Template instantiations use `I...E` template-argument lists.
 
 void ink_add_len_name(Generator* g, text::TextBuf& b, libAether::v0::str::StrView name) {
-    text::tb_u64(*g->arena, b, u64(name.length));
-    text::tb_view_add(*g->arena, b, name);
+    b.add_u64(*g->arena, u64(name.length));
+    b.view_add(*g->arena, name);
 };
 
 u32 ink_component_count(libAether::v0::str::StrView qual) {
@@ -283,19 +283,19 @@ void ink_add_sanitized_name(Generator* g, text::TextBuf& b, libAether::v0::str::
     c8* hex = "0123456789abcdef";
     for (usize i = 0; i < raw.length; i = i + 1) {
         u8 c = u8(raw.data[i]);
-        if (c >= 48 && c <= 57) { text::tb_putc(*g->arena, sb, c8(c)); }
-        else if (c >= 65 && c <= 90) { text::tb_putc(*g->arena, sb, c8(c)); }
-        else if (c >= 97 && c <= 122) { text::tb_putc(*g->arena, sb, c8(c)); }
-        else if c == 95 { text::tb_putc(*g->arena, sb, '_'); }
+        if (c >= 48 && c <= 57) { sb.putc(*g->arena, c8(c)); }
+        else if (c >= 65 && c <= 90) { sb.putc(*g->arena, c8(c)); }
+        else if (c >= 97 && c <= 122) { sb.putc(*g->arena, c8(c)); }
+        else if c == 95 { sb.putc(*g->arena, '_'); }
         else {
-            text::tb_putc(*g->arena, sb, '_');
+            sb.putc(*g->arena, '_');
             u32 hi = u32(c) / 16;
             u32 lo = u32(c) % 16;
-            text::tb_putc(*g->arena, sb, hex[usize(hi)]);
-            text::tb_putc(*g->arena, sb, hex[usize(lo)]);
+            sb.putc(*g->arena, hex[usize(hi)]);
+            sb.putc(*g->arena, hex[usize(lo)]);
         };
     };
-    ink_add_len_name(g, b, text::tb_view(sb));
+    ink_add_len_name(g, b, sb.view());
 };
 
 bool ink_arg_needs_sanitize(libAether::v0::str::StrView p) {
@@ -331,59 +331,59 @@ libAether::v0::str::StrView ink_type(Generator* g, libAether::v0::str::StrView t
     if lastc == 38 {
         libAether::v0::str::StrView inner = trimv(libAether::v0::str::slice(t, 0, t.length - 1));
         text::TextBuf rb = new_tb();
-        text::tb_putc(*g->arena, rb, 'R');
-        text::tb_view_add(*g->arena, rb, ink_type(g, inner, scope));
-        return text::tb_view(rb);
+        rb.putc(*g->arena, 'R');
+        rb.view_add(*g->arena, ink_type(g, inner, scope));
+        return rb.view();
     };
     if lastc == 42 {
         libAether::v0::str::StrView inner = trimv(libAether::v0::str::slice(t, 0, t.length - 1));
         text::TextBuf pb = new_tb();
-        text::tb_putc(*g->arena, pb, 'P');
-        text::tb_view_add(*g->arena, pb, ink_type(g, inner, scope));
-        return text::tb_view(pb);
+        pb.putc(*g->arena, 'P');
+        pb.view_add(*g->arena, ink_type(g, inner, scope));
+        return pb.view();
     };
     typetext::TypeText tt;
     if !typetext::parse(g->prog->type_pattern, *g->arena, t, tt) || tt.path.length == 0 || tt.is_method {
         text::TextBuf ub = new_tb();
         ink_add_sanitized_name(g, ub, t);
-        return text::tb_view(ub);
+        return ub.view();
     };
     libAether::v0::str::StrView base = tt.path;
     let has_generic = tt.has_generic;
     libAether::v0::str::StrView gen_args = tt.generic_text;
     if tt.is_callable {
         text::TextBuf fb = new_tb();
-        text::tb_str(*g->arena, fb, "PF");
-        text::tb_view_add(*g->arena, fb, ink_type(g, tt.call_head, scope));
+        fb.str(*g->arena, "PF");
+        fb.view_add(*g->arena, ink_type(g, tt.call_head, scope));
         u32 nargs = 0;
         usize pi = 0;
         while pi < tt.call_params.len {
             libAether::v0::str::StrView part = tt.call_params.items[pi];
             if part.length > 0 && !eqc(part, "void") {
-                if eqc(part, "...") { text::tb_putc(*g->arena, fb, 'z'); }
-                else { text::tb_view_add(*g->arena, fb, ink_type(g, part, scope)); };
+                if eqc(part, "...") { fb.putc(*g->arena, 'z'); }
+                else { fb.view_add(*g->arena, ink_type(g, part, scope)); };
                 nargs = nargs + 1;
             };
             pi = pi + 1;
         };
-        if nargs == 0 { text::tb_putc(*g->arena, fb, 'v'); };
-        text::tb_putc(*g->arena, fb, 'E');
-        return text::tb_view(fb);
+        if nargs == 0 { fb.putc(*g->arena, 'v'); };
+        fb.putc(*g->arena, 'E');
+        return fb.view();
     };
     if has_generic {
         u32 ts = find_type(g, base, scope);
         libAether::v0::str::StrView qual = base;
         if ts != 0 { qual = sym_at(g, ts)->qual; };
         text::TextBuf qb = new_tb();
-        text::tb_view_add(*g->arena, qb, qual);
-        text::tb_putc(*g->arena, qb, '<');
-        text::tb_view_add(*g->arena, qb, gen_args);
-        text::tb_putc(*g->arena, qb, '>');
+        qb.view_add(*g->arena, qual);
+        qb.putc(*g->arena, '<');
+        qb.view_add(*g->arena, gen_args);
+        qb.putc(*g->arena, '>');
         text::TextBuf nb = new_tb();
-        u32 nc = ink_component_count(text::tb_view(qb));
+        u32 nc = ink_component_count(qb.view());
         let nested = nc > 1;
-        if nested { text::tb_putc(*g->arena, nb, 'N'); };
-        libAether::v0::str::StrView q = text::tb_view(qb);
+        if nested { nb.putc(*g->arena, 'N'); };
+        libAether::v0::str::StrView q = qb.view();
         usize seg = 0;
         u32 depth = 0;
         for (usize k = 0; k <= q.length; k = k + 1) {
@@ -402,8 +402,8 @@ libAether::v0::str::StrView ink_type(Generator* g, libAether::v0::str::StrView t
                 seg = k + 1;
             };
         };
-        if nested { text::tb_putc(*g->arena, nb, 'E'); };
-        return text::tb_view(nb);
+        if nested { nb.putc(*g->arena, 'E'); };
+        return nb.view();
     };
     libAether::v0::str::StrView prim = ink_primitive_type(base);
     if prim.length > 0 { return prim; };
@@ -417,28 +417,28 @@ libAether::v0::str::StrView ink_type(Generator* g, libAether::v0::str::StrView t
     };
     text::TextBuf ub = new_tb();
     ink_add_sanitized_name(g, ub, t);
-    return text::tb_view(ub);
+    return ub.view();
 };
 
 void ink_add_template_arg(Generator* g, text::TextBuf& b, libAether::v0::str::StrView part, libAether::v0::str::StrView scope) {
     libAether::v0::str::StrView p = trimv(part);
     if p.length == 0 { return; };
     if ink_is_int_literal(p) {
-        text::tb_str(*g->arena, b, "Li");
+        b.str(*g->arena, "Li");
         if u8(p.data[0]) == 45 {
-            text::tb_putc(*g->arena, b, 'n');
-            text::tb_view_add(*g->arena, b, libAether::v0::str::slice(p, 1, p.length));
+            b.putc(*g->arena, 'n');
+            b.view_add(*g->arena, libAether::v0::str::slice(p, 1, p.length));
         } else {
-            text::tb_view_add(*g->arena, b, p);
+            b.view_add(*g->arena, p);
         };
-        text::tb_putc(*g->arena, b, 'E');
+        b.putc(*g->arena, 'E');
         return;
     };
     if ink_arg_needs_sanitize(p) {
         ink_add_sanitized_name(g, b, p);
         return;
     };
-    text::tb_view_add(*g->arena, b, ink_type(g, p, scope));
+    b.view_add(*g->arena, ink_type(g, p, scope));
 };
 
 void ink_add_template_args(Generator* g, text::TextBuf& b, libAether::v0::str::StrView args, libAether::v0::str::StrView scope) {
@@ -470,28 +470,28 @@ libAether::v0::str::StrView ink_op_component(Generator* g, libAether::v0::str::S
     if u8(rest.data[0]) == 64 {
         // Conversion operator target: sanitize to a C identifier component.
         text::TextBuf tb;
-        text::tb_init(tb);
-        text::tb_str(*g->arena, tb, "operator_conv_");
+        tb.init();
+        tb.str(*g->arena, "operator_conv_");
         usize ci = 1;
         while ci < rest.length {
             u8 ch = u8(rest.data[ci]);
             if (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95 {
-                text::tb_putc(*g->arena, tb, c8(ch));
+                tb.putc(*g->arena, c8(ch));
             } else {
-                text::tb_putc(*g->arena, tb, '_');
+                tb.putc(*g->arena, '_');
             };
             ci = ci + 1;
         };
-        return text::tb_view(tb);
+        return tb.view();
     };
     if u8(rest.data[0]) == 34 {
         if rest.length < 2 || u8(rest.data[rest.length - 1]) != 34 { return nm; };
         // Suffix text is validated identifier characters, so this is C-safe.
         text::TextBuf sb;
-        text::tb_init(sb);
-        text::tb_str(*g->arena, sb, "operator_sfx_");
-        text::tb_view_add(*g->arena, sb, libAether::v0::str::slice(rest, 1, rest.length - 1));
-        return text::tb_view(sb);
+        sb.init();
+        sb.str(*g->arena, "operator_sfx_");
+        sb.view_add(*g->arena, libAether::v0::str::slice(rest, 1, rest.length - 1));
+        return sb.view();
     };
     c8* m = "";
     if text::sv_eq_cstr(rest, ".") { m = "operator_dot"; }
@@ -562,16 +562,16 @@ void ink_add_component(Generator* g, text::TextBuf& b, libAether::v0::str::StrVi
     libAether::v0::str::StrView ta = override_args;
     if ta.length == 0 { ta = inline_args; };
     if ta.length > 0 {
-        text::tb_putc(*g->arena, b, 'I');
+        b.putc(*g->arena, 'I');
         ink_add_template_args(g, b, ta, scope);
-        text::tb_putc(*g->arena, b, 'E');
+        b.putc(*g->arena, 'E');
     };
 };
 
 void ink_add_nested(Generator* g, text::TextBuf& b, libAether::v0::str::StrView qual, libAether::v0::str::StrView last_tmpl_args, libAether::v0::str::StrView scope) {
     u32 nc = ink_component_count(qual);
     let nested = nc > 1;
-    if nested { text::tb_putc(*g->arena, b, 'N'); };
+    if nested { b.putc(*g->arena, 'N'); };
     if qual.length > 0 {
         usize seg = 0;
         u32 depth = 0;
@@ -594,20 +594,20 @@ void ink_add_nested(Generator* g, text::TextBuf& b, libAether::v0::str::StrView 
             };
         };
     };
-    if nested { text::tb_putc(*g->arena, b, 'E'); };
+    if nested { b.putc(*g->arena, 'E'); };
 };
 
 libAether::v0::str::StrView ink_named_type(Generator* g, libAether::v0::str::StrView qual, libAether::v0::str::StrView scope) {
     text::TextBuf b = new_tb();
     ink_add_nested(g, b, qual, emptyv(), scope);
-    return text::tb_view(b);
+    return b.view();
 };
 
 libAether::v0::str::StrView mangle_scoped(Generator* g, libAether::v0::str::StrView qual, libAether::v0::str::StrView scope) {
     text::TextBuf b = new_tb();
-    text::tb_str(*g->arena, b, "_Z");
-    text::tb_view_add(*g->arena, b, ink_named_type(g, qual, scope));
-    return text::tb_view(b);
+    b.str(*g->arena, "_Z");
+    b.view_add(*g->arena, ink_named_type(g, qual, scope));
+    return b.view();
 };
 
 libAether::v0::str::StrView mangle(Generator* g, libAether::v0::str::StrView qual) {
@@ -617,40 +617,40 @@ libAether::v0::str::StrView mangle(Generator* g, libAether::v0::str::StrView qua
 libAether::v0::str::StrView ink_params(Generator* g, u32 node, libAether::v0::str::StrView scope, bool add_void_if_empty) {
     text::TextBuf b = new_tb();
     u32 n = 0;
-    ast::AstNode* fn = ast::ast_get(*g->unit, node);
+    ast::AstNode* fn = g->unit->get(node);
     if fn != null {
         u32 ch = fn->first_child;
         while ch != 0 {
-            ast::AstNode* c = ast::ast_get(*g->unit, ch);
+            ast::AstNode* c = g->unit->get(ch);
             if c == null { break; };
             if c->kind == ast::NodeKind::Param {
                 libAether::v0::str::StrView pt = trimv(c->text2);
                 if eqc(pt, "...") {
-                    text::tb_putc(*g->arena, b, 'z');
+                    b.putc(*g->arena, 'z');
                     n = n + 1;
                 } else if pt.length > 0 {
-                    text::tb_view_add(*g->arena, b, ink_type(g, pt, scope));
+                    b.view_add(*g->arena, ink_type(g, pt, scope));
                     n = n + 1;
                 };
             };
             ch = c->next_sibling;
         };
     };
-    if n == 0 && add_void_if_empty { text::tb_putc(*g->arena, b, 'v'); };
-    return text::tb_view(b);
+    if n == 0 && add_void_if_empty { b.putc(*g->arena, 'v'); };
+    return b.view();
 };
 
 libAether::v0::str::StrView ink_fn_cname(Generator* g, libAether::v0::str::StrView qual_path, libAether::v0::str::StrView tmpl_args, libAether::v0::str::StrView ret_text, bool include_ret, u32 node, libAether::v0::str::StrView scope) {
     text::TextBuf b = new_tb();
-    text::tb_str(*g->arena, b, "_Z");
+    b.str(*g->arena, "_Z");
     ink_add_nested(g, b, qual_path, tmpl_args, scope);
     if include_ret {
         libAether::v0::str::StrView rt = trimv(ret_text);
         if rt.length == 0 { rt = sv("void"); };
-        text::tb_view_add(*g->arena, b, ink_type(g, rt, scope));
+        b.view_add(*g->arena, ink_type(g, rt, scope));
     };
-    text::tb_view_add(*g->arena, b, ink_params(g, node, scope, true));
-    return text::tb_view(b);
+    b.view_add(*g->arena, ink_params(g, node, scope, true));
+    return b.view();
 };
 
 bool ink_cname_used(Generator* g, SymKind kind, libAether::v0::str::StrView cn) {
@@ -679,10 +679,10 @@ libAether::v0::str::StrView ink_unique_cname(Generator* g, SymKind kind, libAeth
     u32 n = 1;
     while true {
         text::TextBuf b = new_tb();
-        text::tb_view_add(*g->arena, b, base);
-        text::tb_putc(*g->arena, b, '_');
-        text::tb_u32(*g->arena, b, n);
-        libAether::v0::str::StrView c = text::tb_view(b);
+        b.view_add(*g->arena, base);
+        b.putc(*g->arena, '_');
+        b.add_u32(*g->arena, n);
+        libAether::v0::str::StrView c = b.view();
         if !ink_cname_used(g, kind, c) { return c; };
         n = n + 1;
     };
@@ -707,17 +707,17 @@ libAether::v0::str::StrView ink_enum_tag_type_cname(Generator* g, Sym* enum_sym)
 
 libAether::v0::str::StrView ink_enum_tag_value_cname(Generator* g, Sym* enum_sym, libAether::v0::str::StrView vname) {
     text::TextBuf tb = new_tb();
-    text::tb_str(*g->arena, tb, "Tag_");
-    text::tb_view_add(*g->arena, tb, vname);
-    return mangle_scoped(g, qual_join(g, enum_sym->qual, text::tb_view(tb)), enum_sym->scope);
+    tb.str(*g->arena, "Tag_");
+    tb.view_add(*g->arena, vname);
+    return mangle_scoped(g, qual_join(g, enum_sym->qual, tb.view()), enum_sym->scope);
 };
 
 libAether::v0::str::StrView cat_c(Generator* g, libAether::v0::str::StrView a, c8* mid, libAether::v0::str::StrView b) {
     text::TextBuf buf = new_tb();
-    text::tb_view_add(*g->arena, buf, a);
-    text::tb_str(*g->arena, buf, mid);
-    text::tb_view_add(*g->arena, buf, b);
-    return text::tb_view(buf);
+    buf.view_add(*g->arena, a);
+    buf.str(*g->arena, mid);
+    buf.view_add(*g->arena, b);
+    return buf.view();
 };
 
 // Receiver owner of a method: the variant's outer enum for variant

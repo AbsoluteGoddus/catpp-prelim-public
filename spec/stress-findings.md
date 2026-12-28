@@ -297,4 +297,4 @@ one-command repro `bash stress/fuzz/run.sh --seed <mutant> --count 1`.
 - `bash stress/fuzz/run.sh` default run: `fuzz: total=2000 pass=2000 fail=0`; wall 495.564 s; seed log `build/.fuzz/seeds.log` has 2000 lines and `build/.fuzz/run.log` has 2000 lines (`PASS mutant=1..2000`).
 - Known pre-existing failing tests from the brief (`emit_nested_err_span_*`, `proc_operator_overload_noderive_agent`, `trait_*`) still fail with the untouched store binary; they were not changed or investigated in wave 6.
 - Catpp wave-6 code commit: "Add wave 6 stress generator, fuzzer and fixes" (HEAD).
-- Binary: stored in the snapshot root as `catpp.exe` for the wave-6 commit.
+- Binary store entry: recorded in `catpp_binaries/README.md` for the wave-6 commit.

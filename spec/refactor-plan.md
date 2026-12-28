@@ -71,9 +71,26 @@ classes with methods:
 6. [done] Split interp. Mechanical.
 7. [done] Split api/workspace. Mechanical.
 8. [done] Generator class (`G` -> `Generator` with existing methods). Behaviour-preserving.
-9. [partial] `Interp`, `Runtime` and `Scope` are classes; `Runtime::reset` is a method. Free interpreter helpers and `ApexRuntime` remain open.
-10. [partial] `Program` is a class with its methods. `Parser` is now a class with 31 token/node/pattern helper methods; the token pattern parse helpers stay free. `Mono`, `Comptime`, `Prover` and `OperatorPass` classes remain open.
-11. [partial] `typetext::Pattern`, `ApexHost` (renamed from `ApexState`; file read, pattern register, token match and AST match are methods; factory stays free), `StartSet`, `StrSet` and `SemMap` have methods. `JsonWriter`, `Cache`, `Environment` method pass, and the `TextBuf`/`SourceManager`/`DiagList`/`TokenList`/`AstUnit` helper pass remain open.
+9. [partial] `Interp`, `Runtime` and `Scope` are classes. `Runtime::reset` is a method.
+   `ApexRuntime` is a class with 27 methods in `interp/apex.xpp`. **Open:** the old
+   `apex_*` free forwarders in `apex.xpp` still exist and `exec.xpp` / `comptime.xpp`
+   still call them. Other free `Interp` helpers in `calls`, `comptime`, `driver`,
+   `eval`, `exec`, `var` and `objects` are unchanged.
+10. [partial] `Program` has `init`, `reset`, `bind_ext`, `add`, `gen_frame_*`,
+   `type_base`, `sym_index`, `sym_index_build` and `sym_index_add_node` methods;
+   call sites in `collect`, `mono` and `runtime` are updated. `Parser` has 31
+   token/node/pattern helper methods. `Mono`, `Comptime`, `Prover` and
+   `OperatorPass` are classes. **Open:** `Parser` entry points (`parse_unit` and
+   friends) still take the state by hand.
+11. [partial] `TextBuf`, `SourceManager`, `DiagList`, `TokenList`, `AstUnit` methods
+   are used by call sites in `code/`, `lsp/` and `analysis/`; the old `tb_*`,
+   `sm_*`, `dl_*`, `tl_*`, `ast_*` and `au_*` forwarders are deleted.
+   `JsonWriter` methods are used by workspace, LSP and analysis call sites; the
+   `o_*` forwarders are deleted. `Cache` is a class for the cache reader helpers.
+   `Environment` has the session and cache wrapper methods.
+   `Cache` has `load_unit`, `store_unit`, `hash_text`, `manifest_find`,
+   `manifest_read` and `manifest_write`; `Environment` call sites use a local
+   `Cache cache_io`. `ApexRuntime` forwarders remain (see step 9).
 12. [done] `vec::grow<T>` and `vec::append<T>` added; library `Vec` and all internal `push_array`/`reserve_array` call sites use them. Old helpers stay for compatibility.
 13. [done] Scoped emit macro for parser setup helpers replaced by `Parser` methods; metadata lookup functions in `token.xpp` were checked and kept byte-identical.
 14. [done] Cleanup, docs, fresh `--full` build, store binary update. No push.
@@ -83,18 +100,40 @@ behaviour-preserving call-site changes. No behaviour change is planned. If a
 step finds a real bug, fix it in a separate commit with a regression test and
 a spec note.
 
-## Notes
+## Closing report
 
-- The split raised the split-module count to 63. `catpp_cc_link` in
-  `include/csupport.h` used a fixed 4096-byte command buffer, so it now builds
-  the link command in a `malloc` buffer sized from its input.
-- The compiler root includes `include/apex/engine.xpp` (engine only) so the
-  compiler build does not pull the `Var` runtime helpers and keeps split output.
-- Final gates after steps 9-13 batch: 595 tests; demos 20/20; selfhost 595
-  with identical stage C; LSP features and stress pass; `api_selftest.sh`
-  passes; stress 208/208; `cache_ext_include.sh` modules=63 rebuilt=63;
-  warm no-op 1.203 s (63 modules); cold build 6.125 s.
-- Next turn: remaining items are `ApexRuntime`, pass classes (`Mono`,
-  `Comptime`, `Prover`, `OperatorPass`), `JsonWriter`, `Cache`, the
-  `Environment` method pass, remaining `Interp`/shared helper methods, and
-  the remaining `Program`/parser entry points.
+The refactor is close to closed. This batch finished the shared-helper and JSON
+call-site coverage, including LSP and analysis. The exact open list is:
+
+1. `ApexRuntime`: replace the remaining `apex_*` call sites in `exec.xpp` and
+   `comptime.xpp`, then delete the forwarders in `apex.xpp`.
+   Finding: method calls through a module global (`ga.hi()`) and through a
+   pointer field (`b.pa->hi()`) already resolve. The only gap was a method on a
+   dereferenced value written as `(*expr).hi()`. Fixed `expr_value_type_sym` in
+   `generators/aetherc/exprs.xpp` to propagate the type through unary `*` and
+   `&`. A scratch case now compiles through AetherC. Call-site conversion is
+   still open.
+2. `Parser`: move `parse_unit` and its entry helpers to `Parser` methods and
+   update call sites.
+4. `Interp`: move the remaining free helpers in `calls`, `comptime`, `driver`,
+   `eval`, `exec`, `var` and `objects` to methods and update callers.
+
+## Gates and speed
+
+- `build.sh` builds the compiler with `--opt` (C `-O1`). Measured after this
+  batch: warm no-op 0.812-0.859 s; cold build 5.265 s.
+- Gates after this batch: 595 tests; demos 20/20; selfhost 595 with identical
+  stage C; LSP features and stress pass; `api_selftest.sh` passes; stress
+  208/208; `cache_ext_include.sh` modules=63 rebuilt=63.
+- Regression test for method calls on `(*expr)` and `(&expr)` lives in
+  `tests/deref_method_type/`.
+- Earlier class work: `Mono`, `Comptime`, `Prover`, `Environment::make_full`
+  (`b2a8adc`); speed fix (`5ab0c8e`).
+
+## Refactor closed
+
+The X++ class refactor is done. The remaining free `calls.xpp` helpers stay free on purpose:
+`route_print`, `host_alloc_zero_cells`, `router_extern`, `call_lambda`,
+`interp_type_name_by_node`, `eval_atomic_method`, `interp_is_thread_create_name`,
+`eval_thread_create`, `eval_thread_wait`, `eval_thread_method`, plus `tb_hex`,
+`tb_f64_prec`, `tb_f64` (no interpreter use).

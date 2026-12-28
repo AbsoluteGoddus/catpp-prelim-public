@@ -1,0 +1,431 @@
+// Queries over the index: declaration, references, document symbols, workspace
+// symbols, callers/callees, members/extensions and includers.
+pub module query {
+    workspace::JsonWriter jw;
+    @static_root: true;
+
+pub struct RefResult {
+        public:
+    libAether::v0::str::StrView json;
+    i64 us;
+};
+
+i64 flat_base(model::Index& idx, u32 di) {
+    let base = i64(0);
+    for (usize i = 0; i < usize(di); i = i + 1) { base = base + i64(idx.docs[i].sym_count); };
+    return base;
+};
+
+i64 local_sym_flat(model::Index& idx, u32 di, i64 local) {
+    if local < 0 { return -1; };
+    let base = flat_base(idx, di);
+    let f = base + local;
+    if f < 0 || usize(f) >= idx.sym_count { return -1; };
+    return f;
+};
+
+// Resolves a file + byte offset to a symbol (declaration or reference).
+pub i64 target_at(model::Index& idx, libAether::v0::str::StrView file, u32 off) {
+    let di = indexer::find_doc(idx, file);
+    if di < 0 { return -1; };
+    model::DocIndex& d = idx.docs[usize(di)];
+    let local = model::find_symbol_in_doc(d, off);
+    if local >= 0 { return local_sym_flat(idx, u32(di), local); };
+    // Prefer a non-declaration reference, then any reference.
+    let base = flat_base(idx, u32(di));
+    for (usize pass = 0; pass < 2; pass = pass + 1) {
+        for (usize ri = 0; ri < idx.ref_count; ri = ri + 1) {
+            model::RRef& r = idx.refs[ri];
+            if r.doc != u32(di) { continue; };
+            if off < r.start || off > r.end { continue; };
+            if pass == 0 && util::seqc(r.flag, "declaration") { continue; };
+            if r.sym >= 0 { return r.sym; };
+        };
+    };
+    // Fallback: declaration refs covering the offset.
+    for (usize ri = 0; ri < idx.ref_count; ri = ri + 1) {
+        model::RRef& r = idx.refs[ri];
+        if r.doc == u32(di) && off >= r.start && off <= r.end && r.sym >= 0 { return r.sym; };
+    };
+    let ignore = base;
+    return -1;
+};
+
+pub i64 find_type_flat(model::Index& idx, libAether::v0::str::StrView file, u32 off, libAether::v0::str::StrView name) {
+    if name.length > 0 {
+        i64 hit = model::qname_lookup(idx, name);
+        if hit >= 0 { return hit; };
+        u32 count = u32(0);
+        i64 f = model::unique_name_lookup(idx, name, count);
+        if count == 1 { return f; };
+        for (usize si = 0; si < idx.sym_count; si = si + 1) {
+            model::Sym* s = idx.syms[si].sym;
+            if util::sv_eq(s->name, name) && model::is_type_kind(s->kind) { return i64(si); };
+        };
+        return -1;
+    };
+    return target_at(idx, file, off);
+};
+
+pub void o_loc_line(libAether::v0::alloc::Arena& a, text::TextBuf& b, model::Index& idx, u32 di, u32 off) {
+    model::DocIndex& d = idx.docs[usize(di)];
+    let line = u32(0);
+    let col = u32(0);
+    util::line_col_at(d.lm, d.text, off, line, col);
+    util::jw.str(a, b, "{\"file\":");
+    util::jw.sv(a, b, d.path);
+    util::jw.str(a, b, ",\"line\":");
+    util::jw.num(a, b, i64(line));
+    util::jw.str(a, b, ",\"column\":");
+    util::jw.num(a, b, i64(col));
+    util::jw.str(a, b, "}");
+};
+
+// ---------------------------------------------------------------- declaration
+
+pub libAether::v0::str::StrView decl_at(libAether::v0::alloc::Arena& a, model::Index& idx, libAether::v0::str::StrView file, u32 off) {
+    i64 flat = target_at(idx, file, off);
+    text::TextBuf b;
+    b.init();
+    if flat < 0 { return util::dup_sv(a, util::csv("null")); };
+    model::write_symbol_obj(a, b, idx, flat);
+    return util::dup_sv(a, b.view());
+};
+
+// ---------------------------------------------------------------- references
+
+pub libAether::v0::str::StrView refs_at(libAether::v0::alloc::Arena& a, model::Index& idx, libAether::v0::str::StrView file, u32 off) {
+    i64 flat = target_at(idx, file, off);
+    text::TextBuf b;
+    b.init();
+    if flat < 0 {
+        util::jw.str(a, b, "{\"symbol\":null,\"references\":[]}");
+        return util::dup_sv(a, b.view());
+    };
+    util::jw.str(a, b, "{\"symbol\":");
+    model::write_symbol_obj(a, b, idx, flat);
+    util::jw.str(a, b, ",\"references\":[");
+    let first = true;
+    for (usize ri = 0; ri < idx.ref_count; ri = ri + 1) {
+        model::RRef& r = idx.refs[ri];
+        if r.sym != flat { continue; };
+        if !first { b.putc(a, ','); };
+        first = false;
+        model::write_ref_obj(a, b, idx, r, false);
+    };
+    util::jw.str(a, b, "]}");
+    return util::dup_sv(a, b.view());
+};
+
+// ---------------------------------------------------------------- document symbols
+
+pub libAether::v0::str::StrView doc_symbols(libAether::v0::alloc::Arena& a, model::Index& idx, libAether::v0::str::StrView file) {
+    let di = indexer::find_doc(idx, file);
+    text::TextBuf b;
+    b.init();
+    if di < 0 {
+        util::jw.str(a, b, "{\"file\":");
+        util::jw.sv(a, b, file);
+        util::jw.str(a, b, ",\"symbols\":[],\"error\":\"file not indexed\"}");
+        return util::dup_sv(a, b.view());
+    };
+    model::DocIndex& d = idx.docs[usize(di)];
+    let base = flat_base(idx, u32(di));
+    util::jw.str(a, b, "{\"file\":");
+    util::jw.sv(a, b, d.path);
+    util::jw.str(a, b, ",\"symbols\":[");
+    for (usize i = 0; i < d.sym_count; i = i + 1) {
+        if i != 0 { b.putc(a, ','); };
+        model::write_symbol_obj(a, b, idx, base + i64(i));
+    };
+    util::jw.str(a, b, "]}");
+    return util::dup_sv(a, b.view());
+};
+
+// ---------------------------------------------------------------- workspace symbols
+
+u8 lc(u8 c) {
+    if c >= 65 && c <= 90 { return u8(c + 32); };
+    return c;
+};
+
+// Fuzzy subsequence score of query in target; -1 if not a match.
+i32 fuzzy_score(libAether::v0::str::StrView target, libAether::v0::str::StrView q) {
+    if q.length == 0 { return 0; };
+    if target.length == 0 { return -1; };
+    let ti = usize(0);
+    let qi = usize(0);
+    let score = i32(0);
+    let last = i64(-1);
+    let run = i32(0);
+    while qi < q.length && ti < target.length {
+        if lc(u8(target.data[ti])) == lc(u8(q.data[qi])) {
+            score = score + 10;
+            if last == i64(ti) - 1 { run = run + 1; score = score + run * 6; } else { run = 0; };
+            if qi == 0 && ti == 0 { score = score + 25; };
+            // Word boundary bonus: previous char is separator.
+            if ti == 0 { score = score + 12; }
+            else {
+                let p = u8(target.data[ti - 1]);
+                if p == 58 || p == 95 || p == 46 || p == 32 || p == 47 { score = score + 12; };
+            };
+            last = i64(ti);
+            qi = qi + 1;
+        };
+        ti = ti + 1;
+    };
+    if qi < q.length { return -1; };
+    // Prefer shorter targets and name matches.
+    let gap = i32(target.length - q.length);
+    score = score - gap / 4;
+    return score;
+};
+
+pub libAether::v0::str::StrView workspace_symbols(libAether::v0::alloc::Arena& a, model::Index& idx, libAether::v0::str::StrView q, libAether::v0::str::StrView filter_kind, usize limit) {
+    libAether::v0::vec::Vec<i64> hits;
+    hits.init();
+    libAether::v0::vec::Vec<i32> scores;
+    scores.init();
+    for (usize si = 0; si < idx.sym_count; si = si + 1) {
+        model::Sym* s = idx.syms[si].sym;
+        if util::seqc(s->kind, "local") { continue; };
+        if util::seqc(s->kind, "parameter") { continue; };
+        if filter_kind.length > 0 && !util::sv_eq(s->kind, filter_kind) { continue; };
+        i32 sc = fuzzy_score(s->qname, q);
+        if sc < 0 { continue; };
+        if q.length > 0 {
+            i32 ns = fuzzy_score(s->name, q);
+            if ns > sc { sc = ns + 20; };
+        };
+        hits.push(a, i64(si));
+        scores.push(a, sc);
+    };
+    // Sort by score descending (selection of top results).
+    let n = hits.len;
+    for (usize i = 0; i < n; i = i + 1) {
+        let best = i;
+        for (usize j = i + 1; j < n; j = j + 1) {
+            if scores.data[j] > scores.data[best] { best = j; };
+        };
+        if best != i {
+            i64 th = hits.data[i]; hits.data[i] = hits.data[best]; hits.data[best] = th;
+            i32 ts = scores.data[i]; scores.data[i] = scores.data[best]; scores.data[best] = ts;
+        };
+    };
+    text::TextBuf b;
+    b.init();
+    util::jw.str(a, b, "{\"query\":");
+    util::jw.sv(a, b, q);
+    util::jw.str(a, b, ",\"symbols\":[");
+    let out_n = usize(0);
+    for (usize i = 0; i < n && out_n < limit; i = i + 1) {
+        i64 si = hits.data[i];
+        model::Sym* s = idx.syms[usize(si)].sym;
+        model::DocIndex& d = idx.docs[usize(idx.syms[usize(si)].doc)];
+        if out_n != 0 { b.putc(a, ','); };
+        out_n = out_n + 1;
+        util::jw.str(a, b, "{\"kind\":");
+        util::jw.sv(a, b, s->kind);
+        util::jw.str(a, b, ",\"name\":");
+        util::jw.sv(a, b, s->name);
+        util::jw.str(a, b, ",\"qualified_name\":");
+        util::jw.sv(a, b, s->qname);
+        util::jw.str(a, b, ",\"scope\":");
+        util::jw.sv(a, b, s->scope);
+        util::jw.str(a, b, ",\"signature\":");
+        util::jw.sv(a, b, s->signature);
+        util::jw.str(a, b, ",\"score\":");
+        util::jw.num(a, b, i64(scores.data[i]));
+        util::jw.str(a, b, ",\"location\":");
+        model::write_location(a, b, d, s->start, s->end);
+        util::jw.str(a, b, "}");
+    };
+    util::jw.str(a, b, "],\"total\":");
+    util::jw.num(a, b, i64(n));
+    util::jw.str(a, b, "}");
+    return util::dup_sv(a, b.view());
+};
+
+// ---------------------------------------------------------------- callers / callees
+
+pub libAether::v0::str::StrView callers_of(libAether::v0::alloc::Arena& a, model::Index& idx, libAether::v0::str::StrView file, u32 off) {
+    i64 flat = target_at(idx, file, off);
+    text::TextBuf b;
+    b.init();
+    if flat < 0 { return util::dup_sv(a, util::csv("{\"symbol\":null,\"callers\":[]}")); };
+    util::jw.str(a, b, "{\"symbol\":");
+    model::write_symbol_obj(a, b, idx, flat);
+    util::jw.str(a, b, ",\"callers\":[");
+    let first = true;
+    for (usize ri = 0; ri < idx.ref_count; ri = ri + 1) {
+        model::RRef& r = idx.refs[ri];
+        if r.sym != flat || !r.call || r.caller < 0 { continue; };
+        if util::seqc(r.flag, "declaration") { continue; };
+        if r.caller == flat { continue; };
+        if !first { b.putc(a, ','); };
+        first = false;
+        util::jw.str(a, b, "{\"symbol\":");
+        model::write_symbol_obj(a, b, idx, r.caller);
+        util::jw.str(a, b, ",\"call_site\":");
+        o_loc_line(a, b, idx, r.doc, r.start);
+        util::jw.str(a, b, "}");
+    };
+    util::jw.str(a, b, "]}");
+    return util::dup_sv(a, b.view());
+};
+
+pub libAether::v0::str::StrView callees_of(libAether::v0::alloc::Arena& a, model::Index& idx, libAether::v0::str::StrView file, u32 off) {
+    i64 flat = target_at(idx, file, off);
+    text::TextBuf b;
+    b.init();
+    if flat < 0 { return util::dup_sv(a, util::csv("{\"symbol\":null,\"callees\":[]}")); };
+    util::jw.str(a, b, "{\"symbol\":");
+    model::write_symbol_obj(a, b, idx, flat);
+    util::jw.str(a, b, ",\"callees\":[");
+    let first = true;
+    for (usize ri = 0; ri < idx.ref_count; ri = ri + 1) {
+        model::RRef& r = idx.refs[ri];
+        if r.caller != flat || !r.call || r.sym < 0 { continue; };
+        if util::seqc(r.flag, "declaration") { continue; };
+        if r.sym == flat { continue; };
+        if !first { b.putc(a, ','); };
+        first = false;
+        util::jw.str(a, b, "{\"symbol\":");
+        model::write_symbol_obj(a, b, idx, r.sym);
+        util::jw.str(a, b, ",\"call_site\":");
+        o_loc_line(a, b, idx, r.doc, r.start);
+        util::jw.str(a, b, "}");
+    };
+    util::jw.str(a, b, "]}");
+    return util::dup_sv(a, b.view());
+};
+
+// ---------------------------------------------------------------- members / extensions
+
+bool same_type_name(model::Index& idx, libAether::v0::str::StrView a, libAether::v0::str::StrView b) {
+    if util::sv_eq(a, b) { return true; };
+    // Compare last qualified segment.
+    let sa = a;
+    let sb = b;
+    for (usize i = 0; i + 1 < a.length; i = i + 1) { if a.data[i] == 58 && a.data[i + 1] == 58 { sa = libAether::v0::str::slice(a, i + 2, a.length); }; };
+    for (usize i = 0; i + 1 < b.length; i = i + 1) { if b.data[i] == 58 && b.data[i + 1] == 58 { sb = libAether::v0::str::slice(b, i + 2, b.length); }; };
+    let eq = util::sv_eq(sa, sb);
+    return eq;
+};
+
+pub libAether::v0::str::StrView members_of(libAether::v0::alloc::Arena& a, model::Index& idx, libAether::v0::str::StrView file, u32 off, libAether::v0::str::StrView name) {
+    i64 flat = find_type_flat(idx, file, off, name);
+    text::TextBuf b;
+    b.init();
+    if flat < 0 { return util::dup_sv(a, util::csv("{\"type\":null,\"members\":[],\"extensions\":[]}")); };
+    model::Sym* ts = idx.syms[usize(flat)].sym;
+    util::jw.str(a, b, "{\"type\":");
+    model::write_symbol_obj(a, b, idx, flat);
+    util::jw.str(a, b, ",\"members\":[");
+    let first = true;
+    for (usize si = 0; si < idx.sym_count; si = si + 1) {
+        model::Sym* s = idx.syms[si].sym;
+        if util::sv_eq(s->scope, ts->qname) {
+            if model::is_member_kind(s->kind) || util::seqc(s->kind, "type_param") {
+                if !first { b.putc(a, ','); };
+                first = false;
+                model::write_symbol_obj(a, b, idx, i64(si));
+            };
+        };
+    };
+    util::jw.str(a, b, "],\"extensions\":[");
+    let first_e = true;
+    for (usize di = 0; di < idx.doc_count; di = di + 1) {
+        model::DocIndex& d = idx.docs[di];
+        for (usize ei = 0; ei < d.extend_count; ei = ei + 1) {
+            model::ExtendRec& er = d.extends[ei];
+            if !same_type_name(idx, er.target, ts->qname) && !same_type_name(idx, er.target, ts->name) { continue; };
+            if !first_e { b.putc(a, ','); };
+            first_e = false;
+            util::jw.str(a, b, "{\"kind\":\"extend\",\"target\":");
+            util::jw.sv(a, b, er.target);
+            util::jw.str(a, b, ",\"extension\":");
+            util::jw.sv(a, b, er.ext);
+            util::jw.str(a, b, ",\"location\":");
+            model::write_location(a, b, d, er.start, er.end);
+            util::jw.str(a, b, "}");
+        };
+    };
+    // Extension symbols whose name matches an extension applied to this type.
+    for (usize si = 0; si < idx.sym_count; si = si + 1) {
+        model::Sym* s = idx.syms[si].sym;
+        if !util::seqc(s->kind, "extension") { continue; };
+        let applies = false;
+        for (usize di = 0; di < idx.doc_count && !applies; di = di + 1) {
+            model::DocIndex& d = idx.docs[di];
+            for (usize ei = 0; ei < d.extend_count; ei = ei + 1) {
+                model::ExtendRec& er = d.extends[ei];
+                if same_type_name(idx, er.target, ts->qname) && util::sv_eq(er.ext, s->name) { applies = true; break; };
+            };
+        };
+        if !applies { continue; };
+        if !first_e { b.putc(a, ','); };
+        first_e = false;
+        util::jw.str(a, b, "{\"kind\":\"extension_type\",\"extension\":");
+        model::write_symbol_obj(a, b, idx, i64(si));
+        util::jw.str(a, b, "}");
+    };
+    util::jw.str(a, b, "]}");
+    return util::dup_sv(a, b.view());
+};
+
+// ---------------------------------------------------------------- includers
+
+pub libAether::v0::str::StrView includers_of(libAether::v0::alloc::Arena& a, model::Index& idx, libAether::v0::str::StrView file) {
+    let di = indexer::find_doc(idx, file);
+    text::TextBuf b;
+    b.init();
+    if di < 0 {
+        util::jw.str(a, b, "{\"file\":");
+        util::jw.sv(a, b, file);
+        util::jw.str(a, b, ",\"includers\":[],\"error\":\"file not indexed\"}");
+        return util::dup_sv(a, b.view());
+    };
+    model::DocIndex& target = idx.docs[usize(di)];
+    util::jw.str(a, b, "{\"file\":");
+    util::jw.sv(a, b, target.path);
+    util::jw.str(a, b, ",\"includers\":[");
+    let first = true;
+    for (usize dj = 0; dj < idx.doc_count; dj = dj + 1) {
+        model::DocIndex& d = idx.docs[dj];
+        for (usize ii = 0; ii < d.include_count; ii = ii + 1) {
+            libAether::v0::str::StrView rp = indexer::resolve_include(a, idx, u32(dj), d.includes[ii]);
+            if !util::path_eq(a, rp, target.path) { continue; };
+            if !first { b.putc(a, ','); };
+            first = false;
+            let off = u32(0);
+            libAether::v0::str::StrView inc = d.includes[ii];
+            if inc.length > 0 {
+                for (usize k = 0; k + inc.length <= d.text.length; k = k + 1) {
+                    let ok = true;
+                    for (usize q = 0; q < inc.length; q = q + 1) {
+                        if d.text.data[k + q] != inc.data[q] { ok = false; break; };
+                    };
+                    if ok { off = u32(k); break; };
+                };
+            };
+            util::jw.str(a, b, "{\"include\":");
+            util::jw.sv(a, b, inc);
+            util::jw.str(a, b, ",\"location\":");
+            let line = u32(0);
+            let col = u32(0);
+            util::line_col_at(d.lm, d.text, off, line, col);
+            util::jw.str(a, b, "{\"file\":");
+            util::jw.sv(a, b, d.path);
+            util::jw.str(a, b, ",\"line\":");
+            util::jw.num(a, b, i64(line));
+            util::jw.str(a, b, ",\"column\":");
+            util::jw.num(a, b, i64(col));
+            util::jw.str(a, b, "}}");
+        };
+    };
+    util::jw.str(a, b, "]}");
+    return util::dup_sv(a, b.view());
+};
+
+};

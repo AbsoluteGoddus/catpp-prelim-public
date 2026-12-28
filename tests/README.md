@@ -36,7 +36,7 @@ source is unchanged it rebuilds nothing. When the source changed it uses the
 cached `build/catpp.exe` to compile the new source, then runs gcc. rXPP is no
 longer part of the build: `build.sh` never calls rXPP. If `build/catpp.exe`
 is missing, `build.sh` copies the store binary from
-`catpp.exe` in the snapshot root (override the folder with `CATPP_BINARIES`),
+`../catpp_binaries/catpp.exe` (override the folder with `CATPP_BINARIES`),
 then rebuilds Catpp with Catpp. `./build.sh --full` replaces the cached
 binary with the store binary and rebuilds Catpp by Catpp. `bash selfhost.sh`
 rebuilds the same way and checks that stage 2 and stage 3 C are identical.

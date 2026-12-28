@@ -1,0 +1,155 @@
+// Small JSON reader for the X++ language server. Values live in the server arena.
+pub module json {
+    @static_root: true;
+
+enum JKind { Null, Bool, Num, Str, Arr, Obj };
+pub struct JVal {
+        public:
+    JKind kind; bool b; i64 num; libAether::v0::str::StrView str;
+    JVal* items; libAether::v0::str::StrView* keys; usize len;
+};
+struct JP { u8* data; usize len; usize pos; libAether::v0::alloc::Arena* arena; bool ok; };
+
+pub JVal jnull() {
+    return JVal { .kind = JKind::Null, .b = false, .num = 0, .str = libAether::v0::str::StrView { .data = "", .length = 0 }, .items = null, .keys = null, .len = 0 };
+};
+void jskip(JP& p) {
+    while p.pos < p.len {
+        u8 c = p.data[p.pos];
+        if c == 32 || c == 9 || c == 10 || c == 13 { p.pos = p.pos + 1; } else { return; };
+    };
+};
+u8 jhex(u8 c) {
+    if c >= 48 && c <= 57 { return c - 48; };
+    if c >= 65 && c <= 70 { return c - 55; };
+    if c >= 97 && c <= 102 { return c - 87; };
+    return 255;
+};
+void jutf8(libAether::v0::alloc::Arena& a, text::TextBuf& b, u32 cp) {
+    if cp < 128 { b.putc(a, c8(cp)); return; };
+    if cp < 2048 { b.putc(a, c8(192 + cp / 64)); b.putc(a, c8(128 + cp % 64)); return; };
+    b.putc(a, c8(224 + cp / 4096)); b.putc(a, c8(128 + (cp / 64) % 64)); b.putc(a, c8(128 + cp % 64));
+};
+libAether::v0::str::StrView jstring(JP& p) {
+    libAether::v0::str::StrView out = libAether::v0::str::StrView { .data = "", .length = 0 };
+    if p.pos >= p.len || p.data[p.pos] != 34 { p.ok = false; return out; };
+    p.pos = p.pos + 1;
+    text::TextBuf b; b.init();
+    while p.pos < p.len {
+        u8 c = p.data[p.pos];
+        if c == 34 { p.pos = p.pos + 1; return b.view(); };
+        if c == 92 {
+            p.pos = p.pos + 1;
+            if p.pos >= p.len { p.ok = false; return out; };
+            u8 e = p.data[p.pos]; p.pos = p.pos + 1;
+            if e == 34 { b.putc(*p.arena, '"'); }
+            else if e == 92 { b.putc(*p.arena, '\\'); }
+            else if e == 47 { b.putc(*p.arena, '/'); }
+            else if e == 98 { b.putc(*p.arena, 8); }
+            else if e == 102 { b.putc(*p.arena, 12); }
+            else if e == 110 { b.putc(*p.arena, 10); }
+            else if e == 114 { b.putc(*p.arena, 13); }
+            else if e == 116 { b.putc(*p.arena, 9); }
+            else if e == 117 {
+                if p.pos + 4 > p.len { p.ok = false; return out; };
+                u32 cp = 0;
+                for (u32 k = 0; k < 4; k = k + 1) {
+                    u8 h = jhex(p.data[p.pos + usize(k)]);
+                    if h == 255 { p.ok = false; return out; };
+                    cp = cp * 16 + u32(h);
+                };
+                p.pos = p.pos + 4; jutf8(*p.arena, b, cp);
+            } else { p.ok = false; return out; };
+        } else { b.putc(*p.arena, c8(c)); p.pos = p.pos + 1; };
+    };
+    p.ok = false; return out;
+};
+JVal jvalue(JP& p) {
+    JVal v = jnull();
+    jskip(p);
+    if p.pos >= p.len { p.ok = false; return v; };
+    u8 c = p.data[p.pos];
+    if c == 123 {
+        p.pos = p.pos + 1;
+        libAether::v0::vec::Vec<JVal> vals; vals.init();
+        libAether::v0::vec::Vec<libAether::v0::str::StrView> keys; keys.init();
+        jskip(p);
+        if p.pos < p.len && p.data[p.pos] == 125 { p.pos = p.pos + 1; v.kind = JKind::Obj; v.len = 0; return v; };
+        while p.ok {
+            jskip(p);
+            libAether::v0::str::StrView k = jstring(p);
+            if !p.ok { break; };
+            jskip(p);
+            if p.pos >= p.len || p.data[p.pos] != 58 { p.ok = false; break; };
+            p.pos = p.pos + 1;
+            JVal item = jvalue(p);
+            if !p.ok { break; };
+            vals.push(*p.arena, item); keys.push(*p.arena, k);
+            jskip(p);
+            if p.pos < p.len && p.data[p.pos] == 44 { p.pos = p.pos + 1; continue; };
+            if p.pos < p.len && p.data[p.pos] == 125 { p.pos = p.pos + 1; break; };
+            p.ok = false; break;
+        };
+        v.kind = JKind::Obj; v.items = vals.data; v.keys = keys.data; v.len = vals.len; return v;
+    };
+    if c == 91 {
+        p.pos = p.pos + 1;
+        libAether::v0::vec::Vec<JVal> vals; vals.init();
+        jskip(p);
+        if p.pos < p.len && p.data[p.pos] == 93 { p.pos = p.pos + 1; v.kind = JKind::Arr; v.len = 0; return v; };
+        while p.ok {
+            JVal item = jvalue(p);
+            if !p.ok { break; };
+            vals.push(*p.arena, item);
+            jskip(p);
+            if p.pos < p.len && p.data[p.pos] == 44 { p.pos = p.pos + 1; continue; };
+            if p.pos < p.len && p.data[p.pos] == 93 { p.pos = p.pos + 1; break; };
+            p.ok = false; break;
+        };
+        v.kind = JKind::Arr; v.items = vals.data; v.len = vals.len; return v;
+    };
+    if c == 34 { v.kind = JKind::Str; v.str = jstring(p); return v; };
+    if c == 116 && p.pos + 4 <= p.len { v.kind = JKind::Bool; v.b = true; p.pos = p.pos + 4; return v; };
+    if c == 102 && p.pos + 5 <= p.len { v.kind = JKind::Bool; v.b = false; p.pos = p.pos + 5; return v; };
+    if c == 110 && p.pos + 4 <= p.len { v.kind = JKind::Null; p.pos = p.pos + 4; return v; };
+    let neg = false;
+    if c == 45 { neg = true; p.pos = p.pos + 1; };
+    let start = p.pos;
+    let value = i64(0);
+    while p.pos < p.len {
+        u8 d = p.data[p.pos];
+        if d >= 48 && d <= 57 { value = value * 10 + i64(d - 48); p.pos = p.pos + 1; } else { break; };
+    };
+    if p.pos == start { p.ok = false; return v; };
+    while p.pos < p.len {
+        u8 d = p.data[p.pos];
+        if (d >= 48 && d <= 57) || d == 46 || d == 101 || d == 69 || d == 43 || d == 45 { p.pos = p.pos + 1; } else { break; };
+    };
+    v.kind = JKind::Num;
+    if neg { v.num = 0 - value; } else { v.num = value; };
+    return v;
+};
+pub JVal parse(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView text) {
+    JP p; p.data = (u8*)text.data; p.len = text.length; p.pos = 0; p.arena = &a; p.ok = true;
+    JVal v = jvalue(p);
+    if !p.ok { return jnull(); };
+    return v;
+};
+pub JVal jget(JVal obj, c8* key) {
+    if obj.kind != JKind::Obj { return jnull(); };
+    for (usize i = 0; i < obj.len; i = i + 1) { if text::sv_eq_cstr(obj.keys[i], key) { return obj.items[i]; }; };
+    return jnull();
+};
+pub JVal jat(JVal arr, usize i) {
+    if arr.kind != JKind::Arr || i >= arr.len { return jnull(); };
+    return arr.items[i];
+};
+pub i64 jint(JVal v, i64 fallback) {
+    if v.kind == JKind::Num { return v.num; };
+    return fallback;
+};
+pub libAether::v0::str::StrView jstr(JVal v) {
+    if v.kind == JKind::Str { return v.str; };
+    return libAether::v0::str::StrView { .data = "", .length = 0 };
+};
+};

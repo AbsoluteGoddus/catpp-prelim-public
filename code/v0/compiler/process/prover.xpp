@@ -39,13 +39,57 @@ struct PrFact {
     u64 bconst;
 };
 
-struct PrEnv {
+pub class Prover {
+    public:
     PrBind* binds;
     usize len;
     usize cap;
     PrFact* facts;
     usize flen;
     usize fcap;
+
+    public:
+    void init(PrCtx& c, usize bcap, usize facts_cap) {
+        using this;
+        binds = libAether::v0::alloc::arena_alloc_type<PrBind>(*c.a, bcap);
+    len = 0;
+    cap = bcap;
+    facts = libAether::v0::alloc::arena_alloc_type<PrFact>(*c.a, facts_cap);
+    flen = 0;
+    fcap = facts_cap;
+};
+
+    void bind(libAether::v0::str::StrView name, PrVal v) {
+        using this;
+        if binds == null { return; };
+    if len < cap {
+        binds[len] = PrBind { .name = name, .val = v };
+        len = len + 1;
+    };
+};
+
+    bool lookup(libAether::v0::str::StrView name, PrVal& out) {
+        using this;
+        if binds == null { return false; };
+    usize i = len;
+    while i > 0 {
+        i = i - 1;
+        if pr_sv_eq(binds[i].name, name) {
+            out = binds[i].val;
+            return true;
+        };
+    };
+    return false;
+};
+
+    void fact_add(PrFact f) {
+        using this;
+        if facts == null { return; };
+    if flen < fcap {
+        facts[flen] = f;
+        flen = flen + 1;
+    };
+};
 };
 
 struct PrCtx {
@@ -150,32 +194,32 @@ i32 pr_sv_cmp(libAether::v0::str::StrView a, libAether::v0::str::StrView b) {
 
 libAether::v0::str::StrView pr_key_var(PrCtx& c, u32 width, libAether::v0::str::StrView name) {
     text::TextBuf b;
-    text::tb_init(b);
-    text::tb_str(*c.a, b, "v");
-    text::tb_u32(*c.a, b, width);
-    text::tb_str(*c.a, b, ":");
-    text::tb_view_add(*c.a, b, name);
-    return text::tb_view(b);
+    b.init();
+    b.str(*c.a, "v");
+    b.add_u32(*c.a, width);
+    b.str(*c.a, ":");
+    b.view_add(*c.a, name);
+    return b.view();
 };
 
 bool pr_desc(PrCtx& c, PrVal v, libAether::v0::str::StrView& out) {
     if v.width == 0 {
         if !v.is_const { return false; };
         text::TextBuf b;
-        text::tb_init(b);
-        text::tb_str(*c.a, b, "u0:");
-        text::tb_u64(*c.a, b, v.cbits);
-        out = text::tb_view(b);
+        b.init();
+        b.str(*c.a, "u0:");
+        b.add_u64(*c.a, v.cbits);
+        out = b.view();
         return true;
     };
     if v.is_const {
         text::TextBuf b;
-        text::tb_init(b);
-        text::tb_str(*c.a, b, "c");
-        text::tb_u32(*c.a, b, v.width);
-        text::tb_putc(*c.a, b, ':');
-        text::tb_u64(*c.a, b, v.cbits);
-        out = text::tb_view(b);
+        b.init();
+        b.str(*c.a, "c");
+        b.add_u32(*c.a, v.width);
+        b.putc(*c.a, ':');
+        b.add_u64(*c.a, v.cbits);
+        out = b.view();
         return true;
     };
     if v.has_key { out = v.key; return true; };
@@ -193,15 +237,15 @@ libAether::v0::str::StrView pr_key_arith(PrCtx& c, c8* opname, PrVal lv, PrVal r
         db = t;
     };
     text::TextBuf b;
-    text::tb_init(b);
-    text::tb_str(*c.a, b, opname);
-    text::tb_u32(*c.a, b, width);
-    text::tb_putc(*c.a, b, '(');
-    text::tb_view_add(*c.a, b, da);
-    text::tb_putc(*c.a, b, ',');
-    text::tb_view_add(*c.a, b, db);
-    text::tb_putc(*c.a, b, ')');
-    return text::tb_view(b);
+    b.init();
+    b.str(*c.a, opname);
+    b.add_u32(*c.a, width);
+    b.putc(*c.a, '(');
+    b.view_add(*c.a, da);
+    b.putc(*c.a, ',');
+    b.view_add(*c.a, db);
+    b.putc(*c.a, ')');
+    return b.view();
 };
 
 bool pr_type_from_text(libAether::v0::str::StrView raw, u32& width, bool& sg, bool& is_bool) {
@@ -221,43 +265,9 @@ bool pr_type_from_text(libAether::v0::str::StrView raw, u32& width, bool& sg, bo
     return false;
 };
 
-void pr_env_init(PrCtx& c, PrEnv& env, usize bcap, usize fcap) {
-    env.binds = libAether::v0::alloc::arena_alloc_type<PrBind>(*c.a, bcap);
-    env.len = 0;
-    env.cap = bcap;
-    env.facts = libAether::v0::alloc::arena_alloc_type<PrFact>(*c.a, fcap);
-    env.flen = 0;
-    env.fcap = fcap;
-};
 
-void pr_bind(PrEnv& env, libAether::v0::str::StrView name, PrVal v) {
-    if env.binds == null { return; };
-    if env.len < env.cap {
-        env.binds[env.len] = PrBind { .name = name, .val = v };
-        env.len = env.len + 1;
-    };
-};
 
-bool pr_lookup(PrEnv& env, libAether::v0::str::StrView name, PrVal& out) {
-    if env.binds == null { return false; };
-    usize i = env.len;
-    while i > 0 {
-        i = i - 1;
-        if pr_sv_eq(env.binds[i].name, name) {
-            out = env.binds[i].val;
-            return true;
-        };
-    };
-    return false;
-};
 
-void pr_fact_add(PrEnv& env, PrFact f) {
-    if env.facts == null { return; };
-    if env.flen < env.fcap {
-        env.facts[env.flen] = f;
-        env.flen = env.flen + 1;
-    };
-};
 
 PrFact pr_fact_empty() {
     return PrFact { .has_ckey = false, .ckey = sv_lit(""), .has_bound = false, .bkey = sv_lit(""), .bwidth = 0, .bsigned = false, .bop = 0, .bconst = 0u64 };
@@ -317,20 +327,20 @@ PrVal pr_cast_val(PrCtx& c, PrVal v, u32 tw, bool ts, bool tb) {
         return pr_const(tw, ts, false, bits);
     };
     text::TextBuf kb;
-    text::tb_init(kb);
+    kb.init();
     if tw > v.width {
-        if v.is_signed { text::tb_str(*c.a, kb, "se"); }
-        else { text::tb_str(*c.a, kb, "ze"); };
-        text::tb_u32(*c.a, kb, tw);
+        if v.is_signed { kb.str(*c.a, "se"); }
+        else { kb.str(*c.a, "ze"); };
+        kb.add_u32(*c.a, tw);
     } else {
-        text::tb_str(*c.a, kb, "tr");
-        text::tb_u32(*c.a, kb, tw);
+        kb.str(*c.a, "tr");
+        kb.add_u32(*c.a, tw);
     };
-    text::tb_putc(*c.a, kb, '(');
-    text::tb_view_add(*c.a, kb, v.key);
-    text::tb_putc(*c.a, kb, ')');
+    kb.putc(*c.a, '(');
+    kb.view_add(*c.a, v.key);
+    kb.putc(*c.a, ')');
     PrVal r = pr_full(tw, ts, false);
-    r.key = text::tb_view(kb);
+    r.key = kb.view();
     r.has_key = true;
     if v.has_range {
         if tw > v.width && v.is_signed && ts {
@@ -411,7 +421,7 @@ bool pr_apply_fact_bound(PrVal& v, PrFact f) {
     return true;
 };
 
-PrVal pr_refine(PrCtx& c, PrEnv& env, PrVal v) {
+PrVal pr_refine(PrCtx& c, Prover& env, PrVal v) {
     if !v.ok || !v.has_key || !v.has_range || v.width == 0 { return v; };
     usize i = 0;
     while i < env.flen {
@@ -424,7 +434,7 @@ PrVal pr_refine(PrCtx& c, PrEnv& env, PrVal v) {
     return v;
 };
 
-i32 pr_cmp_truth(PrCtx& c, PrEnv& env, PrVal lv, PrVal rv, libAether::v0::str::StrView op, u64& out_ckey_valid, libAether::v0::str::StrView& out_ckey) {
+i32 pr_cmp_truth(PrCtx& c, Prover& env, PrVal lv, PrVal rv, libAether::v0::str::StrView op, u64& out_ckey_valid, libAether::v0::str::StrView& out_ckey) {
     out_ckey_valid = 0u64;
     out_ckey = sv_lit("");
     if !lv.ok || !rv.ok { return -1; };
@@ -460,16 +470,16 @@ i32 pr_cmp_truth(PrCtx& c, PrEnv& env, PrVal lv, PrVal rv, libAether::v0::str::S
                 if pr_sv_cmp(da, db) > 0 { libAether::v0::str::StrView t3 = da; da = db; db = t3; };
             };
             text::TextBuf kb;
-            text::tb_init(kb);
-            text::tb_str(*c.a, kb, "cmp");
-            text::tb_u32(*c.a, kb, lv.width);
-            if lv.is_signed { text::tb_str(*c.a, kb, "s"); } else { text::tb_str(*c.a, kb, "u"); };
-            text::tb_view_add(*c.a, kb, o);
-            text::tb_putc(*c.a, kb, ':');
-            text::tb_view_add(*c.a, kb, da);
-            text::tb_putc(*c.a, kb, ':');
-            text::tb_view_add(*c.a, kb, db);
-            libAether::v0::str::StrView ck = text::tb_view(kb);
+            kb.init();
+            kb.str(*c.a, "cmp");
+            kb.add_u32(*c.a, lv.width);
+            if lv.is_signed { kb.str(*c.a, "s"); } else { kb.str(*c.a, "u"); };
+            kb.view_add(*c.a, o);
+            kb.putc(*c.a, ':');
+            kb.view_add(*c.a, da);
+            kb.putc(*c.a, ':');
+            kb.view_add(*c.a, db);
+            libAether::v0::str::StrView ck = kb.view();
             out_ckey_valid = 1u64;
             out_ckey = ck;
             usize fi = 0;
@@ -526,9 +536,9 @@ i32 pr_cmp_truth(PrCtx& c, PrEnv& env, PrVal lv, PrVal rv, libAether::v0::str::S
     return -1;
 };
 
-i32 pr_eval_truth(PrCtx& c, PrEnv& env, u32 id, bool checked) {
+i32 pr_eval_truth(PrCtx& c, Prover& env, u32 id, bool checked) {
     if id == 0 { return -1; };
-    ast::AstNode* n = ast::ast_get(*c.u, id);
+    ast::AstNode* n = c.u->get(id);
     if n == null { return -1; };
     if n->kind == ast::NodeKind::BoolLit { if n->payload != 0u64 { return 1; } return 0; };
     if n->kind == ast::NodeKind::Unary {
@@ -546,7 +556,7 @@ i32 pr_eval_truth(PrCtx& c, PrEnv& env, u32 id, bool checked) {
         libAether::v0::str::StrView op = proc_trim(n->text);
         u32 l = n->first_child;
         if l == 0 { return -1; };
-        ast::AstNode* ln = ast::ast_get(*c.u, l);
+        ast::AstNode* ln = c.u->get(l);
         if ln == null { return -1; };
         u32 r = ln->next_sibling;
         if pr_sv_eq(op, sv_lit("&&")) {
@@ -578,10 +588,10 @@ i32 pr_eval_truth(PrCtx& c, PrEnv& env, u32 id, bool checked) {
     if v.is_const { if v.cbits != 0u64 { return 1; } return 0; };
     if v.has_key {
         text::TextBuf kb;
-        text::tb_init(kb);
-        text::tb_str(*c.a, kb, "t:");
-        text::tb_view_add(*c.a, kb, v.key);
-        libAether::v0::str::StrView tk = text::tb_view(kb);
+        kb.init();
+        kb.str(*c.a, "t:");
+        kb.view_add(*c.a, v.key);
+        libAether::v0::str::StrView tk = kb.view();
         usize fi = 0;
         while fi < env.flen {
             if env.facts[fi].has_ckey && pr_sv_eq(env.facts[fi].ckey, tk) { return 1; };
@@ -696,14 +706,14 @@ bool pr_range_arith(PrVal lv, PrVal rv, libAether::v0::str::StrView op, bool che
     return true;
 };
 
-PrVal pr_eval_expr(PrCtx& c, PrEnv& env, u32 id, bool checked) {
+PrVal pr_eval_expr(PrCtx& c, Prover& env, u32 id, bool checked) {
     if id == 0 { return pr_bad(); };
-    ast::AstNode* n = ast::ast_get(*c.u, id);
+    ast::AstNode* n = c.u->get(id);
     if n == null { return pr_bad(); };
     ast::NodeKind k = n->kind;
     if k == ast::NodeKind::Ident || k == ast::NodeKind::Path {
         PrVal v = pr_bad();
-        if !pr_lookup(env, n->text, v) { return pr_bad(); };
+        if !env.lookup(n->text, v) { return pr_bad(); };
         return pr_refine(c, env, v);
     };
     if k == ast::NodeKind::IntLit {
@@ -732,7 +742,7 @@ PrVal pr_eval_expr(PrCtx& c, PrEnv& env, u32 id, bool checked) {
         bool tb = false;
         let have_t = false;
         while ch != 0 {
-            ast::AstNode* cn = ast::ast_get(*c.u, ch);
+            ast::AstNode* cn = c.u->get(ch);
             if cn == null { break; };
             if cn->kind == ast::NodeKind::TypeRef || cn->kind == ast::NodeKind::Path {
                 if !have_t { have_t = pr_type_from_text(cn->text, tw, ts, tb); };
@@ -779,26 +789,26 @@ PrVal pr_eval_expr(PrCtx& c, PrEnv& env, u32 id, bool checked) {
                     r.lo = u64(nlo) & pr_mask(v.width);
                     r.hi = u64(nhi) & pr_mask(v.width);
                     text::TextBuf kb;
-                    text::tb_init(kb);
-                    text::tb_str(*c.a, kb, "neg");
-                    text::tb_u32(*c.a, kb, v.width);
-                    text::tb_putc(*c.a, kb, '(');
-                    text::tb_view_add(*c.a, kb, v.key);
-                    text::tb_putc(*c.a, kb, ')');
-                    if v.has_key { r.key = text::tb_view(kb); r.has_key = true; };
+                    kb.init();
+                    kb.str(*c.a, "neg");
+                    kb.add_u32(*c.a, v.width);
+                    kb.putc(*c.a, '(');
+                    kb.view_add(*c.a, v.key);
+                    kb.putc(*c.a, ')');
+                    if v.has_key { r.key = kb.view(); r.has_key = true; };
                     return pr_refine(c, env, r);
                 };
             };
             PrVal r = pr_full(v.width, v.is_signed, false);
             if v.has_key {
                 text::TextBuf kb;
-                text::tb_init(kb);
-                text::tb_str(*c.a, kb, "neg");
-                text::tb_u32(*c.a, kb, v.width);
-                text::tb_putc(*c.a, kb, '(');
-                text::tb_view_add(*c.a, kb, v.key);
-                text::tb_putc(*c.a, kb, ')');
-                r.key = text::tb_view(kb);
+                kb.init();
+                kb.str(*c.a, "neg");
+                kb.add_u32(*c.a, v.width);
+                kb.putc(*c.a, '(');
+                kb.view_add(*c.a, v.key);
+                kb.putc(*c.a, ')');
+                r.key = kb.view();
                 r.has_key = true;
             };
             return pr_refine(c, env, r);
@@ -809,7 +819,7 @@ PrVal pr_eval_expr(PrCtx& c, PrEnv& env, u32 id, bool checked) {
         libAether::v0::str::StrView op = proc_trim(n->text);
         u32 l = n->first_child;
         if l == 0 { return pr_bad(); };
-        ast::AstNode* ln = ast::ast_get(*c.u, l);
+        ast::AstNode* ln = c.u->get(l);
         if ln == null { return pr_bad(); };
         u32 r = ln->next_sibling;
         if pr_sv_eq(op, sv_lit("&&")) || pr_sv_eq(op, sv_lit("||")) || pr_sv_eq(op, sv_lit("==")) || pr_sv_eq(op, sv_lit("!=")) || pr_sv_eq(op, sv_lit("<")) || pr_sv_eq(op, sv_lit("<=")) || pr_sv_eq(op, sv_lit(">")) || pr_sv_eq(op, sv_lit(">=")) {
@@ -865,13 +875,13 @@ PrVal pr_eval_expr(PrCtx& c, PrEnv& env, u32 id, bool checked) {
     };
     if k == ast::NodeKind::Call {
         u32 callee = n->first_child;
-        ast::AstNode* cal = ast::ast_get(*c.u, callee);
+        ast::AstNode* cal = c.u->get(callee);
         if cal != null && (cal->kind == ast::NodeKind::Ident || cal->kind == ast::NodeKind::Path) {
             u32 tw = 0; bool ts = false; bool tb = false;
             if pr_type_from_text(cal->text, tw, ts, tb) {
                 u32 arg = cal->next_sibling;
                 while arg != 0 {
-                    ast::AstNode* an = ast::ast_get(*c.u, arg);
+                    ast::AstNode* an = c.u->get(arg);
                     if an == null { break; };
                     if an->kind != ast::NodeKind::TypeArg {
                         PrVal v = pr_eval_expr(c, env, arg, checked);
@@ -890,7 +900,7 @@ PrVal pr_eval_expr(PrCtx& c, PrEnv& env, u32 id, bool checked) {
 void pr_cond_node(PrCtx& c, u32 id, u32& out_id, bool& out_ok) {
     out_id = id;
     out_ok = false;
-    ast::AstNode* n = ast::ast_get(*c.u, id);
+    ast::AstNode* n = c.u->get(id);
     if n == null { return; };
     ast::NodeKind k = n->kind;
     if k == ast::NodeKind::Let { return; };
@@ -907,7 +917,7 @@ bool pr_in_safe(ast::AstUnit* u, u32 id) {
     u32 cur = id;
     u32 guard = 0;
     while cur != 0 && guard < 64 {
-        ast::AstNode* n = ast::ast_get(*u, cur);
+        ast::AstNode* n = u->get(cur);
         if n == null { break; };
         if n->flags.is_safe { return true; };
         if n->kind == ast::NodeKind::Contract { return true; };
@@ -918,30 +928,30 @@ bool pr_in_safe(ast::AstUnit* u, u32 id) {
 };
 
 void pr_print_expr_d(PrCtx& c, u32 id, text::TextBuf& b, u32 depth) {
-    if depth > 10 || id == 0 { text::tb_str(*c.a, b, "..."); return; };
-    ast::AstNode* n = ast::ast_get(*c.u, id);
+    if depth > 10 || id == 0 { b.str(*c.a, "..."); return; };
+    ast::AstNode* n = c.u->get(id);
     if n == null { return; };
     ast::NodeKind k = n->kind;
-    if k == ast::NodeKind::Ident || k == ast::NodeKind::Path { text::tb_view_add(*c.a, b, n->text); return; };
+    if k == ast::NodeKind::Ident || k == ast::NodeKind::Path { b.view_add(*c.a, n->text); return; };
     if k == ast::NodeKind::IntLit {
-        text::tb_u64(*c.a, b, n->payload);
-        if n->text2.length > 0 { text::tb_view_add(*c.a, b, n->text2); };
+        b.add_u64(*c.a, n->payload);
+        if n->text2.length > 0 { b.view_add(*c.a, n->text2); };
         return;
     };
-    if k == ast::NodeKind::BoolLit { if n->payload != 0u64 { text::tb_str(*c.a, b, "true"); } else { text::tb_str(*c.a, b, "false"); }; return; };
+    if k == ast::NodeKind::BoolLit { if n->payload != 0u64 { b.str(*c.a, "true"); } else { b.str(*c.a, "false"); }; return; };
     if k == ast::NodeKind::Binary {
-        text::tb_putc(*c.a, b, '(');
+        b.putc(*c.a, '(');
         pr_print_expr_d(c, n->first_child, b, depth + 1);
-        text::tb_putc(*c.a, b, ' ');
-        text::tb_view_add(*c.a, b, n->text);
-        text::tb_putc(*c.a, b, ' ');
-        ast::AstNode* ln = ast::ast_get(*c.u, n->first_child);
+        b.putc(*c.a, ' ');
+        b.view_add(*c.a, n->text);
+        b.putc(*c.a, ' ');
+        ast::AstNode* ln = c.u->get(n->first_child);
         if ln != null { pr_print_expr_d(c, ln->next_sibling, b, depth + 1); };
-        text::tb_putc(*c.a, b, ')');
+        b.putc(*c.a, ')');
         return;
     };
     if k == ast::NodeKind::Unary {
-        text::tb_view_add(*c.a, b, n->text);
+        b.view_add(*c.a, n->text);
         pr_print_expr_d(c, n->first_child, b, depth + 1);
         return;
     };
@@ -949,62 +959,62 @@ void pr_print_expr_d(PrCtx& c, u32 id, text::TextBuf& b, u32 depth) {
         u32 ch = n->first_child;
         u32 eid = 0;
         while ch != 0 {
-            ast::AstNode* cn = ast::ast_get(*c.u, ch);
+            ast::AstNode* cn = c.u->get(ch);
             if cn == null { break; };
-            if cn->kind == ast::NodeKind::TypeRef { text::tb_view_add(*c.a, b, cn->text); }
+            if cn->kind == ast::NodeKind::TypeRef { b.view_add(*c.a, cn->text); }
             else if eid == 0 { eid = ch; };
             ch = cn->next_sibling;
         };
-        text::tb_putc(*c.a, b, '(');
+        b.putc(*c.a, '(');
         pr_print_expr_d(c, eid, b, depth + 1);
-        text::tb_putc(*c.a, b, ')');
+        b.putc(*c.a, ')');
         return;
     };
     if k == ast::NodeKind::Call {
         u32 ch = n->first_child;
         pr_print_expr_d(c, ch, b, depth + 1);
-        text::tb_putc(*c.a, b, '(');
-        ast::AstNode* cn0 = ast::ast_get(*c.u, ch);
+        b.putc(*c.a, '(');
+        ast::AstNode* cn0 = c.u->get(ch);
         if cn0 != null {
             u32 a2 = cn0->next_sibling;
             let first = true;
             while a2 != 0 {
-                ast::AstNode* an = ast::ast_get(*c.u, a2);
+                ast::AstNode* an = c.u->get(a2);
                 if an == null { break; };
                 if an->kind == ast::NodeKind::TypeArg { a2 = an->next_sibling; continue; };
-                if !first { text::tb_str(*c.a, b, ", "); };
+                if !first { b.str(*c.a, ", "); };
                 first = false;
                 pr_print_expr_d(c, a2, b, depth + 1);
                 a2 = an->next_sibling;
             };
         };
-        text::tb_putc(*c.a, b, ')');
+        b.putc(*c.a, ')');
         return;
     };
-    text::tb_str(*c.a, b, "?");
+    b.str(*c.a, "?");
 };
 
 libAether::v0::str::StrView pr_expr_text(PrCtx& c, u32 id) {
-    ast::AstNode* n = ast::ast_get(*c.u, id);
-    if n != null && c.sm != null && source::sm_has_file(*c.sm, n->span.file) && n->span.end > n->span.start && u32(n->span.end - n->span.start) < 120u32 {
-        libAether::v0::str::StrView t = source::sm_span_text(*c.sm, n->span);
+    ast::AstNode* n = c.u->get(id);
+    if n != null && c.sm != null && c.sm->has_file(n->span.file) && n->span.end > n->span.start && u32(n->span.end - n->span.start) < 120u32 {
+        libAether::v0::str::StrView t = c.sm->span_text(n->span);
         if t.length > 0 { return t; };
     };
     text::TextBuf b;
-    text::tb_init(b);
+    b.init();
     pr_print_expr_d(c, id, b, 0);
-    return text::tb_view(b);
+    return b.view();
 };
 
-void pr_add_fact(PrCtx& c, PrEnv& env, u32 cond_id, bool checked) {
+void pr_add_fact(PrCtx& c, Prover& env, u32 cond_id, bool checked) {
     if cond_id == 0 { return; };
-    ast::AstNode* n = ast::ast_get(*c.u, cond_id);
+    ast::AstNode* n = c.u->get(cond_id);
     if n == null { return; };
     if n->kind == ast::NodeKind::Binary {
         libAether::v0::str::StrView op = proc_trim(n->text);
         u32 l = n->first_child;
         if l == 0 { return; };
-        ast::AstNode* ln = ast::ast_get(*c.u, l);
+        ast::AstNode* ln = c.u->get(l);
         if ln == null { return; };
         u32 r = ln->next_sibling;
         if pr_sv_eq(op, sv_lit("&&")) {
@@ -1023,7 +1033,7 @@ void pr_add_fact(PrCtx& c, PrEnv& env, u32 cond_id, bool checked) {
                 PrFact f = pr_fact_empty();
                 f.has_ckey = true;
                 f.ckey = ck;
-                pr_fact_add(env, f);
+                env.fact_add(f);
             };
             // Derive a bound when one side is a key and the other a constant.
             PrVal kv = lv;
@@ -1045,7 +1055,7 @@ void pr_add_fact(PrCtx& c, PrEnv& env, u32 cond_id, bool checked) {
                     f2.bsigned = kv.is_signed;
                     f2.bop = code;
                     f2.bconst = cv.cbits & pr_mask(kv.width);
-                    pr_fact_add(env, f2);
+                    env.fact_add(f2);
                 };
             };
             return;
@@ -1054,13 +1064,13 @@ void pr_add_fact(PrCtx& c, PrEnv& env, u32 cond_id, bool checked) {
     PrVal v = pr_eval_expr(c, env, cond_id, checked);
     if v.ok && v.has_key {
         text::TextBuf kb;
-        text::tb_init(kb);
-        text::tb_str(*c.a, kb, "t:");
-        text::tb_view_add(*c.a, kb, v.key);
+        kb.init();
+        kb.str(*c.a, "t:");
+        kb.view_add(*c.a, v.key);
         PrFact f = pr_fact_empty();
         f.has_ckey = true;
-        f.ckey = text::tb_view(kb);
-        pr_fact_add(env, f);
+        f.ckey = kb.view();
+        env.fact_add(f);
     };
 };
 
@@ -1076,44 +1086,44 @@ bool pr_lax_reason_empty(libAether::v0::str::StrView raw) {
 void pr_warn_unproven(PrCtx& c, diag::DiagList& diags, libAether::v0::str::StrView fn, libAether::v0::str::StrView cid, bool is_end, u32 cond_id) {
     libAether::v0::str::StrView et = pr_expr_text(c, cond_id);
     text::TextBuf mb;
-    text::tb_init(mb);
-    text::tb_str(*c.a, mb, "clause ");
-    text::tb_view_add(*c.a, mb, cid);
-    if is_end { text::tb_str(*c.a, mb, " (end) in function `"); }
-    else { text::tb_str(*c.a, mb, " (start) in function `"); };
-    text::tb_view_add(*c.a, mb, fn);
-    text::tb_str(*c.a, mb, "` is not proven: `");
-    text::tb_view_add(*c.a, mb, et);
-    text::tb_str(*c.a, mb, "`; runtime check kept");
+    mb.init();
+    mb.str(*c.a, "clause ");
+    mb.view_add(*c.a, cid);
+    if is_end { mb.str(*c.a, " (end) in function `"); }
+    else { mb.str(*c.a, " (start) in function `"); };
+    mb.view_add(*c.a, fn);
+    mb.str(*c.a, "` is not proven: `");
+    mb.view_add(*c.a, et);
+    mb.str(*c.a, "`; runtime check kept");
     source::Span sp = source::span_make(0, 0, 0);
-    ast::AstNode* n = ast::ast_get(*c.u, cond_id);
+    ast::AstNode* n = c.u->get(cond_id);
     if n != null { sp = n->span; };
-    diag::diag_warn(diags, *c.a, 9004, sp, text::tb_view(mb), sv_lit("add facts the prover can use, simplify the condition, or use `lax proof(\"reason\")` for a fact the prover cannot derive"));
+    diags.warn(*c.a, 9004, sp, mb.view(), sv_lit("add facts the prover can use, simplify the condition, or use `lax proof(\"reason\")` for a fact the prover cannot derive"));
 };
 
 void pr_warn_redundant(PrCtx& c, diag::DiagList& diags, libAether::v0::str::StrView fn, libAether::v0::str::StrView cid, bool is_end, u32 cond_id) {
     text::TextBuf mb;
-    text::tb_init(mb);
-    text::tb_str(*c.a, mb, "clause ");
-    text::tb_view_add(*c.a, mb, cid);
-    if is_end { text::tb_str(*c.a, mb, " (end) in function `"); }
-    else { text::tb_str(*c.a, mb, " (start) in function `"); };
-    text::tb_view_add(*c.a, mb, fn);
-    text::tb_str(*c.a, mb, "` could be proven; lax proof is redundant");
+    mb.init();
+    mb.str(*c.a, "clause ");
+    mb.view_add(*c.a, cid);
+    if is_end { mb.str(*c.a, " (end) in function `"); }
+    else { mb.str(*c.a, " (start) in function `"); };
+    mb.view_add(*c.a, fn);
+    mb.str(*c.a, "` could be proven; lax proof is redundant");
     source::Span sp = source::span_make(0, 0, 0);
-    ast::AstNode* n = ast::ast_get(*c.u, cond_id);
+    ast::AstNode* n = c.u->get(cond_id);
     if n != null { sp = n->span; };
-    diag::diag_warn(diags, *c.a, 9006, sp, text::tb_view(mb), sv_lit("remove the `lax proof` wrapper or move the clause outside it"));
+    diags.warn(*c.a, 9006, sp, mb.view(), sv_lit("remove the `lax proof` wrapper or move the clause outside it"));
 };
 
-void pr_process_clause_block(PrCtx& c, PrEnv& env, diag::DiagList& diags, libAether::v0::str::StrView fn, u32 contract_id, u32 block_id, bool is_end, bool lax, bool skip_proof) {
-    ast::AstNode* cn = ast::ast_get(*c.u, contract_id);
+void pr_process_clause_block(PrCtx& c, Prover& env, diag::DiagList& diags, libAether::v0::str::StrView fn, u32 contract_id, u32 block_id, bool is_end, bool lax, bool skip_proof) {
+    ast::AstNode* cn = c.u->get(contract_id);
     if cn == null { return; };
-    ast::AstNode* bn = ast::ast_get(*c.u, block_id);
+    ast::AstNode* bn = c.u->get(block_id);
     if bn == null { return; };
     u32 ch = bn->first_child;
     while ch != 0 {
-        ast::AstNode* st = ast::ast_get(*c.u, ch);
+        ast::AstNode* st = c.u->get(ch);
         if st == null { break; };
         u32 nx = st->next_sibling;
         if st->kind == ast::NodeKind::Let {
@@ -1126,7 +1136,7 @@ void pr_process_clause_block(PrCtx& c, PrEnv& env, diag::DiagList& diags, libAet
                 else { v = pr_full(tw, ts, tb); v.key = pr_key_var(c, tw, st->text); v.has_key = true; };
             };
             if !v.ok { v = pr_bad(); };
-            pr_bind(env, st->text, v);
+            env.bind(st->text, v);
         } else {
             let cid = u32(0);
             let cok = false;
@@ -1137,7 +1147,7 @@ void pr_process_clause_block(PrCtx& c, PrEnv& env, diag::DiagList& diags, libAet
                     if lax {
                         if t == 1 { pr_warn_redundant(c, diags, fn, cn->text, is_end, cid); };
                     } else {
-                        ast::AstNode* bound = ast::ast_get(*c.u, cid);
+                        ast::AstNode* bound = c.u->get(cid);
                         if t == 1 {
                             if bound != null { bound->flags.contract_proven = true; };
                         } else {
@@ -1153,12 +1163,12 @@ void pr_process_clause_block(PrCtx& c, PrEnv& env, diag::DiagList& diags, libAet
 };
 
 void pr_prove_function(PrCtx& c, u32 fn_id, diag::DiagList& diags) {
-    ast::AstNode* fn = ast::ast_get(*c.u, fn_id);
+    ast::AstNode* fn = c.u->get(fn_id);
     if fn == null { return; };
     u32 body = 0;
     u32 ch = fn->first_child;
     while ch != 0 {
-        ast::AstNode* cn = ast::ast_get(*c.u, ch);
+        ast::AstNode* cn = c.u->get(ch);
         if cn == null { break; };
         if cn->kind == ast::NodeKind::Block && body == 0 { body = ch; };
         ch = cn->next_sibling;
@@ -1167,11 +1177,11 @@ void pr_prove_function(PrCtx& c, u32 fn_id, diag::DiagList& diags) {
     PrClause* cls = libAether::v0::alloc::arena_alloc_type<PrClause>(*c.a, 64);
     if cls == null { return; };
     usize ncls = 0;
-    ast::AstNode* bb = ast::ast_get(*c.u, body);
+    ast::AstNode* bb = c.u->get(body);
     if bb == null { return; };
     ch = bb->first_child;
     while ch != 0 {
-        ast::AstNode* cn = ast::ast_get(*c.u, ch);
+        ast::AstNode* cn = c.u->get(ch);
         if cn == null { break; };
         if cn->kind == ast::NodeKind::Contract && ncls < 64 {
             cls[ncls] = PrClause { .id = ch, .lax = false };
@@ -1180,7 +1190,7 @@ void pr_prove_function(PrCtx& c, u32 fn_id, diag::DiagList& diags) {
             let has_contract = false;
             u32 pc = cn->first_child;
             while pc != 0 {
-                ast::AstNode* pcn = ast::ast_get(*c.u, pc);
+                ast::AstNode* pcn = c.u->get(pc);
                 if pcn == null { break; };
                 if pcn->kind == ast::NodeKind::Contract {
                     has_contract = true;
@@ -1205,13 +1215,13 @@ void pr_prove_function(PrCtx& c, u32 fn_id, diag::DiagList& diags) {
                     // runtime-checked and stays recorded on the AST.
                 } else {
                     text::TextBuf mb;
-                    text::tb_init(mb);
-                    text::tb_str(*c.a, mb, "lax proof in function `");
-                    text::tb_view_add(*c.a, mb, fn->text);
-                    text::tb_str(*c.a, mb, "` trusts its clauses without a proof: " ); 
-                    text::tb_view_add(*c.a, mb, reason);
-                    text::tb_str(*c.a, mb, "; clauses stay checked at runtime in release builds");
-                    diag::diag_warn(diags, *c.a, 9005, cn->span, text::tb_view(mb), sv_lit("prove the fact instead; this use is listed in the build report"));
+                    mb.init();
+                    mb.str(*c.a, "lax proof in function `");
+                    mb.view_add(*c.a, fn->text);
+                    mb.str(*c.a, "` trusts its clauses without a proof: "); 
+                    mb.view_add(*c.a, reason);
+                    mb.str(*c.a, "; clauses stay checked at runtime in release builds");
+                    diags.warn(*c.a, 9005, cn->span, mb.view(), sv_lit("prove the fact instead; this use is listed in the build report"));
                 };
             };
         };
@@ -1219,12 +1229,12 @@ void pr_prove_function(PrCtx& c, u32 fn_id, diag::DiagList& diags) {
     };
     if ncls == 0 { return; }
     // Entry environment: parameters and their full ranges.
-    PrEnv env;
-    pr_env_init(c, env, 256, 256);
+    Prover env;
+    env.init(c, 256, 256);
     if env.binds == null || env.facts == null { return; };
     u32 pch = fn->first_child;
     while pch != 0 {
-        ast::AstNode* pn = ast::ast_get(*c.u, pch);
+        ast::AstNode* pn = c.u->get(pch);
         if pn == null { break; };
         if pn->kind == ast::NodeKind::Param && pn->text.length > 0 {
             u32 w = 0; bool sg = false; bool bo = false;
@@ -1232,9 +1242,9 @@ void pr_prove_function(PrCtx& c, u32 fn_id, diag::DiagList& diags) {
                 PrVal pv = pr_full(w, sg, bo);
                 pv.key = pr_key_var(c, w, pn->text);
                 pv.has_key = true;
-                pr_bind(env, pn->text, pv);
+                env.bind(pn->text, pv);
             } else {
-                pr_bind(env, pn->text, pr_bad());
+                env.bind(pn->text, pr_bad());
             };
         };
         pch = pn->next_sibling;
@@ -1243,11 +1253,11 @@ void pr_prove_function(PrCtx& c, u32 fn_id, diag::DiagList& diags) {
     usize ci = 0;
     while ci < ncls {
         PrClause cl = cls[ci];
-        ast::AstNode* cn = ast::ast_get(*c.u, cl.id);
+        ast::AstNode* cn = c.u->get(cl.id);
         if cn != null {
             u32 b = cn->first_child;
             while b != 0 {
-                ast::AstNode* bn = ast::ast_get(*c.u, b);
+                ast::AstNode* bn = c.u->get(b);
                 if bn == null { break; };
                 if bn->kind == ast::NodeKind::Block && pr_sv_eq(bn->text, sv_lit("start")) {
                     pr_process_clause_block(c, env, diags, fn->text, cl.id, b, false, cl.lax, cn->flags.contract_checked);
@@ -1264,7 +1274,7 @@ void pr_prove_function(PrCtx& c, u32 fn_id, diag::DiagList& diags) {
     let multi_ret = false;
     ch = bb->first_child;
     while ch != 0 {
-        ast::AstNode* st = ast::ast_get(*c.u, ch);
+        ast::AstNode* st = c.u->get(ch);
         if st == null { break; };
         u32 nx = st->next_sibling;
         if st->kind == ast::NodeKind::Contract {
@@ -1275,7 +1285,7 @@ void pr_prove_function(PrCtx& c, u32 fn_id, diag::DiagList& diags) {
             let only_contracts = true;
             u32 pc = st->first_child;
             while pc != 0 {
-                ast::AstNode* pcn = ast::ast_get(*c.u, pc);
+                ast::AstNode* pcn = c.u->get(pc);
                 if pcn == null { break; };
                 if pcn->kind != ast::NodeKind::Contract { only_contracts = false; break; };
                 pc = pcn->next_sibling;
@@ -1292,7 +1302,7 @@ void pr_prove_function(PrCtx& c, u32 fn_id, diag::DiagList& diags) {
                 if v.ok { v = pr_cast_val(c, v, tw, ts, tb); }
                 else { if tw != 0 { v = pr_full(tw, ts, tb); v.key = pr_key_var(c, tw, st->text); v.has_key = true; } };
             };
-            pr_bind(env, st->text, v);
+            env.bind(st->text, v);
         } else if st->kind == ast::NodeKind::Return {
             if have_ret { multi_ret = true; break; };
             have_ret = true;
@@ -1325,7 +1335,7 @@ void pr_prove_function(PrCtx& c, u32 fn_id, diag::DiagList& diags) {
             libAether::v0::str::StrView rname = sv_lit("#res");
             rv.key = pr_key_var(c, rtw, rname);
             rv.has_key = true;
-            pr_bind(env, rname, rv);
+            env.bind(rname, rv);
         };
     } else {
         if have_ret_type && rtw > 0 {
@@ -1342,18 +1352,18 @@ void pr_prove_function(PrCtx& c, u32 fn_id, diag::DiagList& diags) {
                 rv.has_key = true;
             };
             libAether::v0::str::StrView rname3 = sv_lit("#res");
-            pr_bind(env, rname3, rv);
+            env.bind(rname3, rv);
         };
     };
     // End blocks, in source order.
     ci = 0;
     while ci < ncls {
         PrClause cl = cls[ci];
-        ast::AstNode* cn = ast::ast_get(*c.u, cl.id);
+        ast::AstNode* cn = c.u->get(cl.id);
         if cn != null {
             u32 b = cn->first_child;
             while b != 0 {
-                ast::AstNode* bn = ast::ast_get(*c.u, b);
+                ast::AstNode* bn = c.u->get(b);
                 if bn == null { break; };
                 if bn->kind == ast::NodeKind::Block && pr_sv_eq(bn->text, sv_lit("end")) {
                     pr_process_clause_block(c, env, diags, fn->text, cl.id, b, true, cl.lax, cn->flags.contract_checked);
@@ -1379,23 +1389,27 @@ pub void prove_contracts(ast::AstUnit* units, usize count, source::SourceManager
         c.sm = &sm;
         usize nid = 1;
         while nid <= usize(units[ui].len) {
-            ast::AstNode* n = ast::ast_get(units[ui], u32(nid));
+            ast::AstUnit* _t1392 = &units[ui];
+            ast::AstNode* n = _t1392->get(u32(nid));
             if n != null && n->kind == ast::NodeKind::Function {
                 let has_clause = false;
                 u32 fch = n->first_child;
                 while fch != 0 {
-                    ast::AstNode* fcn = ast::ast_get(units[ui], fch);
+                    ast::AstUnit* _t1397 = &units[ui];
+                    ast::AstNode* fcn = _t1397->get(fch);
                     if fcn == null { break; };
                     if fcn->kind == ast::NodeKind::Block && !has_clause {
                         u32 bch = fcn->first_child;
                         while bch != 0 {
-                            ast::AstNode* bcn = ast::ast_get(units[ui], bch);
+                            ast::AstUnit* _t1402 = &units[ui];
+                            ast::AstNode* bcn = _t1402->get(bch);
                             if bcn == null { break; };
                             if bcn->kind == ast::NodeKind::Contract { has_clause = true; break; };
                             if bcn->kind == ast::NodeKind::Block && bcn->flags.is_proof {
                                 u32 pc = bcn->first_child;
                                 while pc != 0 {
-                                    ast::AstNode* pcn = ast::ast_get(units[ui], pc);
+                                    ast::AstUnit* _t1408 = &units[ui];
+                                    ast::AstNode* pcn = _t1408->get(pc);
                                     if pcn == null { break; };
                                     if pcn->kind == ast::NodeKind::Contract { has_clause = true; break; };
                                     pc = pcn->next_sibling;

@@ -6,7 +6,7 @@
 set -e
 cd "$(dirname "$0")"
 
-STORE="${CATPP_BINARIES:-$(pwd)}"
+STORE="${CATPP_BINARIES:-$(cd .. && pwd)/catpp_binaries}"
 
 FULL=0
 for arg in "$@"; do
@@ -89,10 +89,15 @@ run_split_build() {
     local tool="$1"
     local src="$2"
     local exe="$3"
+    local extra="${4:-}"
     local ef="build/.catpp_build.err"
     local rc line cms gms lms
     set +e
-    CATPP_BUILD_TIMING=1 "$tool" "$src" -g AetherC --build -o "$exe" 2>"$ef"
+    if [ -n "$extra" ]; then
+        CATPP_BUILD_TIMING=1 "$tool" "$src" -g AetherC --build --opt -o "$exe" 2>"$ef"
+    else
+        CATPP_BUILD_TIMING=1 "$tool" "$src" -g AetherC --build -o "$exe" 2>"$ef"
+    fi
     rc=$?
     set -e
     if [ "$rc" -ne 0 ]; then
@@ -113,7 +118,7 @@ run_split_build() {
 
 if [ "$NEED_CATPP" = "1" ]; then
     cp -f build/catpp.exe build/catpp_tool.exe
-    run_split_build ./build/catpp_tool.exe code/v0/main.xpp build/catpp.exe
+    run_split_build ./build/catpp_tool.exe code/v0/main.xpp build/catpp.exe --opt
     rm -f build/catpp_tool.exe
     NEED_TESTER=1
 fi

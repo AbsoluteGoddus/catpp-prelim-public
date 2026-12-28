@@ -1,0 +1,211 @@
+// Line-delimited JSON-RPC server on stdin/stdout (one JSON object per line).
+pub module rpc {
+    workspace::JsonWriter jw;
+    @static_root: true;
+
+pub struct Server {
+        public:
+    libAether::v0::alloc::Arena* arena;
+    model::Index* idx;
+    libAether::v0::str::StrView cache_path;
+    libAether::v0::str::StrView root;
+};
+
+void write_id(libAether::v0::alloc::Arena& a, text::TextBuf& b, json::JVal id) {
+    if id.kind == json::JKind::Num { util::jw.num(a, b, id.num); return; };
+    if id.kind == json::JKind::Str { util::jw.sv(a, b, id.str); return; };
+    util::jw.str(a, b, "null");
+};
+
+void send_result(libAether::v0::alloc::Arena& a, json::JVal id, libAether::v0::str::StrView result) {
+    text::TextBuf b;
+    b.init();
+    b.str(a, "{\"jsonrpc\":\"2.0\",\"id\":");
+    write_id(a, b, id);
+    b.str(a, ",\"result\":");
+    b.view_add(a, result);
+    b.str(a, "}\n");
+    util::write_stdout(util::dup_sv(a, b.view()));
+};
+
+void send_error(libAether::v0::alloc::Arena& a, json::JVal id, i64 code, libAether::v0::str::StrView msg) {
+    text::TextBuf b;
+    b.init();
+    b.str(a, "{\"jsonrpc\":\"2.0\",\"id\":");
+    write_id(a, b, id);
+    b.str(a, ",\"error\":{\"code\":");
+    util::jw.num(a, b, code);
+    b.str(a, ",\"message\":");
+    util::jw.sv(a, b, msg);
+    b.str(a, "}}\n");
+    util::write_stdout(util::dup_sv(a, b.view()));
+};
+
+libAether::v0::str::StrView p_str(json::JVal params, c8* key) {
+    if params.kind != json::JKind::Obj { return util::esv(); };
+    json::JVal v = json::jget(params, key);
+    if v.kind != json::JKind::Str { return util::esv(); };
+    return v.str;
+};
+
+i64 p_int(json::JVal params, c8* key, i64 fb) {
+    if params.kind != json::JKind::Obj { return fb; };
+    return json::jint(json::jget(params, key), fb);
+};
+
+// Converts 0-based line/character in a file to a byte offset. Returns doc id or -1.
+pub i64 pos_offset(model::Index& idx, libAether::v0::str::StrView file, i64 line, i64 ch, u32& off) {
+    let di = indexer::find_doc(idx, file);
+    if di < 0 { return -1; };
+    let l = line;
+    let c = ch;
+    if l < 0 { l = 0; };
+    if c < 0 { c = 0; };
+    model::DocIndex& d = idx.docs[usize(di)];
+    off = util::offset_at(d.lm, d.text, u32(l), u32(c));
+    return di;
+};
+
+// Applies an in-memory document change (didOpen / didChange / didChangeText).
+pub bool apply_text_change(libAether::v0::alloc::Arena& a, model::Index& idx, libAether::v0::str::StrView file, libAether::v0::str::StrView text, libAether::v0::str::StrView cache_path) {
+    let di = indexer::find_doc(idx, file);
+    if di < 0 { return false; };
+    model::DocIndex& old = idx.docs[usize(di)];
+    libAether::v0::str::StrView path = util::dup_sv(a, old.path);
+    model::DocIndex nd = indexer::parse_doc(a, path, util::dup_sv(a, text));
+    nd.hash_hex = util::hash_hex(a, util::hash_bytes(text));
+    idx.docs[usize(di)] = nd;
+    model::table_build(a, idx);
+    model::build_refs(a, idx);
+    if cache_path.length > 0 { indexer::save_cache(a, cache_path, idx); };
+    return true;
+};
+
+pub void run(libAether::v0::alloc::Arena& a, model::Index& idx, libAether::v0::str::StrView root, libAether::v0::str::StrView cache_path) {
+    util::analysis_binary_stdio();
+    let buf = libAether::v0::alloc::arena_alloc_bytes(a, 1048576, 1);
+    if buf == null { return; };
+    let cbuf = (c8*)buf;
+    Server srv = Server { .arena = &a, .idx = &idx, .cache_path = cache_path, .root = root };
+    let running = true;
+    while running {
+        i64 n = util::analysis_read_stdin_line(cbuf, u64(1048576));
+        if n < 0 { break; };
+        if n == 0 { continue; };
+        libAether::v0::str::StrView line = libAether::v0::str::StrView { .data = cbuf, .length = usize(n) };
+        json::JVal req;
+        if !json::parse_ok(a, line, req) {
+            send_error(a, json::jnull(), -32700, util::csv("parse error"));
+            continue;
+        };
+        if req.kind != json::JKind::Obj { continue; };
+        json::JVal id = json::jget(req, "id");
+        let has_id = id.kind != json::JKind::Null;
+        libAether::v0::str::StrView method = p_str(req, "method");
+        if method.length == 0 { method = json::jstr(json::jget(req, "method")); };
+        json::JVal params = json::jget(req, "params");
+
+        if util::seqc(method, "exit") { running = false; continue; };
+        if util::seqc(method, "shutdown") {
+            if has_id { send_result(a, id, util::csv("null")); };
+            continue;
+        };
+        if util::seqc(method, "initialize") {
+            if has_id {
+                send_result(a, id, util::csv("{\"serverInfo\":{\"name\":\"xpp-analysis\",\"version\":\"0.1.0\"},\"capabilities\":{\"declaration\":true,\"references\":true,\"documentSymbols\":true,\"workspaceSymbols\":true,\"callers\":true,\"callees\":true,\"members\":true,\"includers\":true,\"format\":true}}"));
+            };
+            continue;
+        };
+        if util::seqc(method, "initialized") { continue; };
+        if !has_id { continue; };
+
+        if util::seqc(method, "format") {
+            libAether::v0::str::StrView text = p_str(params, "text");
+            libAether::v0::str::StrView path = p_str(params, "path");
+            if path.length == 0 { path = util::csv("<memory>"); };
+            libAether::v0::str::StrView fmt = formatter::format_text(a, text, path);
+            let changed = !util::sv_eq(fmt, text);
+            text::TextBuf b;
+            b.init();
+            util::jw.str(a, b, "{\"text\":");
+            util::jw.sv(a, b, fmt);
+            util::jw.str(a, b, ",\"changed\":");
+            util::jw.bool_(a, b, changed);
+            util::jw.str(a, b, "}");
+            send_result(a, id, util::dup_sv(a, b.view()));
+            continue;
+        };
+        if util::seqc(method, "index") || util::seqc(method, "reindex") {
+            indexer::BuildStats st;
+            let force = util::seqc(method, "reindex");
+            indexer::build_index(a, idx, cache_path, force, st);
+            send_result(a, id, cli::stats_json(a, idx, st));
+            continue;
+        };
+        if util::seqc(method, "didOpen") || util::seqc(method, "didChange") || util::seqc(method, "didChangeText") {
+            libAether::v0::str::StrView file = p_str(params, "file");
+            if file.length == 0 { file = p_str(params, "path"); };
+            libAether::v0::str::StrView text = p_str(params, "text");
+            let ok = apply_text_change(a, idx, file, text, cache_path);
+            if ok { send_result(a, id, util::csv("{\"ok\":true}")); }
+            else { send_error(a, id, -32602, util::csv("file not indexed")); };
+            continue;
+        };
+
+        if util::seqc(method, "workspaceSymbols") || util::seqc(method, "workspace/symbol") {
+            libAether::v0::str::StrView q = p_str(params, "query");
+            if q.length == 0 { q = p_str(params, "symbol"); };
+            libAether::v0::str::StrView kind = p_str(params, "kind");
+            i64 lim = p_int(params, "limit", 100);
+            if lim <= 0 || lim > 1000 { lim = 100; };
+            send_result(a, id, query::workspace_symbols(a, idx, q, kind, usize(lim)));
+            continue;
+        };
+
+        libAether::v0::str::StrView file = p_str(params, "file");
+        if file.length == 0 { file = p_str(params, "path"); };
+        libAether::v0::str::StrView name = p_str(params, "name");
+        if name.length == 0 { name = p_str(params, "type"); };
+
+        if util::seqc(method, "documentSymbols") || util::seqc(method, "document/symbols") {
+            send_result(a, id, query::doc_symbols(a, idx, file));
+            continue;
+        };
+        if util::seqc(method, "members") {
+            u32 off = u32(0);
+            let has_pos = params.kind == json::JKind::Obj && json::jget(params, "line").kind == json::JKind::Num;
+            if file.length > 0 && has_pos {
+                pos_offset(idx, file, p_int(params, "line", 0), p_int(params, "character", 0), off);
+                send_result(a, id, query::members_of(a, idx, file, off, util::esv()));
+                continue;
+            };
+            send_result(a, id, query::members_of(a, idx, util::esv(), 0, name));
+            continue;
+        };
+        if util::seqc(method, "includers") {
+            if file.length == 0 { file = name; };
+            send_result(a, id, query::includers_of(a, idx, file));
+            continue;
+        };
+
+        if util::seqc(method, "declaration") || util::seqc(method, "references") || util::seqc(method, "callers") || util::seqc(method, "callees") {
+            u32 off = u32(0);
+            let di = pos_offset(idx, file, p_int(params, "line", 0), p_int(params, "character", 0), off);
+            if di < 0 {
+                send_error(a, id, -32602, util::csv("file not indexed"));
+                continue;
+            };
+            libAether::v0::str::StrView r = util::csv("null");
+            if util::seqc(method, "declaration") { r = query::decl_at(a, idx, file, off); }
+            else if util::seqc(method, "references") { r = query::refs_at(a, idx, file, off); }
+            else if util::seqc(method, "callers") { r = query::callers_of(a, idx, file, off); }
+            else { r = query::callees_of(a, idx, file, off); };
+            send_result(a, id, r);
+            continue;
+        };
+
+        send_error(a, id, -32601, util::csv("method not found"));
+    };
+};
+
+};

@@ -1,0 +1,620 @@
+// X++ formatter: token based, preserves comments, strings, doc comments and
+// preprocessor lines, uses 4-space indentation, wraps lines at 100 columns and
+// is idempotent (formatting formatted text changes nothing).
+pub module formatter {
+    @static_root: true;
+
+pub struct FmtCtx {
+        public:
+    libAether::v0::alloc::Arena* arena;
+    libAether::v0::str::StrView* pieces;
+    usize piece_count;
+    text::TextBuf out;
+    i32 depth;
+    i32 paren;
+    i32 angle;
+    i32 line_ind;
+    bool at_line_start;
+    bool blank_before;
+    bool last_blank;
+    bool glue_next;
+    bool force_space;
+    libAether::v0::str::StrView prev_text;
+    token::TokenKind prev_kind;
+    bool have_prev;
+    bool* inline_stack;
+    bool* enum_stack;
+};
+
+bool is_control_kw(libAether::v0::str::StrView t) {
+    if util::seqc(t, "if") || util::seqc(t, "for") || util::seqc(t, "while") || util::seqc(t, "switch") || util::seqc(t, "match") || util::seqc(t, "catch") { return true; };
+    return false;
+};
+bool is_builtin_type(libAether::v0::str::StrView t) {
+    if util::seqc(t, "u8") || util::seqc(t, "u16") || util::seqc(t, "u32") || util::seqc(t, "u64") { return true; };
+    if util::seqc(t, "i8") || util::seqc(t, "i16") || util::seqc(t, "i32") || util::seqc(t, "i64") { return true; };
+    if util::seqc(t, "f32") || util::seqc(t, "f64") || util::seqc(t, "bool") || util::seqc(t, "c8") || util::seqc(t, "void") || util::seqc(t, "usize") || util::seqc(t, "let") || util::seqc(t, "type") || util::seqc(t, "str") { return true; };
+    return false;
+};
+bool starts_upper(libAether::v0::str::StrView t) {
+    if t.length == 0 { return false; };
+    let c = u8(t.data[0]);
+    return c >= 65 && c <= 90;
+};
+bool is_type_like(libAether::v0::str::StrView t) {
+    if is_builtin_type(t) { return true; };
+    if starts_upper(t) { return true; };
+    if util::seqc(t, "pub") || util::seqc(t, "comptime") || util::seqc(t, "struct") || util::seqc(t, "class") || util::seqc(t, "enum") || util::seqc(t, "trait") || util::seqc(t, "module") || util::seqc(t, "namespace") || util::seqc(t, "extend") || util::seqc(t, "extension") { return true; };
+    return false;
+};
+bool is_unary_pos(token::TokenKind pk, libAether::v0::str::StrView pt, bool hp) {
+    if !hp { return true; };
+    if pk == token::TokenKind::LParen || pk == token::TokenKind::LBracket || pk == token::TokenKind::LBrace || pk == token::TokenKind::Comma || pk == token::TokenKind::Semi || pk == token::TokenKind::Colon || pk == token::TokenKind::Question || pk == token::TokenKind::Assign { return true; };
+    if pk == token::TokenKind::Plus || pk == token::TokenKind::Minus || pk == token::TokenKind::Star || pk == token::TokenKind::Slash || pk == token::TokenKind::Percent || pk == token::TokenKind::Bang || pk == token::TokenKind::Amp || pk == token::TokenKind::Pipe || pk == token::TokenKind::Caret || pk == token::TokenKind::Eq || pk == token::TokenKind::Ne || pk == token::TokenKind::Lt || pk == token::TokenKind::Gt || pk == token::TokenKind::Le || pk == token::TokenKind::Ge || pk == token::TokenKind::AmpAmp || pk == token::TokenKind::PipePipe || pk == token::TokenKind::PlusEq || pk == token::TokenKind::MinusEq || pk == token::TokenKind::StarEq || pk == token::TokenKind::SlashEq { return true; };
+    if pk == token::TokenKind::Ident && (util::seqc(pt, "return") || util::seqc(pt, "if") || util::seqc(pt, "while") || util::seqc(pt, "for") || util::seqc(pt, "case") || util::seqc(pt, "extend")) { return true; };
+    return false;
+};
+
+void fmt_put_piece(libAether::v0::alloc::Arena& a, FmtCtx& c, libAether::v0::str::StrView t, bool glue) {
+    if t.length == 0 { return; };
+    if c.piece_count == 0 {
+        c.pieces[c.piece_count] = t;
+        c.piece_count = c.piece_count + 1;
+        if c.line_ind < 0 { c.line_ind = c.depth; };
+        return;
+    };
+    if glue {
+        c.pieces[c.piece_count - 1] = util::concat2(a, c.pieces[c.piece_count - 1], t);
+        return;
+    };
+    if c.piece_count < 8192 {
+        c.pieces[c.piece_count] = t;
+        c.piece_count = c.piece_count + 1;
+    };
+};
+
+void fmt_flush_indent(libAether::v0::alloc::Arena& a, text::TextBuf& out, i32 ind) {
+    let n = ind * 4;
+    for (i32 i = 0; i < n; i = i + 1) { out.putc(a, ' '); };
+};
+
+pub void fmt_flush(libAether::v0::alloc::Arena& a, FmtCtx& c) {
+    if c.piece_count == 0 { return; };
+    if c.blank_before && c.out.len > 0 {
+        if !c.last_blank { c.out.putc(a, '\n'); c.last_blank = true; };
+    };
+    c.blank_before = false;
+    let ind = c.line_ind;
+    if ind < 0 { ind = c.depth; };
+    let base = ind * 4;
+    fmt_flush_indent(a, c.out, ind);
+    let col = base;
+    let first = true;
+    for (usize i = 0; i < c.piece_count; i = i + 1) {
+        libAether::v0::str::StrView p = c.pieces[i];
+        if first {
+            c.out.view_add(a, p);
+            col = base + i32(p.length);
+            first = false;
+        } else {
+            if col + 1 + i32(p.length) > 100 && col > base + 4 {
+                c.out.putc(a, '\n');
+                fmt_flush_indent(a, c.out, ind + 1);
+                c.out.view_add(a, p);
+                col = base + 4 + i32(p.length);
+            } else {
+                c.out.putc(a, ' ');
+                c.out.view_add(a, p);
+                col = col + 1 + i32(p.length);
+            };
+        };
+    };
+    c.out.putc(a, '\n');
+    c.last_blank = false;
+    c.piece_count = 0;
+    c.line_ind = -1;
+    c.at_line_start = true;
+};
+
+// Emit a verbatim comment chunk on its own line(s).
+pub void fmt_comment(libAether::v0::alloc::Arena& a, FmtCtx& c, libAether::v0::str::StrView chunk) {
+    fmt_flush(a, c);
+    if c.blank_before && c.out.len > 0 {
+        if !c.last_blank { c.out.putc(a, '\n'); c.last_blank = true; };
+        c.blank_before = false;
+    };
+    let ind = c.depth;
+    if ind < 0 { ind = 0; };
+    fmt_flush_indent(a, c.out, ind);
+    // Keep the chunk bytes exactly; continuation lines keep their own spacing.
+    c.out.view_add(a, chunk);
+    c.out.putc(a, '\n');
+    c.at_line_start = true;
+    c.last_blank = false;
+};
+
+// Copies comments out of leading trivia in source order and updates blank state.
+pub void fmt_leading(libAether::v0::alloc::Arena& a, FmtCtx& c, libAether::v0::str::StrView lead) {
+    let i = usize(0);
+    let nl = u32(0);
+    while i < lead.length {
+        let ch = u8(lead.data[i]);
+        if ch == 10 {
+            nl = nl + 1;
+            if nl >= 2 { c.blank_before = true; };
+            i = i + 1;
+        } else if ch == 32 || ch == 9 || ch == 13 {
+            i = i + 1;
+        } else if ch == 47 && i + 1 < lead.length && lead.data[i + 1] == 47 {
+            // Line comment: copy to end of line.
+            let s = i;
+            while i < lead.length && u8(lead.data[i]) != 10 && u8(lead.data[i]) != 13 { i = i + 1; };
+            fmt_comment(a, c, libAether::v0::str::slice(lead, s, i));
+            nl = u32(0);
+        } else if ch == 47 && i + 1 < lead.length && lead.data[i + 1] == 42 {
+            // Block / doc comment: copy exactly up to closing */.
+            let s = i;
+            i = i + 2;
+            while i + 1 < lead.length {
+                if u8(lead.data[i]) == 42 && u8(lead.data[i + 1]) == 47 { i = i + 2; break; };
+                i = i + 1;
+            };
+            let chunk = libAether::v0::str::slice(lead, s, i);
+            // Preserve doc comments exactly as written (including internal spacing).
+            fmt_comment(a, c, chunk);
+            nl = u32(0);
+        } else {
+            // Unknown trivia byte: skip.
+            i = i + 1;
+        };
+    };
+};
+
+// Output one raw preprocessor line verbatim.
+pub void fmt_raw_line(libAether::v0::alloc::Arena& a, FmtCtx& c, libAether::v0::str::StrView line) {
+    fmt_flush(a, c);
+    c.out.view_add(a, line);
+    c.out.putc(a, '\n');
+    c.at_line_start = true;
+    c.last_blank = false;
+};
+
+// Decide if an LBrace opens an inline literal/initializer.
+bool brace_is_inline(FmtCtx& c, token::TokenList& tl, usize ti, bool* prevprev_assign, bool is_block_prev) {
+    if c.paren > 0 { return true; };
+    if is_block_prev { return false; };
+    // Preceded by a type-like name in expression context: "= Price {".
+    if c.have_prev && c.prev_kind == token::TokenKind::Ident && starts_upper(c.prev_text) {
+        if prevprev_assign != null && prevprev_assign[0] { return true; };
+    };
+    return false;
+};
+
+libAether::v0::str::StrView fmt_tok_text(token::Token& tt) {
+    return tt.text;
+};
+
+pub libAether::v0::str::StrView format_text(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView text, libAether::v0::str::StrView path) {
+    // Normalize CRLF/CR to LF so output is stable and idempotent.
+    text::TextBuf nb;
+    nb.init();
+    for (usize i = 0; i < text.length; i = i + 1) {
+        if u8(text.data[i]) != 13 { nb.putc(a, text.data[i]); };
+    };
+    libAether::v0::str::StrView norm = util::dup_sv(a, nb.view());
+    text = norm;
+    // Sanitize preprocessor lines (#...) so the lexer does not see them, and
+    // remember them so they can be copied verbatim.
+    c8* clean = util::cstr_dup(a, text);
+    u8* cb = (u8*)clean;
+    libAether::v0::vec::Vec<u32> raw_s;
+    raw_s.init();
+    libAether::v0::vec::Vec<u32> raw_e;
+    raw_e.init();
+    let li = usize(0);
+    while li <= text.length {
+        let le = li;
+        while le < text.length && u8(text.data[le]) != 10 { le = le + 1; };
+        let k = li;
+        while k < le && (u8(text.data[k]) == 32 || u8(text.data[k]) == 9) { k = k + 1; };
+        if k < le && u8(text.data[k]) == 35 {
+            // Raw line (strip trailing CR from the emitted slice).
+            let re = le;
+            while re > li && u8(text.data[re - 1]) == 13 { re = re - 1; };
+            raw_s.push(a, u32(li));
+            raw_e.push(a, u32(re));
+            for (usize q = li; q < le; q = q + 1) { cb[q] = u8(32); };
+        };
+        if le >= text.length { break; };
+        li = le + 1;
+    };
+    let clean_view = libAether::v0::str::StrView { .data = clean, .length = text.length };
+
+    source::SourceManager sm;
+    sm.init();
+    diag::DiagList diags;
+    diags.init();
+    u32 fid = sm.add_file(a, util::cstr_dup(a, path), clean_view);
+    token::TokenList tl = lexer::lex_file(sm, a, fid, diags);
+
+    FmtCtx c;
+    c.arena = &a;
+    c.pieces = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(a, 8192);
+    c.inline_stack = libAether::v0::alloc::arena_alloc_type<bool>(a, 256);
+    c.enum_stack = libAether::v0::alloc::arena_alloc_type<bool>(a, 256);
+    c.piece_count = 0;
+    c.out.init();
+    c.depth = 0;
+    c.paren = 0;
+    c.angle = 0;
+    c.line_ind = -1;
+    c.at_line_start = true;
+    c.blank_before = false;
+    c.last_blank = false;
+    c.glue_next = false;
+    c.force_space = false;
+    c.prev_text = util::esv();
+    c.prev_kind = token::TokenKind::Bof;
+    c.have_prev = false;
+    for (usize i = 0; i < 256; i = i + 1) { c.inline_stack[i] = false; c.enum_stack[i] = false; };
+
+    let raw_i = usize(0);
+    let prevprev_assign = false;
+    let prevprev_is_return = false;
+    let ti = usize(0);
+    while ti < tl.len {
+        token::Token tt = tl.items[ti];
+        if tt.kind == token::TokenKind::Bof || tt.kind == token::TokenKind::Eof {
+            ti = ti + 1;
+            continue;
+        };
+        // Emit raw lines that end before this token.
+        while raw_i < raw_s.len && usize(raw_e.data[raw_i]) <= usize(tt.span.start) {
+            fmt_raw_line(a, c, libAether::v0::str::slice(text, usize(raw_s.data[raw_i]), usize(raw_e.data[raw_i])));
+            raw_i = raw_i + 1;
+        };
+        // Leading trivia (comments) unless we are in the middle of a line.
+        if tt.leading.length > 0 {
+            fmt_leading(a, c, tt.leading);
+        };
+
+        // Look ahead for the next non-trivia token.
+        let next_ti = ti + 1;
+        let next_kind = token::TokenKind::Eof;
+        libAether::v0::str::StrView next_text = util::esv();
+        if next_ti < tl.len { next_kind = tl.items[next_ti].kind; next_text = tl.items[next_ti].text; };
+
+        token::TokenKind k = tt.kind;
+        libAether::v0::str::StrView t = tt.text;
+
+        if k == token::TokenKind::LBrace {
+            let is_inline = false;
+            let decl_prev = false;
+            if c.have_prev && c.prev_kind == token::TokenKind::Ident {
+                if util::seqc(c.prev_text, "module") || util::seqc(c.prev_text, "namespace") || util::seqc(c.prev_text, "struct") || util::seqc(c.prev_text, "class") || util::seqc(c.prev_text, "enum") || util::seqc(c.prev_text, "trait") || util::seqc(c.prev_text, "extension") || util::seqc(c.prev_text, "extend") || util::seqc(c.prev_text, "else") || util::seqc(c.prev_text, "do") || util::seqc(c.prev_text, "comptime") { decl_prev = true; };
+            };
+            if c.have_prev && (c.prev_kind == token::TokenKind::RParen || c.prev_kind == token::TokenKind::Gt) { decl_prev = true; };
+            let pp_assign = prevprev_assign || prevprev_is_return;
+            if c.paren > 0 { is_inline = true; }
+            else if !decl_prev && starts_upper(c.prev_text) && pp_assign { is_inline = true; }
+            else if !decl_prev && c.have_prev && c.prev_kind == token::TokenKind::Ident && pp_assign && !is_control_kw(c.prev_text) { is_inline = true; };
+            if is_inline {
+                fmt_put_piece(a, c, t, false);
+                if c.depth < 255 { c.inline_stack[usize(c.depth)] = true; };
+                c.depth = c.depth + 1;
+                c.glue_next = false;
+                c.force_space = false;
+                c.prev_text = t; c.prev_kind = k; c.have_prev = true;
+                prevprev_assign = false; prevprev_is_return = false;
+                ti = ti + 1;
+                continue;
+            };
+            if next_kind == token::TokenKind::RBrace {
+                // Empty block: keep "{ }" on the current line (e.g. "Empty { };").
+                fmt_put_piece(a, c, util::csv("{ }"), false);
+                c.glue_next = false; c.force_space = false;
+                c.prev_text = util::csv("}"); c.prev_kind = token::TokenKind::RBrace; c.have_prev = true;
+                prevprev_assign = false; prevprev_is_return = false;
+                ti = ti + 2;
+                continue;
+            };
+            let is_enum_block = false;
+            if ti >= 2 {
+                token::Token p1 = tl.items[ti - 1];
+                token::Token p2 = tl.items[ti - 2];
+                if p1.kind == token::TokenKind::Ident && util::seqc(p2.text, "enum") { is_enum_block = true; };
+                if p1.kind == token::TokenKind::Ident && util::seqc(p2.text, "struct") && ti >= 3 {
+                    token::Token p3 = tl.items[ti - 3];
+                    if util::seqc(p3.text, "enum") { is_enum_block = true; };
+                };
+            };
+            fmt_put_piece(a, c, t, false);
+            fmt_flush(a, c);
+            c.depth = c.depth + 1;
+            c.inline_stack[usize(c.depth - 1)] = false;
+            c.enum_stack[usize(c.depth - 1)] = is_enum_block;
+            c.glue_next = false;
+            c.force_space = false;
+            c.prev_text = t; c.prev_kind = k; c.have_prev = true;
+            prevprev_assign = false; prevprev_is_return = false;
+            ti = ti + 1;
+            continue;
+        };
+        if k == token::TokenKind::RBrace {
+            let was_inline = false;
+            if c.depth > 0 { was_inline = c.inline_stack[usize(c.depth - 1)]; };
+            if was_inline {
+                fmt_put_piece(a, c, t, false);
+                if c.depth > 0 { c.depth = c.depth - 1; };
+                c.glue_next = false;
+                c.force_space = false;
+                c.prev_text = t; c.prev_kind = k; c.have_prev = true;
+                prevprev_assign = false; prevprev_is_return = false;
+                ti = ti + 1;
+                continue;
+            };
+            fmt_flush(a, c);
+            if c.depth > 0 { c.depth = c.depth - 1; };
+            c.line_ind = c.depth;
+            fmt_put_piece(a, c, t, true);
+            // Continue same line for }; } else { } while (...) , ) ]
+            let keep = false;
+            if next_kind == token::TokenKind::Semi || next_kind == token::TokenKind::Comma || next_kind == token::TokenKind::RParen || next_kind == token::TokenKind::RBracket { keep = true; };
+            if next_kind == token::TokenKind::Ident && (util::seqc(next_text, "else") || util::seqc(next_text, "while") || util::seqc(next_text, "catch")) { keep = true; };
+            if next_kind == token::TokenKind::Dot || next_kind == token::TokenKind::Arrow || next_kind == token::TokenKind::ColonColon { keep = true; };
+            if !keep { fmt_flush(a, c); };
+            c.glue_next = false;
+            c.force_space = false;
+            c.prev_text = t; c.prev_kind = k; c.have_prev = true;
+            prevprev_assign = false; prevprev_is_return = false;
+            ti = ti + 1;
+            continue;
+        };
+        if k == token::TokenKind::Semi {
+            fmt_put_piece(a, c, t, true);
+            let in_inline = false;
+            if c.depth > 0 && c.inline_stack[usize(c.depth - 1)] { in_inline = true; };
+            if c.paren > 0 || in_inline { c.glue_next = false; c.force_space = true; }
+            else { fmt_flush(a, c); c.glue_next = false; c.force_space = false; };
+            c.prev_text = t; c.prev_kind = k; c.have_prev = true;
+            prevprev_assign = false; prevprev_is_return = false;
+            ti = ti + 1;
+            continue;
+        };
+        if k == token::TokenKind::Comma {
+            fmt_put_piece(a, c, t, true);
+            c.glue_next = false;
+            c.force_space = true;
+            if c.paren == 0 && c.depth > 0 && c.enum_stack[usize(c.depth - 1)] { fmt_flush(a, c); };
+            c.prev_text = t; c.prev_kind = k; c.have_prev = true;
+            prevprev_assign = false; prevprev_is_return = false;
+            ti = ti + 1;
+            continue;
+        };
+        if k == token::TokenKind::LParen {
+            let space_before = true;
+            if c.have_prev {
+                space_before = false;
+                if c.prev_kind == token::TokenKind::Ident && is_control_kw(c.prev_text) { space_before = true; };
+                if c.prev_kind == token::TokenKind::Ident && util::seqc(c.prev_text, "return") { space_before = true; };
+                if c.prev_kind == token::TokenKind::Assign || c.prev_kind == token::TokenKind::Comma || c.prev_kind == token::TokenKind::Colon || c.prev_kind == token::TokenKind::Semi || c.prev_kind == token::TokenKind::Plus || c.prev_kind == token::TokenKind::Minus || c.prev_kind == token::TokenKind::Star || c.prev_kind == token::TokenKind::Slash || c.prev_kind == token::TokenKind::Percent || c.prev_kind == token::TokenKind::AmpAmp || c.prev_kind == token::TokenKind::PipePipe || c.prev_kind == token::TokenKind::Eq || c.prev_kind == token::TokenKind::Ne || c.prev_kind == token::TokenKind::Lt || c.prev_kind == token::TokenKind::Gt || c.prev_kind == token::TokenKind::Le || c.prev_kind == token::TokenKind::Ge || c.prev_kind == token::TokenKind::Question || c.prev_kind == token::TokenKind::Pipe || c.prev_kind == token::TokenKind::Caret || c.prev_kind == token::TokenKind::Amp { space_before = true; };
+            };
+            if c.glue_next { space_before = false; };
+            fmt_put_piece(a, c, t, !space_before);
+            c.paren = c.paren + 1;
+            c.glue_next = true;
+            c.force_space = false;
+            c.prev_text = t; c.prev_kind = k; c.have_prev = true;
+            prevprev_assign = false; prevprev_is_return = false;
+            ti = ti + 1;
+            continue;
+        };
+        if k == token::TokenKind::RParen {
+            fmt_put_piece(a, c, t, true);
+            if c.paren > 0 { c.paren = c.paren - 1; };
+            c.glue_next = false;
+            c.force_space = false;
+            c.prev_text = t; c.prev_kind = k; c.have_prev = true;
+            prevprev_assign = false; prevprev_is_return = false;
+            ti = ti + 1;
+            continue;
+        };
+        if k == token::TokenKind::LBracket {
+            let space_before = true;
+            if c.have_prev && (c.prev_kind == token::TokenKind::Ident || c.prev_kind == token::TokenKind::RParen || c.prev_kind == token::TokenKind::RBracket) { space_before = false; };
+            if c.glue_next { space_before = false; };
+            fmt_put_piece(a, c, t, !space_before);
+            c.glue_next = true;
+            c.force_space = false;
+            c.prev_text = t; c.prev_kind = k; c.have_prev = true;
+            ti = ti + 1;
+            continue;
+        };
+        if k == token::TokenKind::RBracket {
+            fmt_put_piece(a, c, t, true);
+            c.glue_next = false;
+            c.force_space = false;
+            c.prev_text = t; c.prev_kind = k; c.have_prev = true;
+            ti = ti + 1;
+            continue;
+        };
+        if k == token::TokenKind::ColonColon || k == token::TokenKind::Dot || k == token::TokenKind::Arrow {
+            fmt_put_piece(a, c, t, true);
+            c.glue_next = true;
+            c.force_space = false;
+            c.prev_text = t; c.prev_kind = k; c.have_prev = true;
+            prevprev_assign = false; prevprev_is_return = false;
+            ti = ti + 1;
+            continue;
+        };
+        if k == token::TokenKind::At {
+            fmt_put_piece(a, c, t, false);
+            c.glue_next = true;
+            c.force_space = false;
+            c.prev_text = t; c.prev_kind = k; c.have_prev = true;
+            ti = ti + 1;
+            continue;
+        };
+        if k == token::TokenKind::Colon {
+            fmt_put_piece(a, c, t, true);
+            let is_label = false;
+            if c.have_prev && c.prev_kind == token::TokenKind::Ident && (util::seqc(c.prev_text, "public") || util::seqc(c.prev_text, "private") || util::seqc(c.prev_text, "protected")) { is_label = true; };
+            if is_label {
+                // Access label sits one level out from the block body (indent was set at the ident).
+                fmt_flush(a, c);
+                c.glue_next = false; c.force_space = false;
+            } else {
+                c.glue_next = false; c.force_space = true;
+            };
+            c.prev_text = t; c.prev_kind = k; c.have_prev = true;
+            prevprev_assign = false; prevprev_is_return = false;
+            ti = ti + 1;
+            continue;
+        };
+        if k == token::TokenKind::Lt {
+            let gen = false;
+            if c.have_prev && (c.prev_kind == token::TokenKind::Ident && (starts_upper(c.prev_text) || is_builtin_type(c.prev_text))) { gen = true; };
+            if c.have_prev && (c.prev_kind == token::TokenKind::Gt || c.prev_kind == token::TokenKind::ColonColon) { gen = true; };
+            if !c.have_prev { gen = false; };
+            if gen {
+                fmt_put_piece(a, c, t, true);
+                c.angle = c.angle + 1;
+                c.glue_next = true;
+                c.force_space = false;
+            } else {
+                fmt_put_piece(a, c, t, false);
+                c.glue_next = false;
+                c.force_space = true;
+            };
+            c.prev_text = t; c.prev_kind = k; c.have_prev = true;
+            prevprev_assign = false; prevprev_is_return = false;
+            ti = ti + 1;
+            continue;
+        };
+        if k == token::TokenKind::Gt {
+            if c.angle > 0 {
+                fmt_put_piece(a, c, t, true);
+                c.angle = c.angle - 1;
+                c.glue_next = false;
+                c.force_space = false;
+            } else {
+                fmt_put_piece(a, c, t, false);
+                c.glue_next = false;
+                c.force_space = true;
+            };
+            c.prev_text = t; c.prev_kind = k; c.have_prev = true;
+            prevprev_assign = false; prevprev_is_return = false;
+            ti = ti + 1;
+            continue;
+        };
+
+        // Identifiers, literals and other tokens.
+        if k == token::TokenKind::Ident || k == token::TokenKind::Int || k == token::TokenKind::Float || k == token::TokenKind::String || k == token::TokenKind::Char || k == token::TokenKind::HashIdent {
+            // Access label at start of line gets one level less indentation.
+            if c.piece_count == 0 && (util::seqc(t, "public") || util::seqc(t, "private") || util::seqc(t, "protected")) && next_kind == token::TokenKind::Colon {
+                if c.depth > 0 { c.line_ind = c.depth - 1; };
+            };
+            let glue = false;
+            if c.glue_next { fmt_put_piece(a, c, t, true); }
+            else {
+                // After "operator", glue symbolic operator names.
+                fmt_put_piece(a, c, t, false);
+            };
+            // Track whether next token gets glued.
+            c.glue_next = false;
+            c.force_space = false;
+            if util::seqc(t, "operator") { c.glue_next = true; };
+            prevprev_assign = c.have_prev && c.prev_kind == token::TokenKind::Assign;
+            prevprev_is_return = c.have_prev && c.prev_kind == token::TokenKind::Ident && util::seqc(c.prev_text, "return");
+            // Special: after Ident, previous context resets for next iteration.
+            c.prev_text = t; c.prev_kind = k; c.have_prev = true;
+            ti = ti + 1;
+            continue;
+        };
+
+        // Operators.
+        let pk = c.prev_kind;
+        let pt = c.prev_text;
+        let hp = c.have_prev;
+        if k == token::TokenKind::Bang || k == token::TokenKind::Tilde {
+            fmt_put_piece(a, c, t, false);
+            c.glue_next = true;
+            c.force_space = false;
+        } else if k == token::TokenKind::Question {
+            fmt_put_piece(a, c, t, false);
+            c.glue_next = false; c.force_space = true;
+        } else if k == token::TokenKind::Minus || k == token::TokenKind::Plus {
+            let un = is_unary_pos(pk, pt, hp);
+            if un {
+                fmt_put_piece(a, c, t, false);
+                c.glue_next = true; c.force_space = false;
+            } else {
+                fmt_put_piece(a, c, t, false);
+                c.glue_next = false; c.force_space = true;
+            };
+        } else if k == token::TokenKind::Star {
+            // Pointer type star ("c8* p", "Vec<T>*") vs multiplication.
+            let ptr = false;
+            if hp && c.prev_kind == token::TokenKind::Ident && is_type_like(pt) && (next_kind == token::TokenKind::Ident || next_kind == token::TokenKind::Star || next_kind == token::TokenKind::Amp) { ptr = true; };
+            if hp && c.prev_kind == token::TokenKind::Gt && next_kind == token::TokenKind::Ident { ptr = true; };
+            if hp && c.prev_kind == token::TokenKind::Star { ptr = true; };
+            if util::seqc(pt, "operator") { ptr = true; };
+            if ptr {
+                fmt_put_piece(a, c, t, true);
+                c.glue_next = false; c.force_space = false;
+            } else if is_unary_pos(pk, pt, hp) {
+                fmt_put_piece(a, c, t, false);
+                c.glue_next = true; c.force_space = false;
+            } else {
+                fmt_put_piece(a, c, t, false);
+                c.glue_next = false; c.force_space = true;
+            };
+        } else if k == token::TokenKind::Amp {
+            let ref_type = false;
+            if hp && c.prev_kind == token::TokenKind::Ident && is_type_like(pt) && next_kind == token::TokenKind::Ident { ref_type = true; };
+            if hp && c.prev_kind == token::TokenKind::Gt && next_kind == token::TokenKind::Ident { ref_type = true; };
+            if util::seqc(pt, "operator") {
+                fmt_put_piece(a, c, t, true);
+                c.glue_next = false; c.force_space = false;
+            } else if ref_type {
+                fmt_put_piece(a, c, t, true);
+                c.glue_next = false; c.force_space = false;
+            } else if is_unary_pos(pk, pt, hp) {
+                fmt_put_piece(a, c, t, false);
+                c.glue_next = true; c.force_space = false;
+            } else {
+                fmt_put_piece(a, c, t, false);
+                c.glue_next = false; c.force_space = true;
+            };
+        } else if k == token::TokenKind::PlusPlus || k == token::TokenKind::MinusMinus {
+            if is_unary_pos(pk, pt, hp) {
+                fmt_put_piece(a, c, t, false);
+                c.glue_next = true; c.force_space = false;
+            } else {
+                fmt_put_piece(a, c, t, true);
+                c.glue_next = false; c.force_space = false;
+            };
+        } else {
+            // Binary and assignment operators: spaces around.
+            if c.have_prev && util::seqc(pt, "operator") && k != token::TokenKind::Assign {
+                fmt_put_piece(a, c, t, true);
+                c.glue_next = false; c.force_space = false;
+            } else {
+                fmt_put_piece(a, c, t, false);
+                c.glue_next = false; c.force_space = true;
+            };
+        };
+        c.prev_text = t; c.prev_kind = k; c.have_prev = true;
+        prevprev_assign = false; prevprev_is_return = false;
+        ti = ti + 1;
+    };
+    fmt_flush(a, c);
+    // Trailing raw lines.
+    while raw_i < raw_s.len {
+        fmt_raw_line(a, c, libAether::v0::str::slice(text, usize(raw_s.data[raw_i]), usize(raw_e.data[raw_i])));
+        raw_i = raw_i + 1;
+    };
+    return util::dup_sv(a, c.out.view());
+};
+
+};

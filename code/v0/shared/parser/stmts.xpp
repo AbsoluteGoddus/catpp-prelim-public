@@ -185,7 +185,7 @@ u32 parse_lax_proof_block(Parser& p) {
         return p.finish_from(e, start);
     };
     u32 blk = parse_block(p);
-    ast::AstNode* bn = ast::ast_get(*p.unit, blk);
+    ast::AstNode* bn = p.unit->get(blk);
     if bn != null { bn->flags.is_proof = true; bn->text = reason; };
     p.eat(token::TokenKind::Semi);
     p.set_span(blk, p.span_between(start, p.pos));
@@ -217,10 +217,10 @@ u32 parse_contract(Parser& p) {
         return p.finish_from(e, start);
     };
     text::TextBuf db;
-    text::tb_init(db);
-    if at_mode { text::tb_str(*p.arena, db, "@"); } else { text::tb_str(*p.arena, db, "§"); };
-    text::tb_view_add(*p.arena, db, id);
-    libAether::v0::str::StrView cid = text::tb_view(db);
+    db.init();
+    if at_mode { db.str(*p.arena, "@"); } else { db.str(*p.arena, "§"); };
+    db.view_add(*p.arena, id);
+    libAether::v0::str::StrView cid = db.view();
     if !p.eat(token::TokenKind::Colon) {
         p.err_expected(2006, "`:`", "write `§1: { ... };`");
     };
@@ -232,7 +232,7 @@ u32 parse_contract(Parser& p) {
     };
     p.adv(); // {
     u32 cn = p.mk_node(ast::NodeKind::Contract, p.span_between(start, p.pos), cid, empty_sv());
-    ast::ast_set_safe(*p.unit, cn);
+    p.unit->set_safe(cn);
     let have_part = false;
     while !p.is_eof() && p.kind() != token::TokenKind::RBrace {
         usize before = p.pos;
@@ -246,8 +246,8 @@ u32 parse_contract(Parser& p) {
                 if p.kind() == token::TokenKind::Semi { p.adv(); };
             } else {
                 u32 blk = parse_block(p);
-                ast::ast_set_safe(*p.unit, blk);
-                ast::AstNode* bn = ast::ast_get(*p.unit, blk);
+                p.unit->set_safe(blk);
+                ast::AstNode* bn = p.unit->get(blk);
                 if bn != null { bn->text = label; };
                 p.add_child(cn, blk);
                 p.eat(token::TokenKind::Semi);
@@ -313,7 +313,7 @@ u32 parse_demote_stmt(Parser& p) {
     if p.kind() == token::TokenKind::Semi { p.adv(); };
     u32 next = parse_stmt(p);
     if next != 0 {
-        ast::AstNode* nn = ast::ast_get(*p.unit, next);
+        ast::AstNode* nn = p.unit->get(next);
         if nn != null && nn->kind == ast::NodeKind::Block && nn->flags.is_proof {
             if text::sv_eq_cstr(id, "xpp-lax-proof") && suppress {
                 if have_reason { nn->flags.lax_demoted = true; }
@@ -328,7 +328,7 @@ u32 parse_safe_block(Parser& p) {
     usize start = p.pos;
     p.adv(); // safe
     u32 blk = parse_block(p);
-    ast::ast_set_safe(*p.unit, blk);
+    p.unit->set_safe(blk);
     p.set_span(blk, p.span_between(start, p.pos));
     return blk;
 };
@@ -383,7 +383,7 @@ bool parse_max_bound(Parser& p, u32 node) {
         return false;
     };
     p.adv();
-    ast::AstNode* nn = ast::ast_get(*p.unit, node);
+    ast::AstNode* nn = p.unit->get(node);
     if nn != null { nn->text2 = libAether::v0::str::slice(t.text, 0, dl); };
     return true;
 };
@@ -627,7 +627,7 @@ u32 parse_emit_scope(Parser& p, bool is_expr) {
     };
     libAether::v0::str::StrView raw = empty_sv();
     if p.sm != null && closed {
-        libAether::v0::str::StrView src = source::sm_text(*p.sm, p.file);
+        libAether::v0::str::StrView src = p.sm->text(p.file);
         let ce = usize(content_start);
         let re = usize(rbrace.span.start);
         if re >= ce && re <= usize(src.length) { raw = source::sm_slice(src, content_start, rbrace.span.start); };
@@ -636,7 +636,7 @@ u32 parse_emit_scope(Parser& p, bool is_expr) {
     u32 node = p.mk_node(ast::NodeKind::Emit, p.span_between(start, p.pos), raw, empty_sv());
     p.set_payload(node, u64(content_start));
     if is_expr {
-        ast::AstNode* en = ast::ast_get(*p.unit, node);
+        ast::AstNode* en = p.unit->get(node);
         if en != null { en->flags.is_expr_emit = true; };
     };
     return node;
@@ -721,7 +721,7 @@ u32 parse_stmt(Parser& p) {
     };
     if p.at_kw("let") {
         u32 lv = parse_let(p);
-        if local_ct && lv != 0 { ast::ast_set_comptime(*p.unit, lv); };
+        if local_ct && lv != 0 { p.unit->set_comptime(lv); };
         return lv;
     };
     // label `name:` (not `default:`)
@@ -732,7 +732,7 @@ u32 parse_stmt(Parser& p) {
     };
     if looks_like_decl(p) {
         u32 dv = parse_local_decl(p);
-        if local_ct && dv != 0 { ast::ast_set_comptime(*p.unit, dv); };
+        if local_ct && dv != 0 { p.unit->set_comptime(dv); };
         return dv;
     };
     // expression statement

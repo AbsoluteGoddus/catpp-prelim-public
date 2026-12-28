@@ -141,8 +141,63 @@ pub class Environment {
         cache_manifest.len = 0;
         cache_manifest.cap = 0;
         if cache_enabled && cache_dir != null && cache_dir[0] != 0 {
-            cache_manifest_read(*ap, cache_dir, cache_manifest);
+            load_manifest();
         };
+    };
+
+    bool load_manifest() {
+        using this;
+        Cache cache_io;
+        ensure();
+        Cache cc;
+        return cc.manifest_read(*ap, cache_dir, cache_manifest);
+    };
+
+    bool save_manifest(CacheManifest& m) {
+        using this;
+        Cache cache_io;
+        ensure();
+        return cache_io.manifest_write(*ap, cache_dir, m);
+    };
+
+    CacheRecord* find_record(CacheManifest& m, c8* path) {
+        using this;
+        Cache cache_io;
+        return cache_io.manifest_find(m, path);
+    };
+
+    bool policy_path(c8* path) {
+        using this;
+        ensure();
+        if unrestricted { return true; };
+        return interp::policy_file_allowed(patterns, pattern_count, *ap, path, false);
+    };
+
+    void run_comptime_pass(Program& p, ast::AstUnit* arr, usize count, interp::Runtime* rt) {
+        using this;
+        interp::comptime_pass_rt(p.prog, arr, count, p.sm, *ap, p.diags, rt);
+    };
+
+    i64 run_program_pass(Program& p, ast::AstUnit* arr, usize count, i32 argc, c8** argv, diag::DiagList& rd, interp::Runtime* rt) {
+        using this;
+        return interp::run_with_program_rt(p.prog, arr, count, p.sm, *ap, argc, argv, rd, rt);
+    };
+
+    interp::Interp* new_session(Program& p, ast::AstUnit* arr, usize count, interp::Runtime* rt) {
+        using this;
+        return interp::session_new(*ap, p.prog, arr, count, p.sm, p.diags, rt);
+    };
+
+    void bind_session(interp::Interp& ip, libAether::v0::str::StrView name, interp::Value v) {
+        using this;
+        ensure();
+        interp::session_bind(ip, *ap, name, v);
+    };
+
+    u32 eval_session(interp::Interp& ip, libAether::v0::str::StrView text, interp::Value& out, libAether::v0::str::StrView& msg) {
+        using this;
+        ensure();
+        return interp::session_eval(ip, *ap, text, out, msg);
     };
 
     // Adds one capability pattern with an optional required-trait list.
@@ -216,15 +271,13 @@ pub class Environment {
     bool read_allowed(c8* path) {
         using this;
         ensure();
-        if unrestricted { return true; };
-        return interp::policy_file_allowed(patterns, pattern_count, *ap, path, false);
+        return policy_path(path);
     };
 
     bool write_allowed(c8* path) {
         using this;
         ensure();
-        if unrestricted { return true; };
-        return interp::policy_file_allowed(patterns, pattern_count, *ap, path, false);
+        return policy_path(path);
     };
 
     // Reads a text file through the capability policy and read-size limit.
@@ -260,10 +313,10 @@ pub class Environment {
                 if n->kind == ast::NodeKind::ExternBlock { bad = true; what = "extern(\"C\") block"; } else if n->kind == ast::NodeKind::ExternFn { bad = true; what = "extern(\"C\") function"; } else if n->kind == ast::NodeKind::Attribute && text::sv_eq_cstr(n->text, "c_include") { bad = true; what = "@c_include header"; };
                 if bad {
                     text::TextBuf mb;
-                    text::tb_init(mb);
-                    text::tb_str(*ap, mb, what);
-                    text::tb_str(*ap, mb, " is not allowed in this environment; set allow_extern_c to true");
-                    diag::diag_error(p.diags, *ap, 3010, n->span, text::tb_view(mb), libAether::v0::str::from_cstr("enable allow_extern_c for extern(\"C\") and C headers"));
+                    mb.init();
+                    mb.str(*ap, what);
+                    mb.str(*ap, " is not allowed in this environment; set allow_extern_c to true");
+                    p.diags.error(*ap, 3010, n->span, mb.view(), libAether::v0::str::from_cstr("enable allow_extern_c for extern(\"C\") and C headers"));
                 };
             };
         };
@@ -289,12 +342,14 @@ pub class Environment {
         using this;
         ensure();
         source::SourceManager sm;
-        source::sm_init(sm);
+        sm.init();
         diag::DiagList d;
-        diag::dl_init(d);
-        u32 fid = source::sm_add_file(sm, *ap, path, src);
+        d.init();
+        u32 fid = sm.add_file(*ap, path, src);
         token::TokenList tl = lexer::lex_file(sm, *ap, fid, d);
-        ast::AstUnit au = parser::parse_unit(sm, *ap, tl, d, fid);
+        parser::Parser _pp350;
+        _pp350.bind(sm, *ap, tl, d, fid);
+        ast::AstUnit au = _pp350.parse_unit();
         out = Unit { .unit = au, .tokens = tl, .fid = fid, .path = cstr_dup(libAether::v0::str::from_cstr(path), *ap), .diags = d, .parent_unit = 0,
                      .cache_hit = false, .dirty = false, .dirty_reason = DIRTY_NONE,
                      .cache_hash = null, .cache_iface = null, .cache_size = 0u64, .cache_mtime = 0u64 };
@@ -311,8 +366,8 @@ pub class Environment {
     void prog_init(Program& p) {
         using this;
         p.units.init();
-        source::sm_init(p.sm);
-        diag::dl_init(p.diags);
+        p.sm.init();
+        p.diags.init();
         process::prog_reset(p.prog);
         p.analyzed = false;
         p.comptime_done = false;
@@ -322,21 +377,22 @@ pub class Environment {
     // Loads included files named by @static_include in load order.
     void load_includes(Program& p) {
         using this;
+        Cache cache_io;
         usize idx = 0;
         while idx < p.units.len {
             Unit cur = p.units.data[idx];
-            ast::AstNode* root = ast::ast_get(cur.unit, 1);
+            ast::AstNode* root = cur.unit.get(1);
             if root != null {
                 u32 ch = root->first_child;
                 while ch != 0 {
-                    ast::AstNode* attr = ast::ast_get(cur.unit, ch);
+                    ast::AstNode* attr = cur.unit.get(ch);
                     if attr == null { break; };
                     u32 next = attr->next_sibling;
                     if attr->kind == ast::NodeKind::Attribute && text::sv_eq_cstr(attr->text, "static_include") {
                         libAether::v0::str::StrView dir = dir_of(cur.path);
                         u32 sc = attr->first_child;
                         while sc != 0 {
-                            ast::AstNode* s = ast::ast_get(cur.unit, sc);
+                            ast::AstNode* s = cur.unit.get(sc);
                             if s == null { break; };
                             if s->kind == ast::NodeKind::StringLit && s->text2.length > 0 {
                                 c8* joined = join_normalise(dir, s->text2, *ap);
@@ -377,20 +433,20 @@ pub class Environment {
                                                 ck = p.units.data[ck].parent_unit;
                                             };
                                             text::TextBuf mb;
-                                            text::tb_init(mb);
-                                            text::tb_str(*ap, mb, "include cycle: ");
+                                            mb.init();
+                                            mb.str(*ap, "include cycle: ");
                                             for (usize c = 0; c < chain_len; c = c + 1) {
-                                                if c > 0 { text::tb_str(*ap, mb, " -> "); };
-                                                text::tb_str(*ap, mb, p.units.data[chain[c]].path);
+                                                if c > 0 { mb.str(*ap, " -> "); };
+                                                mb.str(*ap, p.units.data[chain[c]].path);
                                             };
-                                            text::tb_str(*ap, mb, " -> ");
-                                            text::tb_str(*ap, mb, p.units.data[seen_idx].path);
-                                            diag::diag_error(p.diags, *ap, 3005, attr->span, text::tb_view(mb), libAether::v0::str::from_cstr("remove one @static_include edge to break the cycle"));
+                                            mb.str(*ap, " -> ");
+                                            mb.str(*ap, p.units.data[seen_idx].path);
+                                            p.diags.error(*ap, 3005, attr->span, mb.view(), libAether::v0::str::from_cstr("remove one @static_include edge to break the cycle"));
                                         };
                                     };
                                 } else {
                                     if limits.max_files > 0 && p.units.len >= usize(limits.max_files) {
-                                        diag::diag_error(p.diags, *ap, 3003, attr->span, libAether::v0::str::from_cstr("too many included files"), libAether::v0::str::from_cstr("raise the include limit or reduce @static_include files"));
+                                        p.diags.error(*ap, 3003, attr->span, libAether::v0::str::from_cstr("too many included files"), libAether::v0::str::from_cstr("raise the include limit or reduce @static_include files"));
                                     } else {
                                         libAether::v0::str::StrView text_in;
                                         let stamp_ok = false;
@@ -403,10 +459,10 @@ pub class Environment {
                                         let cache_hit = false;
                                         if cache_enabled && stamp_ok {
                                             CacheRecord* old = null;
-                                            if cache_manifest.ok { old = cache_manifest_find(cache_manifest, joined); };
+                                            if cache_manifest.ok { old = find_record(cache_manifest, joined); };
                                             if old != null && old.size == cs && old.mtime == cm && cache_hash_valid(old.hash) {
                                                 Unit cu;
-                                                if cache_load_unit(p, *ap, cache_dir, joined, cs, cm, old.hash, limits.max_read_bytes, idx, cu) {
+                                                if cache_io.load_unit(p, *ap, cache_dir, joined, cs, cm, old.hash, limits.max_read_bytes, idx, cu) {
                                                     p.units.push(*ap, cu);
                                                     cache_hit = true;
                                                 };
@@ -415,39 +471,41 @@ pub class Environment {
                                         if !cache_hit {
                                             if !read_text(joined, text_in) {
                                                 text::TextBuf mb;
-                                                text::tb_init(mb);
+                                                mb.init();
                                                 if unrestricted {
-                                                    text::tb_str(*ap, mb, "cannot read included file `");
-                                                    text::tb_str(*ap, mb, joined);
-                                                    text::tb_str(*ap, mb, "`");
-                                                    diag::diag_error(p.diags, *ap, 3003, attr->span, text::tb_view(mb), libAether::v0::str::from_cstr("check the path of the @static_include entry"));
+                                                    mb.str(*ap, "cannot read included file `");
+                                                    mb.str(*ap, joined);
+                                                    mb.str(*ap, "`");
+                                                    p.diags.error(*ap, 3003, attr->span, mb.view(), libAether::v0::str::from_cstr("check the path of the @static_include entry"));
                                                 } else {
-                                                    text::tb_str(*ap, mb, "file access denied for included file `");
-                                                    text::tb_str(*ap, mb, joined);
-                                                    text::tb_str(*ap, mb, "`; allow its directory with make_symbol_available<libAether::Sandbox::AllowDirectory<\"./dir/\", _>>()");
-                                                    diag::diag_error(p.diags, *ap, 3003, attr->span, text::tb_view(mb), libAether::v0::str::from_cstr("grant an AllowDirectory pattern or set unrestricted"));
+                                                    mb.str(*ap, "file access denied for included file `");
+                                                    mb.str(*ap, joined);
+                                                    mb.str(*ap, "`; allow its directory with make_symbol_available<libAether::Sandbox::AllowDirectory<\"./dir/\", _>>()");
+                                                    p.diags.error(*ap, 3003, attr->span, mb.view(), libAether::v0::str::from_cstr("grant an AllowDirectory pattern or set unrestricted"));
                                                 };
                                             } else {
                                                 c8* chash = null;
-                                                if cache_enabled { chash = cache_hash_text(*ap, text_in); };
+                                                if cache_enabled { chash = cache_io.hash_text(*ap, text_in); };
                                                 if cache_enabled && stamp_ok && chash != null {
                                                     Unit cu;
-                                                    if cache_load_unit(p, *ap, cache_dir, joined, cs, cm, chash, limits.max_read_bytes, idx, cu) {
+                                                    if cache_io.load_unit(p, *ap, cache_dir, joined, cs, cm, chash, limits.max_read_bytes, idx, cu) {
                                                         p.units.push(*ap, cu);
                                                         cache_hit = true;
                                                     };
                                                 };
                                                 if !cache_hit {
                                                     usize diag_before = p.diags.len;
-                                                    u32 nfid = source::sm_add_file(p.sm, *ap, joined, text_in);
+                                                    u32 nfid = p.sm.add_file(*ap, joined, text_in);
                                                     token::TokenList ntl = lexer::lex_file(p.sm, *ap, nfid, p.diags);
-                                                    ast::AstUnit nunit = parser::parse_unit(p.sm, *ap, ntl, p.diags, nfid);
+                                                    parser::Parser _pp498;
+                                                    _pp498.bind(p.sm, *ap, ntl, p.diags, nfid);
+                                                    ast::AstUnit nunit = _pp498.parse_unit();
                                                     Unit lf = Unit { .unit = nunit, .tokens = ntl, .fid = nfid, .path = cstr_dup(libAether::v0::str::from_cstr(joined), *ap), .diags = p.diags, .parent_unit = idx,
                                                                     .cache_hit = false, .dirty = false, .dirty_reason = DIRTY_NONE,
                                                                     .cache_hash = chash, .cache_iface = null, .cache_size = cs, .cache_mtime = cm };
                                                     p.units.push(*ap, lf);
                                                     if stamp_ok && p.diags.len == diag_before && cache_store && chash != null {
-                                                        cache_store_unit(*ap, cache_dir, joined, cs, cm, chash, nfid, text_in, ntl, nunit);
+                                                        cache_io.store_unit(*ap, cache_dir, joined, cs, cm, chash, nfid, text_in, ntl, nunit);
                                                     };
                                                 };
                                             };
@@ -476,6 +534,7 @@ pub class Environment {
     // codegen) are not skipped, so they remain effectively always dirty.
     void cache_finish_load(Program& p) {
         using this;
+        Cache cache_io;
         ensure();
         if !cache_enabled || cache_dir == null || cache_dir[0] == 0 {
             usize ci = 0;
@@ -506,11 +565,11 @@ pub class Environment {
             rec.hash = up->cache_hash;
             if rec.hash == null {
                 libAether::v0::str::StrView empty_sv = libAether::v0::str::StrView { .data = "", .length = 0 };
-                rec.hash = cache_hash_text(*ap, empty_sv);
+                rec.hash = cache_io.hash_text(*ap, empty_sv);
                 up->cache_hash = rec.hash;
             };
             CacheRecord* old = null;
-            if cache_manifest.ok { old = cache_manifest_find(cache_manifest, up->path); };
+            if cache_manifest.ok { old = find_record(cache_manifest, up->path); };
             c8* iface = null;
             if old != null && cache_hash_valid(old.hash) && cache_cstr_eq(old.hash, rec.hash) && cache_hash_valid(old.iface) {
                 iface = old.iface;
@@ -536,7 +595,7 @@ pub class Environment {
                 Unit* up = &p.units.data[i];
                 up->dirty = false;
                 up->dirty_reason = DIRTY_NONE;
-                CacheRecord* old = cache_manifest_find(cache_manifest, up->path);
+                CacheRecord* old = find_record(cache_manifest, up->path);
                 if old == null {
                     up->dirty = true;
                     up->dirty_reason = up->dirty_reason + DIRTY_NEW;
@@ -558,7 +617,7 @@ pub class Environment {
             };
             usize oi = 0;
             while oi < cache_manifest.len {
-                if cache_manifest_find(nm, cache_manifest.items[oi].path) == null { set_changed = true; break; };
+                if find_record(nm, cache_manifest.items[oi].path) == null { set_changed = true; break; };
                 oi = oi + 1;
             };
             if set_changed {
@@ -604,7 +663,7 @@ pub class Environment {
             while i < p.units.len { p.units.data[i].dirty = true; p.units.data[i].dirty_reason = DIRTY_MANIFEST; i = i + 1; };
         };
         if cache_store && !had_error {
-            if p.units.len == 0 || nm.items != null { cache_manifest_write(*ap, cache_dir, nm); };
+            if p.units.len == 0 || nm.items != null { save_manifest(nm); };
         };
         cache_manifest = nm;
         cache_manifest_loaded = true;
@@ -613,6 +672,7 @@ pub class Environment {
     // Loads main source text plus its includes. Does not analyze.
     bool load_source(libAether::v0::str::StrView src, c8* path, Program& p) {
         using this;
+        Cache cache_io;
         ensure();
         prog_init(p);
         c8* norm = join_normalise(libAether::v0::str::from_cstr(""), libAether::v0::str::from_cstr(path), *ap);
@@ -627,25 +687,27 @@ pub class Environment {
         c8* chash = null;
         let cache_hit = false;
         if cache_enabled {
-            chash = cache_hash_text(*ap, src);
+            chash = cache_io.hash_text(*ap, src);
             if stamp_ok && chash != null {
                 Unit cu;
-                if cache_load_unit(p, *ap, cache_dir, norm, cs, cm, chash, limits.max_read_bytes, 0, cu) {
+                if cache_io.load_unit(p, *ap, cache_dir, norm, cs, cm, chash, limits.max_read_bytes, 0, cu) {
                     p.units.push(*ap, cu);
                     cache_hit = true;
                 };
             };
         };
         if !cache_hit {
-            u32 fid = source::sm_add_file(p.sm, *ap, norm, src);
+            u32 fid = p.sm.add_file(*ap, norm, src);
             token::TokenList tl = lexer::lex_file(p.sm, *ap, fid, p.diags);
-            ast::AstUnit au = parser::parse_unit(p.sm, *ap, tl, p.diags, fid);
+            parser::Parser _pp698;
+            _pp698.bind(p.sm, *ap, tl, p.diags, fid);
+            ast::AstUnit au = _pp698.parse_unit();
             Unit mainu = Unit { .unit = au, .tokens = tl, .fid = fid, .path = cstr_dup(libAether::v0::str::from_cstr(norm), *ap), .diags = p.diags, .parent_unit = 0,
                                 .cache_hit = false, .dirty = false, .dirty_reason = DIRTY_NONE,
                                 .cache_hash = chash, .cache_iface = null, .cache_size = cs, .cache_mtime = cm };
             p.units.push(*ap, mainu);
             if cache_enabled && stamp_ok && !has_error(p.diags) && cache_store && chash != null {
-                cache_store_unit(*ap, cache_dir, norm, cs, cm, chash, 0u32, src, tl, au);
+                cache_io.store_unit(*ap, cache_dir, norm, cs, cm, chash, 0u32, src, tl, au);
             };
         };
         load_includes(p);
@@ -658,6 +720,7 @@ pub class Environment {
     // stored content hash and parsed entry without reading or lexing the file.
     bool load(c8* path, Program& p) {
         using this;
+        Cache cache_io;
         ensure();
         prog_init(p);
         c8* norm = join_normalise(libAether::v0::str::from_cstr(""), libAether::v0::str::from_cstr(path), *ap);
@@ -669,10 +732,10 @@ pub class Environment {
             if catpp_file_stamp(norm, &cs, &cm) != 0 { stamp_ok = true; };
         };
         if cache_enabled && stamp_ok && cache_manifest.ok {
-            CacheRecord* old = cache_manifest_find(cache_manifest, norm);
+            CacheRecord* old = find_record(cache_manifest, norm);
             if old != null && old.size == cs && old.mtime == cm && cache_hash_valid(old.hash) {
                 Unit cu;
-                if cache_load_unit(p, *ap, cache_dir, norm, cs, cm, old.hash, limits.max_read_bytes, 0, cu) {
+                if cache_io.load_unit(p, *ap, cache_dir, norm, cs, cm, old.hash, limits.max_read_bytes, 0, cu) {
                     p.units.push(*ap, cu);
                     load_includes(p);
                     check_extern_policy(p);
@@ -686,11 +749,11 @@ pub class Environment {
             p.main_read_failed = true;
             if !read_allowed(path) {
                 text::TextBuf mb;
-                text::tb_init(mb);
-                text::tb_str(*ap, mb, "file access denied for `");
-                text::tb_str(*ap, mb, path);
-                text::tb_str(*ap, mb, "`; allow its directory with make_symbol_available<libAether::Sandbox::AllowDirectory<\"./dir/\", _>>()");
-                diag::diag_error(p.diags, *ap, 3003, source::span_make(0, 0, 0), text::tb_view(mb), libAether::v0::str::from_cstr("grant an AllowDirectory pattern or set unrestricted"));
+                mb.init();
+                mb.str(*ap, "file access denied for `");
+                mb.str(*ap, path);
+                mb.str(*ap, "`; allow its directory with make_symbol_available<libAether::Sandbox::AllowDirectory<\"./dir/\", _>>()");
+                p.diags.error(*ap, 3003, source::span_make(0, 0, 0), mb.view(), libAether::v0::str::from_cstr("grant an AllowDirectory pattern or set unrestricted"));
             };
             return false;
         };
@@ -753,7 +816,7 @@ pub class Environment {
         if an.prog == null {
             out.prog = null;
             out.ok = false;
-            text::tb_init(out.output);
+            out.output.init();
             return false;
         };
         Program& p = *an.prog;
@@ -767,10 +830,10 @@ pub class Environment {
             usize count = 0;
             ast::AstUnit* arr = unit_array(p, count);
             if arr != null {
-                text::tb_init(out.output);
+                out.output.init();
                 interp::Runtime rt = make_rt(&out.output);
                 u64 t0 = catpp_now_ms();
-                interp::comptime_pass_rt(p.prog, arr, count, p.sm, *ap, p.diags, &rt);
+                run_comptime_pass(p, arr, count, &rt);
                 last_comptime_ms = catpp_now_ms() - t0;
                 for (usize i = 0; i < count; i = i + 1) { p.units.data[i].unit = arr[i]; };
                 u64 t1 = catpp_now_ms();
@@ -779,7 +842,7 @@ pub class Environment {
                 p.comptime_done = true;
             };
         } else {
-            text::tb_init(out.output);
+            out.output.init();
         };
         if !allow_extern_c && p.units.len > 0 && !has_error(p.diags) { check_extern_policy(p); };
         out.prog = &p;
@@ -795,9 +858,13 @@ pub class Environment {
     };
 
     bool emit_c(Prepared& pr, libAether::v0::str::StrView generator, EmitResult& out) {
+        return emit_c_to(pr, generator, libAether::v0::str::from_cstr("."), out);
+    };
+
+    bool emit_c_to(Prepared& pr, libAether::v0::str::StrView generator, libAether::v0::str::StrView out_dir, EmitResult& out) {
         using this;
         ensure();
-        diag::dl_init(out.diags);
+        out.diags.init();
         out.ok = false;
         out.has_error = false;
         out.error = libAether::v0::str::StrView { .data = "", .length = 0 };
@@ -820,16 +887,20 @@ pub class Environment {
             out.has_error = true;
             return false;
         };
-        out.c = aetherc::generate_units(p.prog, arr, count, p.sm, *ap, out.diags);
+        out.c = aetherc::generate_units_to(p.prog, arr, count, p.sm, *ap, out.diags, out_dir);
         out.has_error = has_error(out.diags);
         out.ok = !out.has_error;
         return out.ok;
     };
 
     bool emit_c_split(Prepared& pr, libAether::v0::str::StrView generator, EmitSplitResult& out) {
+        return emit_c_split_to(pr, generator, libAether::v0::str::from_cstr("."), out);
+    };
+
+    bool emit_c_split_to(Prepared& pr, libAether::v0::str::StrView generator, libAether::v0::str::StrView out_dir, EmitSplitResult& out) {
         using this;
         ensure();
-        diag::dl_init(out.diags);
+        out.diags.init();
         out.ok = false;
         out.has_error = false;
         out.error = libAether::v0::str::StrView { .data = "", .length = 0 };
@@ -855,7 +926,7 @@ pub class Environment {
             out.has_error = true;
             return false;
         };
-        out.split = aetherc::generate_split_units(p.prog, arr, count, p.sm, *ap, out.diags);
+        out.split = aetherc::generate_split_units_to(p.prog, arr, count, p.sm, *ap, out.diags, out_dir);
         out.has_error = has_error(out.diags);
         out.ok = !out.has_error;
         return out.ok;
@@ -864,21 +935,21 @@ pub class Environment {
     RunResult run_prepared(Prepared& pr, Args args) {
         using this;
         RunResult out;
-        diag::dl_init(out.diags);
+        out.diags.init();
         out.ok = false;
         out.code = 1;
         out.has_error = false;
         text::TextBuf cap;
-        text::tb_init(cap);
+        cap.init();
         out.output = libAether::v0::str::StrView { .data = "", .length = 0 };
         if pr.prog == null {
             out.has_error = true;
-            out.output = text::tb_view(cap);
+            out.output = cap.view();
             return out;
         };
         Program& p = *pr.prog;
         diag::DiagList rd;
-        diag::dl_init(rd);
+        rd.init();
         if !p.analyzed {
             Analysis an;
             analyze(p, an);
@@ -892,13 +963,13 @@ pub class Environment {
         interp::Runtime rt = make_rt(&cap);
         i32 argc = args.argc;
         c8** argv = args.argv;
-        i64 code = interp::run_with_program_rt(p.prog, arr, count, p.sm, *ap, argc, argv, rd, &rt);
+        i64 code = run_program_pass(p, arr, count, argc, argv, rd, &rt);
         for (usize i = 0; i < count; i = i + 1) { p.units.data[i].unit = arr[i]; };
         out.diags = rd;
         out.has_error = has_error(rd);
         out.ok = !out.has_error && code >= 0;
         out.code = i32(code);
-        out.output = text::tb_view(cap);
+        out.output = cap.view();
         return out;
     };
 
@@ -914,7 +985,7 @@ pub class Environment {
         out.ready = false;
         out.ip = null;
         out.prog = null;
-        text::tb_init(out.output);
+        out.output.init();
         if pr.prog == null { return false; };
         Program& p = *pr.prog;
         if !p.analyzed {
@@ -931,7 +1002,7 @@ pub class Environment {
         ast::AstUnit* arr = unit_array(p, count);
         if arr == null { return false; };
         out.rt = make_rt(&out.output);
-        out.ip = interp::session_new(*ap, p.prog, arr, count, p.sm, p.diags, &out.rt);
+        out.ip = new_session(p, arr, count, &out.rt);
         for (usize i = 0; i < count; i = i + 1) { p.units.data[i].unit = arr[i]; };
         out.prog = &p;
         out.ready = out.ip != null;
@@ -965,7 +1036,7 @@ pub class Environment {
     bool session_bind(Session& s, c8* name, Value v) {
         using this;
         if !s.ready || s.ip == null { return false; };
-        interp::session_bind(*s.ip, *ap, libAether::v0::str::from_cstr(name), to_interp(v));
+        bind_session(*s.ip, libAether::v0::str::from_cstr(name), to_interp(v));
         return true;
     };
 
@@ -973,7 +1044,7 @@ pub class Environment {
         using this;
         if !s.ready || s.ip == null { return false; };
         for (usize i = 0; i < b.len; i = i + 1) {
-            interp::session_bind(*s.ip, *ap, b.items[i].name, to_interp(b.items[i].value));
+            bind_session(*s.ip, b.items[i].name, to_interp(b.items[i].value));
         };
         return true;
     };
@@ -990,16 +1061,16 @@ pub class Environment {
             out.message = libAether::v0::str::from_cstr("session is not ready");
             return false;
         };
-        text::tb_init(s.output);
+        s.output.init();
         interp::Value iv = interp::val_void();
         libAether::v0::str::StrView msg;
-        u32 code = interp::session_eval(*s.ip, *ap, libAether::v0::str::from_cstr(text), iv, msg);
+        u32 code = eval_session(*s.ip, libAether::v0::str::from_cstr(text), iv, msg);
         out.code = code;
         out.ok = code == 0;
         out.has_error = code != 0;
         out.val = from_interp(iv);
         out.message = msg;
-        out.output = text::tb_view(s.output);
+        out.output = s.output.view();
         return out.ok;
     };
 
@@ -1014,17 +1085,16 @@ pub class Environment {
         using this;
         return session_eval_text(s, code, out);
     };
-};
 
-// Full host preset for the CLI: unrestricted symbol/file access, extern("C")
-// allowed, wide limits, no output capture.
-pub Environment environment_full() {
-    Environment e = Environment();
-    e.overflow_cb = null;
-    e.unrestricted = true;
-    e.allow_extern_c = true;
-    e.capture_output = false;
-    e.limits = limits_full();
-    return e;
+    // Full host preset for the CLI: unrestricted symbol/file access,
+    // extern("C") allowed, wide limits, no output capture.
+    void make_full() {
+        using this;
+        overflow_cb = null;
+        unrestricted = true;
+        allow_extern_c = true;
+        capture_output = false;
+        limits = limits_full();
+    };
 };
 };

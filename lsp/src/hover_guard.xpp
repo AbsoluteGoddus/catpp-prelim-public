@@ -1,0 +1,437 @@
+// Hover guard: keeps type and trait hovers fast on large workspaces.
+// workspace::hover_json scans every token of every document to collect
+// extensions and trait links. That is fine for small workspaces, but on a
+// project with hundreds of files it resolves every identifier in the whole
+// workspace and stalls the server. For type-like hovers in a large workspace,
+// run the same hover code on a small filtered copy of the document list.
+// The wrapper also cleans up the type hover markdown: deduplicated extension
+// links, an `Extended by:` section, and the doc comment before that section.
+pub module lsp_hover_guard {
+    workspace::JsonWriter jw;
+    @static_root: true;
+
+comptime usize HG_SMALL_WORKSPACE = 64;
+
+bool hg_full_scan_kind(u32 k) {
+    return k == query::SK_CLASS || k == query::SK_STRUCT || k == query::SK_ENUM || k == query::SK_EXTENSION || k == query::SK_TRAIT;
+};
+
+bool hg_contains(libAether::v0::str::StrView text, libAether::v0::str::StrView needle) {
+    if needle.length == 0 { return true; }
+    if text.length < needle.length { return false; }
+    let first = u8(needle.data[0]);
+    let last = text.length - needle.length;
+    let i = usize(0);
+    while i <= last {
+        if u8(text.data[i]) == first {
+            let ok = true;
+            let k = usize(1);
+            while k < needle.length {
+                if u8(text.data[i + k]) != u8(needle.data[k]) { ok = false; break; };
+                k = k + 1;
+            };
+            if ok { return true; };
+        };
+        i = i + 1;
+    };
+    return false;
+};
+
+bool hg_in_names(libAether::v0::vec::Vec<libAether::v0::str::StrView>& names, libAether::v0::str::StrView s) {
+    for (usize i = 0; i < names.len; i = i + 1) {
+        if workspace::seq(names.data[i], s) { return true; }
+    };
+    return false;
+};
+
+bool hg_doc_relevant(query::Doc& od, libAether::v0::str::StrView tname, libAether::v0::vec::Vec<libAether::v0::str::StrView>& trait_names) {
+    if !hg_contains(od.text, tname) { return false; }
+    let i = usize(0);
+    while i < od.tokens.len {
+        token::Token t = od.tokens.items[i];
+        if t.kind == token::TokenKind::Ident && workspace::seq(t.text, tname) {
+            let lo = i;
+            let back = u32(0);
+            while lo > 0 && back < 32 {
+                token::TokenKind pk = od.tokens.items[lo - 1].kind;
+                if pk == token::TokenKind::Semi || pk == token::TokenKind::LBrace || pk == token::TokenKind::RBrace || pk == token::TokenKind::Eof { break; }
+                lo = lo - 1;
+                back = back + 1;
+            };
+            let has_extend = false;
+            let k = lo;
+            while k < i {
+                if od.tokens.items[k].kind == token::TokenKind::Ident && workspace::seqc(od.tokens.items[k].text, "extend") { has_extend = true; break; }
+                k = k + 1;
+            };
+            if has_extend {
+                let j = i + 1;
+                let fwd = u32(0);
+                while j < od.tokens.len && fwd < 32 {
+                    token::TokenKind fk = od.tokens.items[j].kind;
+                    if fk == token::TokenKind::Semi || fk == token::TokenKind::Eof || fk == token::TokenKind::LBrace { break; }
+                    if fk == token::TokenKind::Ident && workspace::seqc(od.tokens.items[j].text, "by") { return true; }
+                    j = j + 1;
+                    fwd = fwd + 1;
+                };
+            };
+            let k2 = lo;
+            while k2 < i {
+                if od.tokens.items[k2].kind == token::TokenKind::Ident && hg_in_names(trait_names, od.tokens.items[k2].text) { return true; }
+                k2 = k2 + 1;
+            };
+        };
+        i = i + 1;
+    };
+    return false;
+};
+
+bool hg_has_doc(libAether::v0::vec::Vec<u32>& docs, u32 di) {
+    for (usize i = 0; i < docs.len; i = i + 1) {
+        if docs.data[i] == di { return true; }
+    };
+    return false;
+};
+
+libAether::v0::str::StrView hg_hover_raw(Workspace& s, libAether::v0::alloc::Arena& a, json::JVal params) {
+    workspace::ensure_workspace(s, a);
+    if s.docs.len <= HG_SMALL_WORKSPACE { return workspace::hover_json(s, a, params); }
+    libAether::v0::str::StrView uri = lsp_common::td_uri(params);
+    i64 didx = workspace::find_doc(s, uri);
+    if didx < 0 { return workspace::hover_json(s, a, params); }
+    query::Doc& d = s.docs.data[usize(didx)];
+    u32 off = lsp_common::params_offset(d, params);
+    token::Token t = query::token_at(d, off);
+    if t.kind != token::TokenKind::Ident { return workspace::hover_json(s, a, params); }
+    let ti = query::token_lower_bound(d, t.span.start);
+    workspace::SymRef r = workspace::resolve_ref(s, d, ti, off, didx);
+    if !r.ok { return workspace::hover_json(s, a, params); }
+    query::Doc& sd = s.docs.data[usize(r.doc)];
+    query::Symbol& sym = sd.syms[usize(r.sym)];
+    if !hg_full_scan_kind(sym.kind) { return workspace::hover_json(s, a, params); }
+    let tname = sym.name;
+    // Names used by the relevance check and declaration lookup.
+    libAether::v0::vec::Vec<libAether::v0::str::StrView> trait_names;
+    trait_names.init();
+    libAether::v0::vec::Vec<libAether::v0::str::StrView> decl_names;
+    decl_names.init();
+    libAether::v0::vec::Vec<u32> decl_docs;
+    decl_docs.init();
+    for (usize di = 0; di < s.docs.len; di = di + 1) {
+        query::Doc& od = s.docs.data[di];
+        for (usize si = 0; si < od.sym_count; si = si + 1) {
+            query::Symbol& sy = od.syms[si];
+            if sy.kind == query::SK_TRAIT { trait_names.push(a, sy.name); }
+            if sy.kind == query::SK_TRAIT || sy.kind == query::SK_EXTENSION {
+                decl_names.push(a, sy.name);
+                decl_docs.push(a, u32(di));
+            };
+        };
+    };
+    libAether::v0::vec::Vec<u32> sel;
+    sel.init();
+    sel.push(a, u32(didx));
+    if u32(r.doc) != u32(didx) { sel.push(a, u32(r.doc)); }
+    for (usize di = 0; di < s.docs.len; di = di + 1) {
+        if hg_has_doc(sel, u32(di)) { continue; }
+        if hg_doc_relevant(s.docs.data[di], tname, trait_names) { sel.push(a, u32(di)); }
+    };
+    // Keep the declaration documents of referenced traits and extensions.
+    for (usize k = 0; k < decl_names.len; k = k + 1) {
+        let dd = decl_docs.data[k];
+        if hg_has_doc(sel, dd) { continue; }
+        libAether::v0::str::StrView nm = decl_names.data[k];
+        let found = false;
+        for (usize q = 0; q < sel.len; q = q + 1) {
+            if hg_contains(s.docs.data[usize(sel.data[q])].text, nm) { found = true; break; };
+        };
+        if found { sel.push(a, dd); }
+    };
+    libAether::v0::vec::Vec<query::Doc> sub;
+    sub.init();
+    for (usize q = 0; q < sel.len; q = q + 1) {
+        sub.push(a, s.docs.data[usize(sel.data[q])]);
+    };
+    libAether::v0::vec::Vec<query::Doc> saved = s.docs;
+    s.docs = sub;
+    libAether::v0::str::StrView res = workspace::hover_json(s, a, params);
+    s.docs = saved;
+    return res;
+};
+
+// ------------------------------------------------------------------ hover markdown
+
+libAether::v0::str::StrView hg_trim(libAether::v0::str::StrView s) {
+    let a = usize(0);
+    let b = s.length;
+    while a < b && (s.data[a] == 32 || s.data[a] == 9 || s.data[a] == 13 || s.data[a] == 10) { a = a + 1; };
+    while b > a && (s.data[b - 1] == 32 || s.data[b - 1] == 9 || s.data[b - 1] == 13 || s.data[b - 1] == 10) { b = b - 1; };
+    return libAether::v0::str::slice(s, a, b);
+};
+
+bool hg_blank(libAether::v0::str::StrView s) {
+    return hg_trim(s).length == 0;
+};
+
+bool hg_starts(libAether::v0::str::StrView s, libAether::v0::str::StrView p) {
+    if p.length > s.length { return false; }
+    for (usize i = 0; i < p.length; i = i + 1) {
+        if s.data[i] != p.data[i] { return false; }
+    };
+    return true;
+};
+
+i64 hg_find(libAether::v0::str::StrView h, libAether::v0::str::StrView n, usize from) {
+    if n.length == 0 { return i64(from); }
+    if h.length < n.length { return -1; }
+    let i = from;
+    let last = h.length - n.length;
+    while i <= last {
+        let ok = true;
+        let k = usize(0);
+        while k < n.length {
+            if h.data[i + k] != n.data[k] { ok = false; break; }
+            k = k + 1;
+        };
+        if ok { return i64(i); }
+        i = i + 1;
+    };
+    return -1;
+};
+
+i64 hg_last_char(libAether::v0::str::StrView s, u8 ch) {
+    let i = s.length;
+    while i > 0 {
+        i = i - 1;
+        if u8(s.data[i]) == ch { return i64(i); }
+    };
+    return -1;
+};
+
+libAether::v0::str::StrView hg_norm_uri(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView u) {
+    text::TextBuf b;
+    b.init();
+    let i = usize(0);
+    while i < u.length {
+        let c = u8(u.data[i]);
+        if c == 37 && i + 2 < u.length {
+            let c1 = u8(u.data[i + 1]);
+            let c2 = u8(u.data[i + 2]);
+            if c1 == 51 && (c2 == 97 || c2 == 65) {
+                b.putc(a, ':');
+                i = i + 3;
+                continue;
+            };
+        };
+        if c >= 65 && c <= 90 { c = c + 32; }
+        b.putc(a, c8(c));
+        i = i + 1;
+    };
+    return b.view();
+};
+
+libAether::v0::str::StrView hg_canon_url(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView url, libAether::v0::str::StrView cur_uri) {
+    let hash = hg_last_char(url, 35);
+    if hash < 0 { return url; }
+    let pathpart = libAether::v0::str::slice(url, 0, usize(hash));
+    let frag = libAether::v0::str::slice(url, usize(hash), url.length);
+    let np = hg_norm_uri(a, pathpart);
+    let nc = hg_norm_uri(a, cur_uri);
+    if !workspace::seq(np, nc) { return url; }
+    text::TextBuf b;
+    b.init();
+    b.view_add(a, cur_uri);
+    b.view_add(a, frag);
+    return b.view();
+};
+
+bool hg_is_ext_entry(libAether::v0::str::StrView t) {
+    return hg_starts(t, workspace::csv("- **extend** ")) || hg_starts(t, workspace::csv("- **trait** ")) || hg_starts(t, workspace::csv("- **attribute** ")) || hg_starts(t, workspace::csv("- **macro** "));
+};
+
+bool hg_is_member_entry(libAether::v0::str::StrView t) {
+    return hg_starts(t, workspace::csv("- `"));
+};
+
+bool hg_key_seen(libAether::v0::vec::Vec<libAether::v0::str::StrView>& keys, libAether::v0::str::StrView key) {
+    for (usize i = 0; i < keys.len; i = i + 1) {
+        if workspace::seq(keys.data[i], key) { return true; }
+    };
+    return false;
+};
+
+void hg_add_entry(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView line, libAether::v0::str::StrView cur_uri, libAether::v0::vec::Vec<libAether::v0::str::StrView>& entries, libAether::v0::vec::Vec<libAether::v0::str::StrView>& keys) {
+    let t = hg_trim(line);
+    let lb = hg_find(t, workspace::csv("["), 0);
+    let rb = hg_find(t, workspace::csv("]("), 0);
+    let rp = hg_find(t, workspace::csv(")"), 0);
+    if lb < 0 || rb < 0 || rp < 0 || usize(rb) <= usize(lb) + 1 || usize(rp) <= usize(rb) + 2 { return; }
+    let label = libAether::v0::str::slice(t, usize(lb) + 1, usize(rb));
+    let url = libAether::v0::str::slice(t, usize(rb) + 2, usize(rp));
+    let canon = hg_canon_url(a, url, cur_uri);
+    // Key: link label plus normalized declaration URL (path and #Lline:col).
+    text::TextBuf kb;
+    kb.init();
+    kb.view_add(a, label);
+    kb.putc(a, '|');
+    kb.view_add(a, hg_norm_uri(a, canon));
+    let key = kb.view();
+    if hg_key_seen(keys, key) { return; };
+    keys.push(a, key);
+    let is_ext = hg_starts(t, workspace::csv("- **extend** "));
+    if is_ext {
+        text::TextBuf eb;
+        eb.init();
+        eb.str(a, "- [");
+        eb.view_add(a, label);
+        eb.str(a, "](");
+        eb.view_add(a, canon);
+        eb.str(a, ")");
+        entries.push(a, eb.view());
+    } else {
+        entries.push(a, t);
+    };
+};
+
+libAether::v0::str::StrView hg_rewrite_md(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView md, libAether::v0::str::StrView cur_uri) {
+    libAether::v0::vec::Vec<libAether::v0::str::StrView> lines;
+    lines.init();
+    let pos = usize(0);
+    while pos <= md.length {
+        let nl = hg_find(md, workspace::csv("\n"), pos);
+        if nl < 0 {
+            lines.push(a, libAether::v0::str::slice(md, pos, md.length));
+            break;
+        };
+        lines.push(a, libAether::v0::str::slice(md, pos, usize(nl)));
+        pos = usize(nl) + 1;
+    };
+    let ext_i = i64(-1);
+    let mem_i = i64(-1);
+    let align_i = i64(-1);
+    for (usize i = 0; i < lines.len; i = i + 1) {
+        let t = hg_trim(lines.data[i]);
+        if workspace::seqc(t, "**Extensions:**") && ext_i < 0 { ext_i = i64(i); }
+        if workspace::seqc(t, "**Members:**") && mem_i < 0 { mem_i = i64(i); }
+        if hg_starts(t, workspace::csv("**Alignment:**")) && align_i < 0 { align_i = i64(i); }
+    };
+    let first_sec = usize(lines.len);
+    if ext_i >= 0 || mem_i >= 0 {
+        if ext_i >= 0 && (mem_i < 0 || ext_i < mem_i) { first_sec = usize(ext_i); }
+        else { first_sec = usize(mem_i); }
+    };
+    // Metadata lines: everything before the first section, or up to Alignment.
+    let meta_end = first_sec;
+    if ext_i < 0 && mem_i < 0 {
+        if align_i < 0 { return md; }
+        meta_end = usize(align_i) + 1;
+    };
+    while meta_end > 0 && hg_blank(lines.data[meta_end - 1]) { meta_end = meta_end - 1; };
+    text::TextBuf meta;
+    meta.init();
+    for (usize i = 0; i < meta_end; i = i + 1) {
+        if i != 0 { meta.putc(a, '\n'); }
+        meta.view_add(a, lines.data[i]);
+    };
+    libAether::v0::vec::Vec<libAether::v0::str::StrView> ext_entries;
+    ext_entries.init();
+    libAether::v0::vec::Vec<libAether::v0::str::StrView> keys;
+    keys.init();
+    libAether::v0::vec::Vec<libAether::v0::str::StrView> mem_entries;
+    mem_entries.init();
+    libAether::v0::vec::Vec<libAether::v0::str::StrView> doc_lines;
+    doc_lines.init();
+    let i = first_sec;
+    while i < lines.len {
+        let t = hg_trim(lines.data[i]);
+        if i64(i) == ext_i && workspace::seqc(t, "**Extensions:**") {
+            i = i + 1;
+            while i < lines.len && hg_blank(lines.data[i]) { i = i + 1; };
+            while i < lines.len && hg_is_ext_entry(hg_trim(lines.data[i])) {
+                hg_add_entry(a, lines.data[i], cur_uri, ext_entries, keys);
+                i = i + 1;
+            };
+            continue;
+        };
+        if i64(i) == mem_i && workspace::seqc(t, "**Members:**") {
+            i = i + 1;
+            while i < lines.len && hg_blank(lines.data[i]) { i = i + 1; };
+            while i < lines.len && hg_is_member_entry(hg_trim(lines.data[i])) {
+                mem_entries.push(a, hg_trim(lines.data[i]));
+                i = i + 1;
+            };
+            continue;
+        };
+        doc_lines.push(a, lines.data[i]);
+        i = i + 1;
+    };
+    let ds = usize(0);
+    let de = doc_lines.len;
+    while ds < de && hg_blank(doc_lines.data[ds]) { ds = ds + 1; };
+    while de > ds && hg_blank(doc_lines.data[de - 1]) { de = de - 1; };
+    text::TextBuf out;
+    out.init();
+    out.view_add(a, meta.view());
+    if de > ds {
+        out.str(a, "\n\n---\n\n");
+        for (usize di = ds; di < de; di = di + 1) {
+            if di != ds { out.putc(a, '\n'); }
+            out.view_add(a, doc_lines.data[di]);
+        };
+    };
+    if ext_entries.len > 0 || mem_entries.len > 0 {
+        out.str(a, "\n\n---\n\n");
+        if ext_entries.len > 0 {
+            out.str(a, "**Extended by:**\n\n");
+            for (usize ei = 0; ei < ext_entries.len; ei = ei + 1) {
+                if ei != 0 { out.putc(a, '\n'); }
+                out.view_add(a, ext_entries.data[ei]);
+            };
+        };
+        if mem_entries.len > 0 {
+            if ext_entries.len > 0 { out.str(a, "\n\n"); }
+            out.str(a, "**Members:**\n\n");
+            for (usize mi = 0; mi < mem_entries.len; mi = mi + 1) {
+                if mi != 0 { out.putc(a, '\n'); }
+                out.view_add(a, mem_entries.data[mi]);
+            };
+        };
+    };
+    return out.view();
+};
+
+libAether::v0::str::StrView hg_post_json(Workspace& s, libAether::v0::alloc::Arena& a, json::JVal params, libAether::v0::str::StrView raw) {
+    if raw.length == 0 || raw.data[0] != '{' { return raw; }
+    json::JVal root = json::parse(a, raw);
+    json::JVal contents = json::jget(root, "contents");
+    if contents.kind != json::JKind::Obj { return raw; }
+    json::JVal valj = json::jget(contents, "value");
+    if valj.kind != json::JKind::Str { return raw; }
+    let md = json::jstr(valj);
+    let is_type = hg_contains(md, workspace::csv("\n\n**struct** ")) || hg_contains(md, workspace::csv("\n\n**class** ")) || hg_contains(md, workspace::csv("\n\n**enum** ")) || hg_contains(md, workspace::csv("\n\n**trait** ")) || hg_contains(md, workspace::csv("\n\n**extension** "));
+    if !is_type { return raw; }
+    let has_sections = hg_contains(md, workspace::csv("**Extensions:**")) || hg_contains(md, workspace::csv("**Members:**"));
+    if !has_sections && !hg_contains(md, workspace::csv("**Alignment:**")) { return raw; }
+    libAether::v0::str::StrView uri = lsp_common::td_uri(params);
+    i64 didx = workspace::find_doc(s, uri);
+    if didx < 0 { return raw; }
+    query::Doc& d = s.docs.data[usize(didx)];
+    u32 off = lsp_common::params_offset(d, params);
+    token::Token t = query::token_at(d, off);
+    let newmd = hg_rewrite_md(a, md, d.uri);
+    text::TextBuf b;
+    b.init();
+    jw.str(a, b, "{\"contents\":{\"kind\":\"markdown\",\"value\":");
+    jw.sv(a, b, newmd);
+    jw.str(a, b, "},\"range\":");
+    b.view_add(a, workspace::range_json(a, d, t.span.start, t.span.end));
+    jw.str(a, b, "}");
+    return b.view();
+};
+
+pub libAether::v0::str::StrView hover_json(Workspace& s, libAether::v0::alloc::Arena& a, json::JVal params) {
+    let raw = hg_hover_raw(s, a, params);
+    return hg_post_json(s, a, params, raw);
+};
+
+};

@@ -43,34 +43,42 @@ pub libAether::v0::str::StrView csv(c8* s) { return libAether::v0::str::from_cst
 pub bool seq(libAether::v0::str::StrView a, libAether::v0::str::StrView b) { return libAether::v0::str::eq(a, b); };
 pub bool seqc(libAether::v0::str::StrView a, c8* b) { return text::sv_eq_cstr(a, b); };
 
-pub void o_str(libAether::v0::alloc::Arena& a, text::TextBuf& b, c8* s) {
-    text::tb_str(a, b, s);
+pub class JsonWriter {
+        public:
+    void str(libAether::v0::alloc::Arena& a, text::TextBuf& b, c8* s) {
+        using this;
+        b.str(a, s);
+    };
+    void sv(libAether::v0::alloc::Arena& a, text::TextBuf& b, libAether::v0::str::StrView s) {
+        using this;
+        b.json_string(a, s.data, s.length);
+    };
+    void num(libAether::v0::alloc::Arena& a, text::TextBuf& b, i64 v) {
+        using this;
+        b.add_i64(a, v);
+    };
+    void bool_(libAether::v0::alloc::Arena& a, text::TextBuf& b, bool v) {
+        using this;
+        if v { b.str(a, "true"); } else { b.str(a, "false"); };
+    };
 };
-pub void o_sv(libAether::v0::alloc::Arena& a, text::TextBuf& b, libAether::v0::str::StrView s) {
-    text::tb_json_string(a, b, s.data, s.length);
-};
-pub void o_num(libAether::v0::alloc::Arena& a, text::TextBuf& b, i64 v) {
-    text::tb_i64(a, b, v);
-};
-pub void o_bool(libAether::v0::alloc::Arena& a, text::TextBuf& b, bool v) {
-    if v { text::tb_str(a, b, "true"); } else { text::tb_str(a, b, "false"); };
-};
+pub JsonWriter jw;
 
 pub libAether::v0::str::StrView range_json(libAether::v0::alloc::Arena& a, query::Doc& d, u32 s, u32 e) {
     query::LspPos p1 = query::doc_pos(d, s);
     query::LspPos p2 = query::doc_pos(d, e);
     text::TextBuf b;
-    text::tb_init(b);
-    o_str(a, b, "{\"start\":{\"line\":");
-    o_num(a, b, i64(p1.line));
-    o_str(a, b, ",\"character\":");
-    o_num(a, b, i64(p1.character));
-    o_str(a, b, "},\"end\":{\"line\":");
-    o_num(a, b, i64(p2.line));
-    o_str(a, b, ",\"character\":");
-    o_num(a, b, i64(p2.character));
-    o_str(a, b, "}}");
-    return text::tb_view(b);
+    b.init();
+    jw.str(a, b, "{\"start\":{\"line\":");
+    jw.num(a, b, i64(p1.line));
+    jw.str(a, b, ",\"character\":");
+    jw.num(a, b, i64(p1.character));
+    jw.str(a, b, "},\"end\":{\"line\":");
+    jw.num(a, b, i64(p2.line));
+    jw.str(a, b, ",\"character\":");
+    jw.num(a, b, i64(p2.character));
+    jw.str(a, b, "}}");
+    return b.view();
 };
 
 // ------------------------------------------------------------------ UTF-8 paths and URIs
@@ -93,55 +101,55 @@ pub c8* uri_to_path(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView 
     };
     libAether::v0::str::StrView raw = libAether::v0::str::slice(uri, start, uri.length);
     text::TextBuf b;
-    text::tb_init(b);
+    b.init();
     usize i = 0;
     while i < raw.length {
         let c = u8(raw.data[i]);
         if c == 37 && i + 2 < raw.length {
             let hi = hexval(u8(raw.data[i + 1]));
             let lo = hexval(u8(raw.data[i + 2]));
-            text::tb_putc(a, b, c8(hi * 16 + lo));
+            b.putc(a, c8(hi * 16 + lo));
             i = i + 3;
         } else {
-            text::tb_putc(a, b, c8(c));
+            b.putc(a, c8(c));
             i = i + 1;
         };
     };
-    libAether::v0::str::StrView dec = text::tb_view(b);
+    libAether::v0::str::StrView dec = b.view();
     // `file:///C:/dir` and `file:///C%3A/dir` both become `C:/dir`.
     if dec.length > 2 && dec.data[0] == 47 && uri_alpha(u8(dec.data[1])) && dec.data[2] == 58 {
         dec = libAether::v0::str::slice(dec, 1, dec.length);
     };
     text::TextBuf out;
-    text::tb_init(out);
-    text::tb_view_add(a, out, dec);
-    text::tb_putc(a, out, 0);
+    out.init();
+    out.view_add(a, dec);
+    out.putc(a, 0);
     return out.data;
 };
 
 void put_pct(libAether::v0::alloc::Arena& a, text::TextBuf& b, u32 v) {
     c8* hex = "0123456789ABCDEF";
-    text::tb_putc(a, b, '%');
-    text::tb_putc(a, b, hex[usize((v / 16) % 16)]);
-    text::tb_putc(a, b, hex[usize(v % 16)]);
+    b.putc(a, '%');
+    b.putc(a, hex[usize((v / 16) % 16)]);
+    b.putc(a, hex[usize(v % 16)]);
 };
 
 pub libAether::v0::str::StrView path_to_uri(libAether::v0::alloc::Arena& a, c8* path, usize n) {
     text::TextBuf b;
-    text::tb_init(b);
+    b.init();
     let start = usize(0);
     if n > 2 && u8(path[0]) == 47 && uri_alpha(u8(path[1])) && u8(path[2]) == 58 { start = 1; };
-    if start == 0 && n > 0 && u8(path[0]) == 47 { o_str(a, b, "file://"); }
-    else { o_str(a, b, "file:///"); };
+    if start == 0 && n > 0 && u8(path[0]) == 47 { jw.str(a, b, "file://"); }
+    else { jw.str(a, b, "file:///"); };
     for (usize i = start; i < n; i = i + 1) {
         let c = u8(path[i]);
-        if c == 92 { text::tb_putc(a, b, '/'); }
+        if c == 92 { b.putc(a, '/'); }
         else if c == 32 { put_pct(a, b, 32); }
         else if c == 37 || c == 35 || c == 63 || c == 91 || c == 93 || c == 123 || c == 125 || c == 94 || c == 96 || c == 34 || c == 60 || c == 62 || c == 124 || c >= 128 {
             put_pct(a, b, u32(c));
-        } else { text::tb_putc(a, b, c8(c)); };
+        } else { b.putc(a, c8(c)); };
     };
-    return text::tb_view(b);
+    return b.view();
 };
 
 bool path_char_eq(u8 x, u8 y) {

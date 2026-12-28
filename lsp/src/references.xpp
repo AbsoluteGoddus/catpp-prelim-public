@@ -1,0 +1,201 @@
+// References, document highlights, prepareRename and rename.
+pub module lsp_references {
+    workspace::JsonWriter jw;
+    @static_root: true;
+
+bool is_local_symbol(query::Symbol& sym) {
+    if sym.kind == query::SK_PARAM || sym.kind == query::SK_TYPE_PARAM { return true; };
+    if sym.kind == query::SK_VARIABLE && sym.scope.length > 0 { return true; };
+    return false;
+};
+
+bool same_target_symbol(i64 target_doc, query::Symbol& target, i64 other_doc, query::Symbol& other, workspace::SymRef rr, workspace::SymRef tr) {
+    if target.kind != other.kind { return false; };
+    if !workspace::seq(target.name, other.name) { return false; };
+    if !workspace::seq(target.qname, other.qname) { return false; };
+    if is_local_symbol(target) {
+        return rr.doc == target_doc && tr.doc == target_doc && rr.sym == tr.sym;
+    };
+    return true;
+};
+
+bool token_is_decl_of(query::Doc& od, token::Token ot, query::Symbol& target) {
+    i64 si = query::sym_by_span(od, ot.span.start, ot.span.end, ot.text);
+    if si < 0 { return false; };
+    query::Symbol& os = od.syms[usize(si)];
+    return os.kind == target.kind && workspace::seq(os.qname, target.qname) && workspace::seq(os.name, target.name);
+};
+
+void write_ref_location(libAether::v0::alloc::Arena& a, text::TextBuf& b, query::Doc& od, token::Token ot, bool write) {
+    jw.str(a, b, "{\"uri\":");
+    jw.sv(a, b, od.uri);
+    jw.str(a, b, ",\"range\":");
+    b.view_add(a, workspace::range_json(a, od, ot.span.start, ot.span.end));
+    if write { jw.str(a, b, ",\"access\":\"write\"}"); } else { jw.str(a, b, ",\"access\":\"read\"}"); };
+};
+
+pub libAether::v0::str::StrView references_json(Workspace& s, libAether::v0::alloc::Arena& a, json::JVal params) {
+    workspace::ensure_workspace(s, a);
+    libAether::v0::str::StrView uri = lsp_common::td_uri(params);
+    query::Doc* dp = workspace::doc_at(s, a, uri);
+    i64 tdidx = workspace::find_doc(s, uri);
+    query::Doc& d = *dp;
+    u32 off = lsp_common::params_offset(d, params);
+    token::Token t = query::token_at(d, off);
+    if t.kind != token::TokenKind::Ident { return workspace::csv("[]"); };
+    workspace::SymRef target = lsp_common::resolve_token(s, d, tdidx, t, off);
+    if !target.ok { return workspace::csv("[]"); };
+    query::Doc& td = s.docs.data[usize(target.doc)];
+    query::Symbol& tsym = td.syms[usize(target.sym)];
+    let inc_decl = true;
+    json::JVal idc = json::jget(json::jget(params, "context"), "includeDeclaration");
+    if idc.kind == json::JKind::Bool { inc_decl = idc.b; };
+    text::TextBuf b;
+    b.init();
+    jw.str(a, b, "[");
+    let first = true;
+    for (usize di = 0; di < s.docs.len; di = di + 1) {
+        query::Doc& od = s.docs.data[di];
+        for (usize ti = 1; ti + 1 < od.tokens.len; ti = ti + 1) {
+            token::Token ot = od.tokens.items[ti];
+            if ot.kind != token::TokenKind::Ident || !workspace::seq(ot.text, t.text) { continue; };
+            workspace::SymRef rr = workspace::resolve_ref(s, od, ti, ot.span.start, i64(di));
+            if !rr.ok { continue; };
+            query::Symbol& osym = s.docs.data[usize(rr.doc)].syms[usize(rr.sym)];
+            if !same_target_symbol(target.doc, tsym, i64(di), osym, rr, target) { continue; };
+            let is_decl = token_is_decl_of(od, ot, tsym);
+            if is_decl && !inc_decl { continue; };
+            if !first { b.putc(a, ','); };
+            first = false;
+            let write = is_decl || lsp_common::token_is_write(od, ti);
+            write_ref_location(a, b, od, ot, write);
+        };
+    };
+    jw.str(a, b, "]");
+    return b.view();
+};
+
+pub libAether::v0::str::StrView document_highlight_json(Workspace& s, libAether::v0::alloc::Arena& a, json::JVal params) {
+    libAether::v0::str::StrView uri = lsp_common::td_uri(params);
+    query::Doc* dp = workspace::doc_at(s, a, uri);
+    i64 didx = workspace::find_doc(s, uri);
+    query::Doc& d = *dp;
+    u32 off = lsp_common::params_offset(d, params);
+    token::Token t = query::token_at(d, off);
+    if t.kind != token::TokenKind::Ident { return workspace::csv("[]"); };
+    workspace::SymRef target = lsp_common::resolve_token(s, d, didx, t, off);
+    if !target.ok { return workspace::csv("[]"); };
+    query::Symbol& tsym = s.docs.data[usize(target.doc)].syms[usize(target.sym)];
+    text::TextBuf b;
+    b.init();
+    jw.str(a, b, "[");
+    let first = true;
+    // Fast pre-filter: scan tokens by text first; only resolve matching names.
+    for (usize ti = 1; ti + 1 < d.tokens.len; ti = ti + 1) {
+        token::Token ot = d.tokens.items[ti];
+        if ot.kind != token::TokenKind::Ident || !workspace::seq(ot.text, t.text) { continue; };
+        workspace::SymRef rr = workspace::resolve_ref(s, d, ti, ot.span.start, didx);
+        if !rr.ok { continue; };
+        query::Symbol& osym = s.docs.data[usize(rr.doc)].syms[usize(rr.sym)];
+        if !same_target_symbol(target.doc, tsym, didx, osym, rr, target) { continue; };
+        let is_decl = token_is_decl_of(d, ot, tsym);
+        let write = is_decl || lsp_common::token_is_write(d, ti);
+        if !first { b.putc(a, ','); };
+        first = false;
+        jw.str(a, b, "{\"range\":");
+        b.view_add(a, workspace::range_json(a, d, ot.span.start, ot.span.end));
+        if write { jw.str(a, b, ",\"kind\":3}"); } else { jw.str(a, b, ",\"kind\":2}"); };
+    };
+    jw.str(a, b, "]");
+    return b.view();
+};
+
+pub libAether::v0::str::StrView prepare_rename_json(Workspace& s, libAether::v0::alloc::Arena& a, json::JVal params) {
+    workspace::ensure_workspace(s, a);
+    libAether::v0::str::StrView uri = lsp_common::td_uri(params);
+    query::Doc* dp = workspace::doc_at(s, a, uri);
+    i64 didx = workspace::find_doc(s, uri);
+    query::Doc& d = *dp;
+    u32 off = lsp_common::params_offset(d, params);
+    token::Token t = query::token_at(d, off);
+    if t.kind != token::TokenKind::Ident || lsp_common::is_keyword_sv(t.text) { return workspace::csv("null"); };
+    workspace::SymRef target = lsp_common::resolve_token(s, d, didx, t, off);
+    if !target.ok { return workspace::csv("null"); };
+    text::TextBuf b;
+    b.init();
+    jw.str(a, b, "{\"range\":");
+    b.view_add(a, workspace::range_json(a, d, t.span.start, t.span.end));
+    jw.str(a, b, ",\"placeholder\":");
+    jw.sv(a, b, t.text);
+    jw.str(a, b, "}");
+    return b.view();
+};
+
+pub libAether::v0::str::StrView rename_json(Workspace& s, libAether::v0::alloc::Arena& a, json::JVal params) {
+    workspace::ensure_workspace(s, a);
+    libAether::v0::str::StrView uri = lsp_common::td_uri(params);
+    query::Doc* dp = workspace::doc_at(s, a, uri);
+    i64 didx = workspace::find_doc(s, uri);
+    query::Doc& d = *dp;
+    u32 off = lsp_common::params_offset(d, params);
+    token::Token t = query::token_at(d, off);
+    libAether::v0::str::StrView nn = json::jstr(json::jget(params, "newName"));
+    if t.kind != token::TokenKind::Ident || lsp_common::is_keyword_sv(t.text) || !lsp_common::is_valid_identifier(nn) { return workspace::csv("null"); };
+    workspace::SymRef target = lsp_common::resolve_token(s, d, didx, t, off);
+    if !target.ok { return workspace::csv("null"); };
+    query::Doc& td = s.docs.data[usize(target.doc)];
+    query::Symbol& tsym = td.syms[usize(target.sym)];
+    text::TextBuf chg;
+    chg.init();
+    text::TextBuf dc;
+    dc.init();
+    let first_doc = true;
+    let first_doc_dc = true;
+    for (usize di = 0; di < s.docs.len; di = di + 1) {
+        query::Doc& od = s.docs.data[di];
+        text::TextBuf eb;
+        eb.init();
+        let first_edit = true;
+        for (usize ti = 1; ti + 1 < od.tokens.len; ti = ti + 1) {
+            token::Token ot = od.tokens.items[ti];
+            if ot.kind != token::TokenKind::Ident || !workspace::seq(ot.text, t.text) { continue; };
+            workspace::SymRef rr = workspace::resolve_ref(s, od, ti, ot.span.start, i64(di));
+            if !rr.ok { continue; };
+            query::Symbol& osym = s.docs.data[usize(rr.doc)].syms[usize(rr.sym)];
+            if !same_target_symbol(target.doc, tsym, i64(di), osym, rr, target) { continue; };
+            if !first_edit { eb.putc(a, ','); };
+            first_edit = false;
+            jw.str(a, eb, "{\"range\":");
+            eb.view_add(a, workspace::range_json(a, od, ot.span.start, ot.span.end));
+            jw.str(a, eb, ",\"newText\":");
+            jw.sv(a, eb, nn);
+            jw.str(a, eb, "}");
+        };
+        if !first_edit {
+            if !first_doc { chg.putc(a, ','); };
+            first_doc = false;
+            jw.sv(a, chg, od.uri);
+            jw.str(a, chg, ":[");
+            chg.view_add(a, eb.view());
+            jw.str(a, chg, "]");
+            if !first_doc_dc { dc.putc(a, ','); };
+            first_doc_dc = false;
+            jw.str(a, dc, "{\"textDocument\":{\"uri\":");
+            jw.sv(a, dc, od.uri);
+            jw.str(a, dc, ",\"version\":null},\"edits\":[");
+            dc.view_add(a, eb.view());
+            jw.str(a, dc, "]}");
+        };
+    };
+    if first_doc { return workspace::csv("null"); };
+    text::TextBuf b;
+    b.init();
+    jw.str(a, b, "{\"documentChanges\":[");
+    b.view_add(a, dc.view());
+    jw.str(a, b, "],\"changes\":{");
+    b.view_add(a, chg.view());
+    jw.str(a, b, "}}");
+    return b.view();
+};
+
+};

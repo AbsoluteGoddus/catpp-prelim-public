@@ -1,0 +1,155 @@
+// Folding ranges for declarations, function/macro bodies, comments and includes.
+pub module lsp_folding {
+    workspace::JsonWriter jw;
+    @static_root: true;
+
+void emit_fold(libAether::v0::alloc::Arena& a, text::TextBuf& b, bool& first, u32 sl, u32 el, c8* kind) {
+    if el <= sl { return; };
+    if !first { b.putc(a, ','); };
+    first = false;
+    jw.str(a, b, "{\"startLine\":");
+    jw.num(a, b, i64(sl));
+    jw.str(a, b, ",\"endLine\":");
+    jw.num(a, b, i64(el));
+    jw.str(a, b, ",\"kind\":");
+    jw.sv(a, b, workspace::csv(kind));
+    jw.str(a, b, "}");
+};
+
+u32 trim_start(u8* data, u32 s, u32 e) {
+    let i = s;
+    while i < e && (data[i] == 32 || data[i] == 9 || data[i] == 13) { i = i + 1; };
+    return i;
+};
+
+bool line_starts_word(u8* data, u32 s, u32 e, c8* word) {
+    let wlen = libAether::v0::str::cstr_len(word);
+    if usize(e - s) < wlen { return false; };
+    for (usize i = 0; i < wlen; i = i + 1) {
+        if data[s + i] != u8(word[i]) { return false; };
+    };
+    if usize(e - s) == wlen { return true; };
+    let c = data[s + wlen];
+    return c == 32 || c == 9 || c == 40 || c == 35;
+};
+
+bool line_is_include(u8* data, u32 s, u32 e) {
+    if line_starts_word(data, s, e, "@static_include") { return true; };
+    if line_starts_word(data, s, e, "#include") { return true; };
+    if line_starts_word(data, s, e, "include") { return true; };
+    if line_starts_word(data, s, e, "import") { return true; };
+    if line_starts_word(data, s, e, "@include") { return true; };
+    return false;
+};
+
+pub libAether::v0::str::StrView folding_range_json(Workspace& s, libAether::v0::alloc::Arena& a, json::JVal params) {
+    libAether::v0::str::StrView uri = lsp_common::td_uri(params);
+    query::Doc* dp = workspace::doc_at(s, a, uri);
+    query::Doc& d = *dp;
+    text::TextBuf b;
+    b.init();
+    jw.str(a, b, "[");
+    let first = true;
+    // 1. All brace blocks: declarations, function/macro bodies, emit blocks.
+    if d.brace_close != null {
+        for (usize i = 1; i + 1 < d.tokens.len; i = i + 1) {
+            token::Token t = d.tokens.items[i];
+            if t.kind != token::TokenKind::LBrace { continue; };
+            usize ci = usize(d.brace_close[i]);
+            if ci == 0 || ci >= d.tokens.len { continue; };
+            token::Token close_t = d.tokens.items[ci];
+            u32 sl = query::doc_pos(d, t.span.start).line;
+            u32 el = query::doc_pos(d, close_t.span.end).line;
+            emit_fold(a, b, first, sl, el, "region");
+        };
+    };
+    // 2. Comment blocks and 3. include/import regions, from raw lines.
+    u8* data = (u8*)d.text.data;
+    usize len = d.text.length;
+    let pos = usize(0);
+    u32 line = 0;
+    let in_line_comment = false;
+    u32 lc_start = 0;
+    u32 lc_end = 0;
+    let in_block_comment = false;
+    u32 bc_start = 0;
+    let in_imports = false;
+    u32 imp_start = 0;
+    u32 imp_end = 0;
+    while pos <= len {
+        let ls = pos;
+        while pos < len && data[pos] != 10 { pos = pos + 1; };
+        let le = pos;
+        if pos < len { pos = pos + 1; };
+        let ts = trim_start(data, u32(ls), u32(le));
+        let te = u32(le);
+        if in_block_comment {
+            let found_close = false;
+            let ci = ts;
+            while ci + 1 < te {
+                if data[ci] == 42 && data[ci + 1] == 47 { found_close = true; break; };
+                ci = ci + 1;
+            };
+            if found_close {
+                emit_fold(a, b, first, bc_start, line, "comment");
+                in_block_comment = false;
+            };
+            if in_line_comment {
+                emit_fold(a, b, first, lc_start, lc_end, "comment");
+                in_line_comment = false;
+            };
+            if in_imports {
+                emit_fold(a, b, first, imp_start, imp_end, "imports");
+                in_imports = false;
+            };
+            if ls == len { break; };
+            line = line + 1;
+            continue;
+        };
+        let is_line_comment = ts + 1 < te && data[ts] == 47 && data[ts + 1] == 47;
+        if is_line_comment {
+            if in_imports {
+                emit_fold(a, b, first, imp_start, imp_end, "imports");
+                in_imports = false;
+            };
+            if !in_line_comment { in_line_comment = true; lc_start = line; };
+            lc_end = line;
+        } else {
+            if in_line_comment {
+                emit_fold(a, b, first, lc_start, lc_end, "comment");
+                in_line_comment = false;
+            };
+            let has_import = line_is_include(data, ts, te);
+            if has_import {
+                if !in_imports { in_imports = true; imp_start = line; };
+                imp_end = line;
+            } else {
+                if in_imports {
+                    emit_fold(a, b, first, imp_start, imp_end, "imports");
+                    in_imports = false;
+                };
+            };
+            if ts + 1 < te && data[ts] == 47 && data[ts + 1] == 42 {
+                let found_close = false;
+                let ci = ts + 2;
+                while ci + 1 < te {
+                    if data[ci] == 42 && data[ci + 1] == 47 { found_close = true; break; };
+                    ci = ci + 1;
+                };
+                if !found_close {
+                    in_block_comment = true;
+                    bc_start = line;
+                };
+            };
+        };
+        if ls == len { break; };
+        line = line + 1;
+    };
+    if in_line_comment { emit_fold(a, b, first, lc_start, lc_end, "comment"); };
+    if in_imports { emit_fold(a, b, first, imp_start, imp_end, "imports"); };
+    if in_block_comment { emit_fold(a, b, first, bc_start, line, "comment"); };
+    jw.str(a, b, "]");
+    return b.view();
+};
+
+};

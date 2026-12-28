@@ -1,0 +1,839 @@
+/**
+ * xpp-showcase.xpp
+ *
+ * One standalone showcase file for the Catpp X++ plugin in RustRover/CLion.
+ * It mixes the language features that matter for highlighting and
+ * presentation: nested modules, traits, comptime macros, generics, enums,
+ * structs, classes, extensions, operators, error types, callbacks, strings,
+ * numbers, safe blocks and libAether calls.
+ *
+ * How to read this file:
+ *   - Open it alone in RustRover. Do not include it from main.xpp.
+ *   - Every section has a short comment that names what to look at.
+ *   - Comments like TODO and FIXME are part of the sample on purpose.
+ *
+ * TODO: add a section that shows the error operators once the compiler
+ *       supports `?` and `!` for real error types.
+ * FIXME: the enum struct section has no `tag` or `default:` variant yet,
+ *        because the compiler does not accept them today.
+ */
+// ============================================================================
+// Top level: C headers, the root module and the C entry point.
+// ============================================================================
+
+/*
+ * Block comment at file scope.
+ * A block comment is one token for the lexer; only `/*` and `*` `/` matter.
+ */
+
+@c_include: ["stdio.h", "string.h", "../include/csupport.h"];
+@static_include: [
+    "../include/libAether/v0/alloc.xpp",
+    "../include/libAether/v0/io.xpp",
+    "../include/libAether/v0/str.xpp"
+];
+
+/**
+ * The root module. `@static_root: true` makes this module the root of the
+ * file's module path, so nested modules are called as `markup::...`.
+ */
+pub module main {
+    @static_root: true;
+
+    /** C functions used directly by the showcase. `extern("C")` form. */
+    extern("C") {
+        i32 printf(c8* fmt, ...);
+        usize strlen(c8* s);
+    };
+
+    // Comptime values at module scope. They fold while the compiler runs.
+    comptime u32 SHOWCASE_REVISION = 3u32;
+    comptime u32 SHOWCASE_LIMIT = 64u32;
+
+    /**
+     * Block-trait macro applied to a whole module.
+     * It injects one extra public function into the decorated module.
+     */
+    comptime trait add_version() {
+        emit {
+            pub u32 version() { return SHOWCASE_REVISION; };
+        };
+    };
+
+    // The trait sits before `module`; its emitted `version()` becomes a member.
+    add_version module extras {
+        /** A private helper stays private to this module. */
+        u32 base() { return 1u32; };
+
+        /** Public entry into the decorated module. */
+        pub u32 answer() { return base() + 41u32; };
+    };
+
+    // ========================================================================
+    // module markup: types, traits, operators, comptime and text helpers
+    // ========================================================================
+    /** Lexing, parsing and formatting helpers for the showcase. */
+    pub module markup {
+        /** Nested namespaces: group constants and helpers without a module. */
+        pub namespace units {
+            /** Bytes in one kibibyte. */
+            pub u32 KIBIBYTE = 1024u32;
+
+            /** Nested namespace inside a namespace. */
+            pub namespace time {
+                pub u32 MS_PER_SECOND = 1000u32;
+            };
+
+            /** Converts a count of kibibytes to bytes, doubled. */
+            pub u32 double_kib(u32 n) { return n * KIBIBYTE * 2u32; };
+        };
+
+        // ---------------- debug level enum ----------------
+
+        /** Severity of one diagnostic line. A plain (non struct) enum. */
+        pub enum LogLevel {
+            Debug,
+            Info,
+            Warn,
+            Error
+        };
+
+        // ---------------- error types: enum structs ----------------
+
+        /** Why a number could not be parsed. Variants carry their own fields. */
+        pub enum struct ParseIssue {
+            Empty { };
+            BadDigit { u8 digit; usize at; };
+            TooLong { usize length; };
+        };
+
+        /**
+         * A tagged result used as an error type. Generic over the value type
+         * `T` and the error type `E`.
+         */
+        pub enum struct ParseOutcome<T: type, E: type> {
+            Ok { T value; };
+            Err { E error; };
+        };
+
+        /** A small dynamic value: payload variants with fields. */
+        pub enum struct CellValue {
+            Int { i64 ival; };
+            Float { f64 fval; };
+            Text { libAether::v0::str::StrView view; };
+            Nothing { };
+        };
+
+        // ---------------- comptime functions and values ----------------
+
+        /** Comptime factorial. The compiler evaluates it for known arguments. */
+        comptime u32 factorial(u32 n) {
+            if n < 2u32 { return 1u32; };
+            return n * factorial(n - 1u32);
+        };
+
+        /** Comptime global computed at compile time. */
+        comptime u32 FACT_5 = factorial(5u32);
+
+        /** Expression macro: the emitted expression is spliced into the body. */
+        comptime u32 doubled(u32 n) { return emit { n * 2u32 }; };
+
+        /** Statement macro: emits a local `capacity` into the caller block. */
+        comptime let with_capacity(u32 n) {
+            emit {
+                u32 capacity = n * 2u32;
+            };
+        };
+
+        /** Item macro: emits a public helper function into this module. */
+        comptime let define_limit_checks() {
+            emit {
+                pub bool fits_limit(usize length) { return length <= SHOWCASE_LIMIT; };
+            };
+        };
+
+        // The macro call at item position adds `fits_limit` to `markup`.
+        define_limit_checks();
+
+        // ---------------- block-trait macros ----------------
+
+        /**
+         * Block trait for a struct: adds `is_valid()`, which reads the
+         * `start` and `end` fields of the decorated type.
+         */
+        comptime trait bounded() {
+            emit {
+                pub bool is_valid() { return this->end >= this->start; };
+            };
+        };
+
+        /** Block trait with an argument: adds `delta` to the local `total`. */
+        comptime trait bump_by(i32 delta) {
+            emit {
+                total = total + delta;
+            };
+        };
+
+        /** Block trait that adds a `tag()` method to any decorated struct. */
+        comptime trait has_tag() {
+            emit {
+                pub u32 tag() { return 7u32; };
+            };
+        };
+
+        // ---------------- structs and traits ----------------
+
+        /**
+         * Half-open byte range [start, end).
+         * The `bounded` block trait adds `is_valid()` to this struct.
+         */
+        bounded struct GlyphSpan {
+            public:
+            u32 start;
+            u32 end;
+
+            public:
+            /** Constructor with two parameters. */
+            GlyphSpan(u32 s, u32 e) {
+                this->start = s;
+                this->end = e;
+            };
+
+            /** `using this;` lets the body read fields without `this->`. */
+            u32 length() {
+                using this;
+                return end - start;
+            };
+
+            bool is_empty() {
+                return this->start == this->end;
+            };
+        };
+
+        /** A packet whose payload is a string view. `has_tag` adds `tag()`. */
+        has_tag struct TaggedPacket {
+            public:
+            u32 id;
+            libAether::v0::str::StrView payload;
+        };
+
+        /** Extension contract: `require`, `provide` and `define` sections. */
+        pub extension Summable {
+            require: {
+                u32 length();
+            };
+            provide: {
+                /** Provided default; the type may override it. */
+                bool is_long() {
+                    using this;
+                    return length() >= 8u32;
+                };
+            };
+            define: {
+                /** Defined method, overload 1: no argument. */
+                u32 double_length() {
+                    using this;
+                    return length() * 2u32;
+                };
+                /** Defined method, overload 2: extra argument. */
+                u32 double_length(u32 extra) {
+                    using this;
+                    return length() * 2u32 + extra;
+                };
+            };
+        };
+
+        // Every GlyphSpan value now has `is_long` and `double_length`.
+        extend GlyphSpan by Summable;
+
+        // ---------------- generic types and templates ----------------
+
+        /** Generic box: one type parameter, a method and a method-level `U`. */
+        pub struct Slot<T: type> {
+            public:
+            T value;
+
+            public:
+            T get() {
+                using this;
+                return value;
+            };
+
+            T replace<U: type>(T next, U ignored) {
+                this->value = next;
+                return this->value;
+            };
+        };
+
+        /** Template with a trait bound: `T` must carry `has_tag` (`tag()`). */
+        pub u32 read_tag<T: has_tag>(T item) { return item.tag(); };
+
+        /** Generic identity template. */
+        pub T identity<T: type>(T x) { return x; };
+
+        /** Value-parameter template: rounds `value` up to a multiple of `N`. */
+        pub u32 round_up<N: u32>(u32 value) {
+            let rem = value % N;
+            if rem == 0u32 { return value; };
+            return value + (N - rem);
+        };
+
+        /** Generic add: the body only needs `+`, so any numeric `T` works. */
+        pub T add_values<T: type>(T a, T b) { return a + b; };
+
+        // ---------------- overloads, methods and a class ----------------
+
+        /** Overload 1: clamp an unsigned value. */
+        pub u32 clamp(u32 v, u32 lo, u32 hi) {
+            if v < lo { return lo; };
+            if v > hi { return hi; };
+            return v;
+        };
+
+        /** Overload 2: clamp a floating value. */
+        pub f64 clamp(f64 v, f64 lo, f64 hi) {
+            if v < lo { return lo; };
+            if v > hi { return hi; };
+            return v;
+        };
+
+        /** A run counter with a constructor and overloaded `add` methods. */
+        pub struct RunCounter {
+            public:
+            u32 value;
+
+            public:
+            RunCounter(u32 start) {
+                this->value = start;
+            };
+
+            /** Method overload 1. */
+            u32 add(u32 n) {
+                this->value = this->value + n;
+                return this->value;
+            };
+
+            /** Method overload 2: adds `n` a number of times. */
+            u32 add(u32 n, u32 times) {
+                for (u32 i = 0u32; i < times; i = i + 1u32) {
+                    this->value = this->value + n;
+                };
+                return this->value;
+            };
+
+            /** Method overload 3: floating point, does not change the state. */
+            f64 add(f64 n) {
+                return f64(this->value) + n;
+            };
+        };
+
+        /** A class with private state and public methods. */
+        pub class AuditLog {
+            private:
+            u32 lines;
+            u32 errors;
+
+            public:
+            AuditLog() {
+                this->lines = 0u32;
+                this->errors = 0u32;
+            };
+
+            void info(c8* msg) {
+                this->lines = this->lines + 1u32;
+                libAether::v0::io::out_line(msg);
+            };
+
+            void error(c8* msg) {
+                this->lines = this->lines + 1u32;
+                this->errors = this->errors + 1u32;
+                libAether::v0::io::err_line(msg);
+            };
+
+            u32 line_count() {
+                using this;
+                return lines;
+            };
+
+            u32 error_count() { return this->errors; };
+        };
+
+        // ---------------- operator overloads ----------------
+
+        /** Fixed point price; member operators `+`, `-`, `==` and `=>`. */
+        pub struct Price {
+            public:
+            i64 units;
+
+            public:
+            Price operator+(const Price& other) {
+                return Price { .units = this->units + other.units };
+            };
+
+            Price operator-(const Price& other) {
+                return Price { .units = this->units - other.units };
+            };
+
+            bool operator==(const Price& other) {
+                return this->units == other.units;
+            };
+
+            /** `=>` scales a price and returns plain integer units. */
+            i64 operator=>(i32 scale) {
+                return this->units * i64(scale);
+            };
+        };
+
+        /** Free operator: multiplies a price by an integer. */
+        pub Price operator*(const Price& price, i32 k) {
+            return Price { .units = price.units * i64(k) };
+        };
+
+        /** Helper that applies `operator=>` on a price value. */
+        pub i64 scale_price(Price price, i32 k) { return price => k; };
+
+        /** Helper that adds two prices with the member `operator+`. */
+        pub Price add_prices(Price left, Price right) { return left + right; };
+
+        // ---------------- callbacks and function pointers ----------------
+
+        /**
+         * Named callback. A callback receives the error value and cannot
+         * change what happens next.
+         */
+        pub void print_issue(ParseIssue issue) {
+            switch (issue) {
+                ParseIssue::Empty: { libAether::v0::io::err_line("parse: empty input"); };
+                ParseIssue::BadDigit: { libAether::v0::io::err_line("parse: bad digit"); };
+                ParseIssue::TooLong: { libAether::v0::io::err_line("parse: input too long"); };
+            };
+        };
+
+        /** Function-pointer signature alias: `issue_code_fn` is a type name. */
+        pub u32 issue_code(ParseIssue issue) {
+            switch (issue) {
+                ParseIssue::Empty: { return 1u32; };
+                ParseIssue::BadDigit: { return 2u32; };
+                ParseIssue::TooLong: { return 3u32; };
+            };
+            return 0u32;
+        } issue_code_fn;
+
+        /** Error handler that calls the given callback with the issue. */
+        pub void report_issue(ParseIssue issue, void(ParseIssue) on_issue) {
+            on_issue(issue);
+        };
+
+        /** Calls a `issue_code_fn` function pointer to classify an issue. */
+        pub u32 classify(ParseIssue issue, issue_code_fn fn) {
+            return fn(issue);
+        };
+
+        // ---------------- parsing with error values ----------------
+
+        /** Maximum accepted input length, used by `parse_u32`. */
+        pub u32 MAX_NUMBER_LEN = 12u32;
+
+        /**
+         * Parses an unsigned decimal number.
+         * On bad input it returns `ParseOutcome::Err` with a `ParseIssue`.
+         */
+        pub ParseOutcome<u32, ParseIssue> parse_u32(c8* text) {
+            libAether::v0::str::StrView view = libAether::v0::str::from_cstr(text);
+            if view.length == 0usize {
+                return ParseOutcome<u32, ParseIssue>::Err { .error = ParseIssue::Empty };
+            };
+            if view.length > usize(MAX_NUMBER_LEN) {
+                return ParseOutcome<u32, ParseIssue>::Err {
+                    .error = ParseIssue::TooLong { .length = view.length }
+                };
+            };
+            u32 acc = 0u32;
+            for (usize i = 0usize; i < view.length; i = i + 1usize) {
+                let digit = view.data[i];
+                if digit < '0' || digit > '9' {
+                    return ParseOutcome<u32, ParseIssue>::Err {
+                        .error = ParseIssue::BadDigit { .digit = u8(digit), .at = i }
+                    };
+                };
+                acc = acc * 10u32 + u32(digit - '0');
+            };
+            return ParseOutcome<u32, ParseIssue>::Ok { .value = acc };
+        };
+
+        /** Reads the payload of a parse outcome, or returns `fallback`. */
+        pub u32 unwrap_or(ParseOutcome<u32, ParseIssue> outcome, u32 fallback) {
+            switch (outcome) {
+                ParseOutcome<u32, ParseIssue>::Ok: { return outcome.value; };
+                ParseOutcome<u32, ParseIssue>::Err: { return fallback; };
+            };
+            return fallback;
+        };
+
+        /** Builds a `CellValue` variant from a string view. */
+        pub CellValue text_cell(c8* text) {
+            return CellValue::Text { .view = libAether::v0::str::from_cstr(text) };
+        };
+
+        /** Reads a payload field from a `CellValue` variant. */
+        pub usize cell_size(CellValue cell) {
+            switch (cell) {
+                CellValue::Text: { return cell.view.length; };
+                CellValue::Int: { return 1usize; };
+                CellValue::Float: { return 2usize; };
+                CellValue::Nothing: { return 0usize; };
+            };
+            return 0usize;
+        };
+
+        // ---------------- literals: strings, chars, numbers, null ----------------
+
+        /** Shows numeric literal forms, suffixes, booleans and `null`. */
+        pub u64 literal_samples() {
+            let decimal = 42u32;
+            let million = 1000000u32;
+            let wide = 5000000000u64;
+            let ten = 10u64;
+            let small = 7i8;
+            let ratio = 0.75f32;
+            let scale = 2.5f64;
+            let plain = 3.25;
+            let yes = true;
+            let no = false;
+            c8* missing = null;
+            let mut = 0u64;
+            if yes && !no { mut = mut + 1u64; };
+            if missing == null { mut = mut + 1u64; };
+            if decimal == 42u32 && million == 1000000u32 { mut = mut + 1u64; };
+            if wide > 4000000000u64 && ten == 10u64 && small == 7 { mut = mut + 1u64; };
+            if ratio < 1.0f32 && scale > plain { mut = mut + 1u64; };
+            return mut + wide % 1000u64;
+        };
+
+        /** Shows string and char literals with escape sequences. */
+        pub u64 text_literals() {
+            let newline = '\n';
+            let tab = '\t';
+            let nul = '\0';
+            let quote = '\'';
+            let backslash = '\\';
+            let greeting = "hello\tworld\n";
+            let escaped = "quote: \"hi\", slash: \\";
+            let windows = "line\r\n";
+            let empty = "";
+            let first = greeting[0];
+            let mut = 0u64;
+            if newline == '\n' && tab == '\t' { mut = mut + 1u64; };
+            if nul == '\0' && quote == '\'' && backslash == '\\' { mut = mut + 1u64; };
+            if first == 'h' { mut = mut + 1u64; };
+            return mut + u64(strlen(greeting)) + u64(strlen(escaped)) + u64(strlen(windows)) + u64(strlen(empty));
+        };
+
+        // ---------------- slices, references, safe and lax proof ----------------
+
+        /** Sums every entry of a `u32[]` slice. */
+        pub u32 sum_slice(u32[] values) {
+            u32 total = 0u32;
+            for (usize i = 0usize; i < values.length; i = i + 1usize) {
+                total = total + values[i];
+            };
+            return total;
+        };
+
+        /** Array literal passed to a slice parameter. */
+        pub u32 array_demo() {
+            let values = [u32(10), u32(20), u32(30)];
+            return sum_slice(values);
+        };
+
+        /** Swaps two values through `&` references. */
+        pub void swap_u32(u32& a, u32& b) {
+            u32 temp = a;
+            a = b;
+            b = temp;
+        };
+
+        /** Reads a string view through a read-only reference. */
+        pub usize view_length(const libAether::v0::str::StrView& view) {
+            return view.length;
+        };
+
+        /** `safe` block: checked arithmetic and suffixed literals. */
+        pub u32 checked_increment(u32 value) {
+            safe {
+                u32 next = value + 1u32;
+                return next;
+            };
+        };
+
+        /** `lax proof` block: a trusted fact with its reason string. */
+        pub u32 trusted_length(c8* text) {
+            u32 length = 0u32;
+            lax proof("input comes from the reviewed configuration table") {
+                length = u32(strlen(text));
+            };
+            return length + 1u32;
+        };
+
+        // ---------------- contracts: start, end and #res ----------------
+
+        /**
+         * Adds one to `value` with a contract.
+         * `§1` checks the input at start and the result at end.
+         */
+        pub u32 contract_increment(u32 value) {
+            §1: {
+                start: { u32 before = value; before <= 1000u32; };
+                end: { #res == before + 1u32; };
+            };
+            return value + 1u32;
+        };
+
+        /**
+         * Doubles `value` with a contract that shows what `end` sees.
+         * `§2` checks `#res` directly, without a saved copy.
+         */
+        pub u32 contract_double(u32 value) {
+            §2: {
+                end: { #res >= value; #res == value * 2u32; };
+            };
+            return value * 2u32;
+        };
+
+        // ---------------- functions that use the features above ----------------
+
+        /** Applies the `bump_by` block trait to a plain block. */
+        pub i32 bump_total(i32 start) {
+            i32 total = start;
+            bump_by(10) {
+                total = total * 2;
+            };
+            return total;
+        };
+
+        /** Calls the statement macro and reads the emitted local. */
+        pub u32 capacity_demo() {
+            with_capacity(16u32);
+            return capacity + doubled(4u32);
+        };
+
+        /** Many parameter kinds in one signature. */
+        pub i64 mixed_params(u32 count, u32& inout, const Price& price, u32[] values, void(ParseIssue) on_issue, c8* label) {
+            inout = inout + count;
+            on_issue(ParseIssue::Empty);
+            return i64(inout) + price.units + i64(values.length) + i64(strlen(label));
+        };
+
+        /** Exercises structs, extensions, generics, operators and callbacks. */
+        pub u32 markup_demo() {
+            GlyphSpan span = GlyphSpan(4u32, 12u32);
+            if !span.is_valid() { return 1u32; };
+            if span.is_empty() { return 2u32; };
+
+            // Extension methods: provided default and two defined overloads.
+            let long_enough = span.is_long();
+            let doubled_len = span.double_length() + span.double_length(2u32);
+
+            // Trait-bound template needs explicit type arguments.
+            let packet = TaggedPacket { .id = 9u32, .payload = libAether::v0::str::from_cstr("payload") };
+            let tag = read_tag<TaggedPacket>(packet);
+
+            // Generic struct, generic method and explicit type arguments.
+            let slot = Slot<u32> { .value = 41u32 };
+            let old = slot.replace<u64>(42u32, 1u64);
+            let ident = identity<u64>(5u64);
+            let rounded = round_up<8>(13u32);
+            let sum64 = add_values<u64>(1u64, 2u64);
+
+            // Overloads resolved by argument type.
+            let c1 = clamp(25u32, 1u32, 10u32);
+            let c2 = clamp(0.5f64, 1.0f64, 10.0f64);
+
+            // Counter: constructor plus three `add` overloads.
+            RunCounter counter = RunCounter(5u32);
+            let a1 = counter.add(3u32);
+            let a2 = counter.add(2u32, 4u32);
+            let a3 = counter.add(1.5);
+
+            // Operators: member `+`, `-`, `==`, `=>` and free `*`.
+            let p1 = Price { .units = 120i64 };
+            let p2 = Price { .units = 30i64 };
+            let p3 = (p1 - p2) * 2;
+            let same = p3 == Price { .units = 180i64 };
+            let scaled = p3 => 3;
+
+            // Callbacks: named function, local lambda and function pointer.
+            report_issue(ParseIssue::TooLong { .length = 20usize }, &print_issue);
+            let on_issue = (ParseIssue issue) => { u32 code = issue_code(issue); };
+            report_issue(ParseIssue::Empty, on_issue);
+            issue_code_fn code_fn = &issue_code;
+            let code = classify(ParseIssue::BadDigit { .digit = 9u8, .at = 3usize }, code_fn);
+
+            // Comptime local value.
+            comptime u32 local_fact = factorial(4u32);
+
+            // Function with many parameter kinds: value, ref, const ref,
+            // slice, callback and C string.
+            let pair = [u32(1), u32(2)];
+            let inout = 1u32;
+            let blended = mixed_params(2u32, inout, p1, pair, &print_issue, "mix");
+
+            let mut = a1 + a2 + tag + old + u32(ident) + rounded + c1 + code;
+            if long_enough { mut = mut + 1u32; };
+            if same { mut = mut + u32(scaled); };
+            if blended > 0i64 { mut = mut + 1u32; };
+            return mut + doubled_len + u32(c2) + u32(a3) + local_fact + u32(FACT_5);
+        };
+    };
+
+    // ========================================================================
+    // module printer: output and libAether calls
+    // ========================================================================
+    /** Output helpers that use libAether and the `markup` module. */
+    pub module printer {
+        /** Writes a labelled string view with libAether I/O functions. */
+        pub void write_line(c8* label, libAether::v0::str::StrView value) {
+            libAether::v0::io::out(label);
+            libAether::v0::io::out(": ");
+            libAether::v0::io::out_n(value.data, value.length);
+            libAether::v0::io::out_line("");
+        };
+
+        /** Slices a string view and passes the tail to `write_line`. */
+        pub void write_tail(c8* raw, usize from) {
+            let view = libAether::v0::str::from_cstr(raw);
+            if from >= view.length { return; };
+            let tail = libAether::v0::str::slice(view, from, view.length);
+            write_line("tail", tail);
+        };
+
+        /** Arena allocation with libAether: reserves a zeroed byte buffer. */
+        pub u64 arena_demo(usize bytes) {
+            let arena = libAether::v0::alloc::arena_new();
+            let raw = libAether::v0::alloc::arena_alloc_bytes(arena, bytes, 8usize);
+            if raw == null { return 0u64; };
+            return u64(bytes);
+        };
+
+        /** Intro banner. */
+        pub void banner(c8* name) {
+            libAether::v0::io::out_line("== X++ showcase ==");
+            libAether::v0::io::out_line(name);
+        };
+    };
+
+    /** Calls into `markup` and adds one extra unit. */
+    pub u32 slice_with_extra(u32 extra) {
+        let values = [u32(1), u32(2), u32(3)];
+        return markup::sum_slice(values) + extra;
+    };
+
+    // ========================================================================
+    // Entry point: calls into the nested modules.
+    // ========================================================================
+
+    /**
+     * Entry point. It calls into `markup`, `printer` and `extras` so that
+     * completion, hover, go to definition and inlay hints have real targets.
+     */
+    pub i32 main(i32 argc, c8** argv) {
+        printer::banner("xpp-showcase.xpp");
+
+        // Nested namespaces and nested namespace values.
+        let kib = markup::units::KIBIBYTE;
+        let ms = markup::units::time::MS_PER_SECOND;
+        let bytes = markup::units::double_kib(2u32);
+
+        // Enum value and enum struct payload.
+        let level = markup::LogLevel::Info;
+        switch (level) {
+            markup::LogLevel::Debug: { libAether::v0::io::out_line("level: debug"); };
+            markup::LogLevel::Info: { libAether::v0::io::out_line("level: info"); };
+            markup::LogLevel::Warn: { libAether::v0::io::out_line("level: warn"); };
+            markup::LogLevel::Error: { libAether::v0::io::out_line("level: error"); };
+        };
+
+        // Parse with an error-carrying return type.
+        let good = markup::parse_u32("1234");
+        let number = markup::unwrap_or(good, 0u32);
+        let bad = markup::parse_u32("12x4");
+        let fallback = markup::unwrap_or(bad, 99u32);
+        if fallback == 99u32 {
+            markup::print_issue(markup::ParseIssue::BadDigit { .digit = 120u8, .at = 2usize });
+        };
+
+        // Enum struct payload access through a switch.
+        let cell = markup::text_cell("hello, showcase");
+        let size = markup::cell_size(cell);
+
+        // Class with private fields and public methods.
+        markup::AuditLog log;
+        log.info("markup demo started");
+        log.info("parse ok");
+
+        // libAether string views.
+        let full = libAether::v0::str::from_cstr("showcase/file.xpp");
+        let is_xpp = libAether::v0::str::starts_with(full, libAether::v0::str::from_cstr("showcase"));
+        printer::write_line("input", full);
+        printer::write_tail("showcase/file.xpp", 9usize);
+
+        // Slices, references, arrays and trait-bound calls.
+        let nums = [u32(4), u32(8), u32(15), u32(16)];
+        let total = markup::sum_slice(nums);
+        let left = 3u32;
+        let right = 7u32;
+        markup::swap_u32(left, right);
+        let view_len = markup::view_length(full);
+
+        // Operators, `=>` and overloads.
+        let one = markup::Price { .units = 10i64 };
+        let two = markup::Price { .units = 4i64 };
+        let total_price = markup::add_prices(one, two);
+        let scaled = markup::scale_price(total_price, 5);
+        let clamped = markup::clamp(40u32, 2u32, 9u32);
+        let alias_sum = slice_with_extra(3u32);
+
+        // Macro-generated helper and character aliases.
+        let fits = markup::fits_limit(12usize);
+        let bump = markup::bump_total(3);
+        let cap = markup::capacity_demo();
+        let samples = markup::literal_samples() + markup::text_literals();
+        let arena_bytes = printer::arena_demo(32usize);
+        let body = markup::markup_demo();
+
+        // Safe and lax proof blocks.
+        let checked = markup::checked_increment(41u32);
+        let trusted = markup::trusted_length("checked");
+
+        // Contracts: start, end and #res.
+        let inc_contract = markup::contract_increment(41u32);
+        let dbl_contract = markup::contract_double(21u32);
+        let version = extras::version();
+        let base = extras::answer();
+        let argc_ok = argc >= 0;
+
+        // `foreach` over a range.
+        let range_sum = 0u32;
+        foreach i in 0..4 {
+            range_sum = range_sum + u32(i);
+        };
+
+        printer::write_line("done", libAether::v0::str::from_cstr("ok"));
+
+        // Sanity checks: a failure prints a line and returns 1.
+        if number != 1234u32 || fallback != 99u32 { libAether::v0::io::err_line("parse check failed"); return 1; };
+        if size != 15usize || view_len != 17usize { libAether::v0::io::err_line("size check failed"); return 1; };
+        if total != 43u32 || left != 7u32 || right != 3u32 { libAether::v0::io::err_line("slice/ref check failed"); return 1; };
+        if clamped != 9u32 || alias_sum != 9u32 { libAether::v0::io::err_line("clamp check failed"); return 1; };
+        if scaled != 70i64 || !is_xpp { libAether::v0::io::err_line("operator check failed"); return 1; };
+        if !fits || bump != 16 || cap != 40u32 { libAether::v0::io::err_line("macro check failed"); return 1; };
+        if kib != 1024u32 || ms != 1000u32 || bytes != 4096u32 { libAether::v0::io::err_line("namespace check failed"); return 1; };
+        if checked != 42u32 || trusted != 8u32 { libAether::v0::io::err_line("safe check failed"); return 1; };
+        if inc_contract != 42u32 || dbl_contract != 42u32 { libAether::v0::io::err_line("contract check failed"); return 1; };
+        if version != SHOWCASE_REVISION || base != 42u32 { libAether::v0::io::err_line("trait module check failed"); return 1; };
+        if range_sum != 6u32 || samples == 0u64 || arena_bytes != 32u64 || body == 0u32 { libAether::v0::io::err_line("call check failed"); return 1; };
+        if log.line_count() != 2u32 || !argc_ok { libAether::v0::io::err_line("log check failed"); return 1; };
+        libAether::v0::io::out_line("showcase ok");
+        return 0;
+    };
+};

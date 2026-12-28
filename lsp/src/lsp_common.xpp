@@ -1,0 +1,248 @@
+// Shared helpers for the standard LSP editor features.
+// The modules under lsp/src/ use these helpers so each feature stays small
+// and readable. Existing workspace request handlers keep their own helpers.
+pub module lsp_common {
+    @static_root: true;
+
+pub libAether::v0::str::StrView td_uri(json::JVal params) {
+    return json::jstr(json::jget(json::jget(params, "textDocument"), "uri"));
+};
+
+pub u32 params_offset(query::Doc& d, json::JVal params) {
+    json::JVal posj = json::jget(params, "position");
+    u32 line = u32(json::jint(json::jget(posj, "line"), 0));
+    u32 ch = u32(json::jint(json::jget(posj, "character"), 0));
+    return query::pos_offset(d.text, line, ch);
+};
+
+pub u32 line_of_offset(query::Doc& d, u32 off) {
+    return query::doc_pos(d, off).line;
+};
+
+pub u32 token_index_of(query::Doc& d, token::Token t) {
+    return u32(query::token_lower_bound(d, t.span.start));
+};
+
+pub bool is_keyword_sv(libAether::v0::str::StrView s) {
+    return token::token_is_keyword(s) || workspace::seqc(s, "trait");
+};
+
+pub bool is_ident_start(u8 c) {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+};
+
+pub bool is_ident_continue(u8 c) {
+    return is_ident_start(c) || (c >= 48 && c <= 57);
+};
+
+pub bool is_valid_identifier(libAether::v0::str::StrView s) {
+    if s.length == 0 { return false; };
+    if !is_ident_start(u8(s.data[0])) { return false; };
+    if is_keyword_sv(s) { return false; };
+    for (usize i = 1; i < s.length; i = i + 1) {
+        if !is_ident_continue(u8(s.data[i])) { return false; };
+    };
+    return true;
+};
+
+pub workspace::SymRef resolve_token(Workspace& s, query::Doc& d, i64 didx, token::Token t, u32 off) {
+    workspace::SymRef none = workspace::SymRef { .ok = false, .doc = -1, .sym = -1 };
+    if t.kind != token::TokenKind::Ident { return none; };
+    usize ti = query::token_lower_bound(d, t.span.start);
+    return workspace::resolve_ref(s, d, ti, off, didx);
+};
+
+pub workspace::SymRef resolve_at(Workspace& s, query::Doc& d, i64 didx, u32 off) {
+    token::Token t = query::token_at(d, off);
+    return resolve_token(s, d, didx, t, off);
+};
+
+pub bool symbol_is_macro(query::Symbol& sym) {
+    return sym.kind == query::SK_FUNCTION && (sym.flags & query::SF_COMPTIME) != 0;
+};
+
+pub bool is_type_symbol_kind(u32 k) {
+    return k == query::SK_STRUCT || k == query::SK_CLASS || k == query::SK_ENUM || k == query::SK_TRAIT || k == query::SK_EXTENSION;
+};
+
+pub bool is_member_container_kind(u32 k) {
+    return k == query::SK_STRUCT || k == query::SK_CLASS || k == query::SK_ENUM || k == query::SK_EXTENSION || k == query::SK_TRAIT;
+};
+
+// True when a token occurrence is an obvious write target (assignment or
+// increment/decrement). Declarations are handled separately.
+pub bool token_is_write(query::Doc& d, usize ti) {
+    if ti + 1 < d.tokens.len {
+        token::TokenKind nk = d.tokens.items[ti + 1].kind;
+        if nk == token::TokenKind::Assign || nk == token::TokenKind::PlusEq || nk == token::TokenKind::MinusEq || nk == token::TokenKind::StarEq || nk == token::TokenKind::SlashEq || nk == token::TokenKind::PercentEq || nk == token::TokenKind::AmpEq || nk == token::TokenKind::PipeEq || nk == token::TokenKind::CaretEq || nk == token::TokenKind::PlusPlus || nk == token::TokenKind::MinusMinus {
+            return true;
+        };
+    };
+    if ti > 0 {
+        token::TokenKind pk = d.tokens.items[ti - 1].kind;
+        if pk == token::TokenKind::PlusPlus || pk == token::TokenKind::MinusMinus { return true; };
+    };
+    return false;
+};
+
+pub u8 ascii_lower(u8 c) {
+    if c >= 65 && c <= 90 { return u8(c + 32); };
+    return c;
+};
+
+pub bool ascii_ci_equal(libAether::v0::str::StrView a, libAether::v0::str::StrView b) {
+    if a.length != b.length { return false; };
+    for (usize i = 0; i < a.length; i = i + 1) {
+        if ascii_lower(u8(a.data[i])) != ascii_lower(u8(b.data[i])) { return false; };
+    };
+    return true;
+};
+
+pub bool ascii_ci_starts(libAether::v0::str::StrView hay, libAether::v0::str::StrView pre) {
+    if pre.length > hay.length { return false; };
+    for (usize i = 0; i < pre.length; i = i + 1) {
+        if ascii_lower(u8(hay.data[i])) != ascii_lower(u8(pre.data[i])) { return false; };
+    };
+    return true;
+};
+
+pub i64 ascii_ci_find(libAether::v0::str::StrView hay, libAether::v0::str::StrView needle, usize from) {
+    if needle.length == 0 { return i64(from); };
+    if needle.length > hay.length || from > hay.length { return -1; };
+    if needle.length > hay.length - from { return -1; };
+    for (usize i = from; i + needle.length <= hay.length; i = i + 1) {
+        let ok = true;
+        for (usize k = 0; k < needle.length; k = k + 1) {
+            if ascii_lower(u8(hay.data[i + k])) != ascii_lower(u8(needle.data[k])) { ok = false; break; };
+        };
+        if ok { return i64(i); };
+    };
+    return -1;
+};
+
+// Fuzzy match score: larger is better, 0 means no match.
+// Exact name > prefix > substring > subsequence.
+pub i32 fuzzy_score(libAether::v0::str::StrView target, libAether::v0::str::StrView query) {
+    if query.length == 0 { return 1; };
+    if target.length == 0 || query.length > target.length { return 0; };
+    if ascii_ci_equal(target, query) { return 10000; };
+    if ascii_ci_starts(target, query) { return 8000 - i32(target.length - query.length); };
+    i64 sub = ascii_ci_find(target, query, 0);
+    if sub >= 0 { return 6000 - i32(sub); };
+    // Subsequence match with a gap penalty.
+    let qi = usize(0);
+    let last = usize(0);
+    let gaps = u32(0);
+    let started = false;
+    for (usize ti = 0; ti < target.length && qi < query.length; ti = ti + 1) {
+        if ascii_lower(u8(target.data[ti])) == ascii_lower(u8(query.data[qi])) {
+            if started {
+                let gap = u32(ti - last - 1);
+                if gap > 0 { gaps = gaps + gap; };
+            };
+            started = true;
+            last = ti;
+            qi = qi + 1;
+        };
+    };
+    if qi == query.length {
+        let score = i32(3000) - i32(gaps * 6) - i32(target.length);
+        if score < 1 { score = 1; };
+        return score;
+    };
+    return 0;
+};
+
+pub u32 edit_distance(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView x, libAether::v0::str::StrView y) {
+    usize n = x.length;
+    usize m = y.length;
+    if n == 0 { return u32(m); };
+    if m == 0 { return u32(n); };
+    if n > 64 { n = 64; };
+    if m > 64 { m = 64; };
+    u32* prev = libAether::v0::alloc::arena_alloc_type<u32>(a, m + 1);
+    u32* cur = libAether::v0::alloc::arena_alloc_type<u32>(a, m + 1);
+    if prev == null || cur == null { return 64; };
+    for (usize j = 0; j <= m; j = j + 1) { prev[j] = u32(j); };
+    for (usize i = 1; i <= n; i = i + 1) {
+        cur[0] = u32(i);
+        for (usize j = 1; j <= m; j = j + 1) {
+            u32 cost = 1;
+            if ascii_lower(u8(x.data[i - 1])) == ascii_lower(u8(y.data[j - 1])) { cost = 0; };
+            u32 del = prev[j] + 1;
+            u32 ins = cur[j - 1] + 1;
+            u32 sub = prev[j - 1] + cost;
+            u32 best = del;
+            if ins < best { best = ins; };
+            if sub < best { best = sub; };
+            cur[j] = best;
+        };
+        for (usize j = 0; j <= m; j = j + 1) { prev[j] = cur[j]; };
+    };
+    return prev[m];
+};
+
+// Returns the trimmed decoded value of a string token (quotes removed).
+pub libAether::v0::str::StrView string_token_value(token::Token t) {
+    if t.decoded.length > 0 { return t.decoded; };
+    if t.text.length >= 2 {
+        let f = u8(t.text.data[0]);
+        let l = u8(t.text.data[t.text.length - 1]);
+        if (f == 34 && l == 34) || (f == 39 && l == 39) {
+            return libAether::v0::str::slice(t.text, 1, t.text.length - 1);
+        };
+    };
+    return t.text;
+};
+
+// Resolves an include path relative to the including file, then workspace
+// roots and their include directories.
+pub bool resolve_include(Workspace& s, libAether::v0::alloc::Arena& a, query::Doc& d, libAether::v0::str::StrView rel, libAether::v0::str::StrView& out) {
+    if rel.length == 0 { return false; };
+    let dir = workspace::esv();
+    let de = usize(0);
+    for (usize k = 0; k < d.path.length; k = k + 1) {
+        let c = u8(d.path.data[k]);
+        if c == '/' || c == 92 { de = k + 1; };
+    };
+    if de > 0 { dir = libAether::v0::str::slice(d.path, 0, de); };
+    let looks_abs = rel.data[0] == '/' || rel.data[0] == 92 || (rel.length > 2 && rel.data[1] == ':');
+    if looks_abs {
+        let nv = workspace::normalize_path(a, rel);
+        if workspace::resolve_under(a, workspace::esv(), nv, out) { return true; };
+        return false;
+    };
+    if workspace::resolve_under(a, dir, rel, out) { return true; };
+    for (usize wi = 0; wi < s.ws_paths.len; wi = wi + 1) {
+        if workspace::resolve_under(a, s.ws_paths.data[wi], rel, out) { return true; };
+        text::TextBuf ib;
+        ib.init();
+        ib.view_add(a, s.ws_paths.data[wi]);
+        ib.str(a, "/include");
+        if workspace::resolve_under(a, ib.view(), rel, out) { return true; };
+    };
+    if s.root_path != null {
+        libAether::v0::str::StrView rootv = libAether::v0::str::from_cstr(s.root_path);
+        if workspace::resolve_under(a, rootv, rel, out) { return true; };
+        text::TextBuf ib;
+        ib.init();
+        ib.view_add(a, rootv);
+        ib.str(a, "/include");
+        if workspace::resolve_under(a, ib.view(), rel, out) { return true; };
+    };
+    return false;
+};
+
+pub bool is_include_string_token(query::Doc& d, usize ti) {
+    return workspace::token_is_include_string(d, ti);
+};
+
+pub void write_range(libAether::v0::alloc::Arena& a, text::TextBuf& b, query::Doc& d, u32 s, u32 e) {
+    b.view_add(a, workspace::range_json(a, d, s, e));
+};
+
+pub void write_location(libAether::v0::alloc::Arena& a, text::TextBuf& b, query::Doc& d, u32 s, u32 e) {
+    b.view_add(a, workspace::location_obj(a, d, s, e));
+};
+
+};

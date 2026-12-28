@@ -30,23 +30,23 @@ libAether::v0::str::StrView dir_of(c8* path) {
 
 c8* join_normalise(libAether::v0::str::StrView dir, libAether::v0::str::StrView rel, libAether::v0::alloc::Arena& a) {
     text::TextBuf raw;
-    text::tb_init(raw);
+    raw.init();
     let rel_abs = false;
     if rel.length > 0 && is_sep(rel.data[0]) { rel_abs = true; };
     if rel.length >= 2 && rel.data[1] == ':' { rel_abs = true; };
-    if !rel_abs { text::tb_view_add(a, raw, dir); };
-    text::tb_view_add(a, raw, rel);
-    libAether::v0::str::StrView p = text::tb_view(raw);
+    if !rel_abs { raw.view_add(a, dir); };
+    raw.view_add(a, rel);
+    libAether::v0::str::StrView p = raw.view();
     text::TextBuf out;
-    text::tb_init(out);
+    out.init();
     usize i = 0;
     if p.length >= 2 && p.data[1] == ':' {
-        text::tb_putc(a, out, p.data[0]);
-        text::tb_putc(a, out, ':');
+        out.putc(a, p.data[0]);
+        out.putc(a, ':');
         i = 2;
     };
     if i < p.length && is_sep(p.data[i]) {
-        text::tb_putc(a, out, '/');
+        out.putc(a, '/');
         i = i + 1;
     };
     usize prefix_len = out.len;
@@ -68,19 +68,19 @@ c8* join_normalise(libAether::v0::str::StrView dir, libAether::v0::str::StrView 
                 stack[usize(top)] = 0;
                 if out.len > prefix_len && out.len > 0 && is_sep(out.data[out.len - 1]) { out.len = out.len - 1; };
             } else {
-                if out.len > prefix_len { text::tb_putc(a, out, '/'); };
+                if out.len > prefix_len { out.putc(a, '/'); };
                 if top < stack_cap { stack[usize(top)] = u32(out.len); };
                 top = top + 1;
-                text::tb_str(a, out, "..");
+                out.str(a, "..");
             };
             continue;
         };
-        if out.len > prefix_len { text::tb_putc(a, out, '/'); };
+        if out.len > prefix_len { out.putc(a, '/'); };
         if top < stack_cap { stack[usize(top)] = u32(out.len); };
         top = top + 1;
-        for (usize k = start; k < i; k = k + 1) { text::tb_putc(a, out, p.data[k]); };
+        for (usize k = start; k < i; k = k + 1) { out.putc(a, p.data[k]); };
     };
-    return cstr_dup(text::tb_view(out), a);
+    return cstr_dup(out.view(), a);
 };
 
 bool path_under_root(libAether::v0::str::StrView root, c8* path) {
@@ -286,13 +286,554 @@ ast::NodeKind cache_node_kind_from_u32(u32 v) {
     return ast::NodeKind::Contract;
 };
 
-struct CacheReader {
+pub class Cache {
+        public:
     u8* data;
     usize len;
     usize pos;
     bool ok;
     c8* src_data;
     usize src_len;
+
+    u8 read_u8() {
+        using this;
+        if !ok || len - pos < 1 { ok = false; return 0u8; };
+        u8 v = data[pos];
+        pos = pos + 1;
+        return v;
+    };
+
+    u32 read_u32() {
+        using this;
+        if !ok || len - pos < 4 { ok = false; return 0u32; };
+        u32 v = u32(data[pos]) + u32(data[pos + 1]) * 256u32 + u32(data[pos + 2]) * 65536u32 + u32(data[pos + 3]) * 16777216u32;
+        pos = pos + 4;
+        return v;
+    };
+
+    u64 read_u64() {
+        using this;
+        u64 lo = u64(this.read_u32());
+        u64 hi = u64(this.read_u32());
+        return lo + hi * 4294967296u64;
+    };
+
+    bool read_bool() {
+        using this;
+        return this.read_u8() != 0u8;
+    };
+
+    libAether::v0::str::StrView read_str() {
+        using this;
+        u64 l = this.read_u64();
+        if !ok { return libAether::v0::str::StrView { .data = "", .length = 0 }; };
+        if l > u64(len - pos) { ok = false; return libAether::v0::str::StrView { .data = "", .length = 0 }; };
+        usize st = pos;
+        pos = pos + usize(l);
+        if pos >= len || data[pos] != 0u8 { ok = false; return libAether::v0::str::StrView { .data = "", .length = 0 }; };
+        pos = pos + 1;
+        return libAether::v0::str::StrView { .data = (c8*)(data + st), .length = usize(l) };
+    };
+
+    source::Span read_span() {
+        using this;
+        u32 file = this.read_u32();
+        u32 st = this.read_u32();
+        u32 en = this.read_u32();
+        return source::span_make(file, st, en);
+    };
+
+    libAether::v0::str::StrView read_sv() {
+        using this;
+        if !ok || len - pos < 1 { ok = false; return libAether::v0::str::StrView { .data = "", .length = 0 }; };
+        u8 tag = data[pos];
+        pos = pos + 1;
+        if tag == 0u8 { return libAether::v0::str::StrView { .data = "", .length = 0 }; };
+        if tag == 1u8 {
+            if len - pos < 8 { ok = false; return libAether::v0::str::StrView { .data = "", .length = 0 }; };
+            u32 off = u32(data[pos]) + u32(data[pos + 1]) * 256u32 + u32(data[pos + 2]) * 65536u32 + u32(data[pos + 3]) * 16777216u32;
+            u32 l = u32(data[pos + 4]) + u32(data[pos + 5]) * 256u32 + u32(data[pos + 6]) * 65536u32 + u32(data[pos + 7]) * 16777216u32;
+            pos = pos + 8;
+            if u64(off) + u64(l) > u64(src_len) || src_data == null { ok = false; return libAether::v0::str::StrView { .data = "", .length = 0 }; };
+            return libAether::v0::str::StrView { .data = src_data + usize(off), .length = usize(l) };
+        };
+        if tag == 2u8 {
+            if len - pos < 4 { ok = false; return libAether::v0::str::StrView { .data = "", .length = 0 }; };
+            u32 l = u32(data[pos]) + u32(data[pos + 1]) * 256u32 + u32(data[pos + 2]) * 65536u32 + u32(data[pos + 3]) * 16777216u32;
+            pos = pos + 4;
+            if u64(l) + 1u64 > u64(len - pos) { ok = false; return libAether::v0::str::StrView { .data = "", .length = 0 }; };
+            usize st = pos;
+            pos = pos + usize(l);
+            if data[pos] != 0u8 { ok = false; return libAether::v0::str::StrView { .data = "", .length = 0 }; };
+            pos = pos + 1;
+            return libAether::v0::str::StrView { .data = (c8*)(data + st), .length = usize(l) };
+        };
+        ok = false;
+        return libAether::v0::str::StrView { .data = "", .length = 0 };
+    };
+
+    bool read_simple_span(u32 nfid, source::Span& out) {
+        using this;
+        u8 tag = this.read_u8();
+        if !ok { return false; };
+        if tag == 0u8 {
+            out = source::span_make(0u32, 0u32, 0u32);
+            return true;
+        };
+        if tag == 1u8 {
+            u32 st = this.read_u32();
+            u32 en = this.read_u32();
+            if !ok || u64(en) > u64(src_len) || st > en { return false; };
+            out = source::span_make(nfid, st, en);
+            return true;
+        };
+        return false;
+    };
+
+    bool store_unit(libAether::v0::alloc::Arena& a, c8* dir, c8* path, u64 size, u64 mtime, c8* hash, u32 old_fid, libAether::v0::str::StrView src, token::TokenList& tl, ast::AstUnit& au) {
+    if dir == null || dir[0] == 0 || hash == null { return false; };
+    c8* name = cache_entry_name(a, path, hash);
+    if name == null { return false; };
+    text::TextBuf b;
+    b.init();
+    b.reserve(a, 256 + libAether::v0::str::cstr_len(path) + src.length + tl.len * 64 + au.len * 128);
+    cache_w_u8(a, b, u8('C'));
+    cache_w_u8(a, b, u8('P'));
+    cache_w_u8(a, b, u8('C'));
+    cache_w_u8(a, b, u8('5'));
+    cache_w_u32(a, b, CACHE_FORMAT_VERSION);
+    cache_w_u32(a, b, CACHE_COMPILER_VERSION);
+    cache_w_u32(a, b, old_fid);
+    cache_w_str(a, b, libAether::v0::str::from_cstr(path));
+    cache_w_u64(a, b, size);
+    cache_w_u64(a, b, mtime);
+    cache_w_str(a, b, libAether::v0::str::from_cstr(hash));
+    cache_w_str(a, b, src);
+    cache_w_u64(a, b, u64(tl.len));
+    cache_w_u64(a, b, u64(au.len));
+    usize ti = 0;
+    while ti < tl.len {
+        token::Token* t = &tl.items[ti];
+        if t->gen != 0u32 || !cache_span_zero(t->gen_macro) || !cache_span_zero(t->gen_emit) || !cache_span_zero(t->gen_call) { return false; };
+        if u32(t->kind) >= CACHE_TOKEN_KINDS { return false; };
+        if b.data == null || b.len + 11 > b.cap { b.reserve(a, b.len + 74); };
+        if b.data == null { return false; };
+        usize bp = b.len;
+        u32 kv = u32(t->kind);
+        b.data[bp] = c8(kv);
+        usize bp2 = bp + 1;
+        if t->span.file == old_fid {
+            u32 st = t->span.start;
+            u32 en = t->span.end;
+            b.data[bp2] = c8(1);
+            b.data[bp2 + 1] = c8(st % 256u32);
+            b.data[bp2 + 2] = c8((st / 256u32) % 256u32);
+            b.data[bp2 + 3] = c8((st / 65536u32) % 256u32);
+            b.data[bp2 + 4] = c8((st / 16777216u32) % 256u32);
+            b.data[bp2 + 5] = c8(en % 256u32);
+            b.data[bp2 + 6] = c8((en / 256u32) % 256u32);
+            b.data[bp2 + 7] = c8((en / 65536u32) % 256u32);
+            b.data[bp2 + 8] = c8((en / 16777216u32) % 256u32);
+            bp2 = bp2 + 9;
+        } else if t->span.file == 0u32 && t->span.start == 0u32 && t->span.end == 0u32 {
+            b.data[bp2] = c8(0);
+            bp2 = bp2 + 1;
+        } else { return false; };
+        b.len = bp2;
+        if !cache_w_sv(a, b, src, t->text) { return false; };
+        if !cache_w_sv(a, b, src, t->leading) { return false; };
+        if !cache_w_sv(a, b, src, t->decoded) { return false; };
+        ti = ti + 1;
+    };
+    usize ni = 0;
+    while ni < au.len {
+        ast::AstNode* n = &au.nodes[ni];
+        if n->gen != 0u32 || n->gen_frame != 0u32 || !cache_span_zero(n->gen_macro) || !cache_span_zero(n->gen_emit) || !cache_span_zero(n->gen_call) { return false; };
+        if u32(n->kind) >= CACHE_NODE_KINDS { return false; };
+        if b.data == null || b.len + 27 > b.cap { b.reserve(a, b.len + 90); };
+        if b.data == null { return false; };
+        usize bp = b.len;
+        u32 kv = u32(n->kind);
+        b.data[bp] = c8(kv);
+        usize bp2 = bp + 1;
+        if n->span.file == old_fid {
+            u32 st = n->span.start;
+            u32 en = n->span.end;
+            b.data[bp2] = c8(1);
+            b.data[bp2 + 1] = c8(st % 256u32);
+            b.data[bp2 + 2] = c8((st / 256u32) % 256u32);
+            b.data[bp2 + 3] = c8((st / 65536u32) % 256u32);
+            b.data[bp2 + 4] = c8((st / 16777216u32) % 256u32);
+            b.data[bp2 + 5] = c8(en % 256u32);
+            b.data[bp2 + 6] = c8((en / 256u32) % 256u32);
+            b.data[bp2 + 7] = c8((en / 65536u32) % 256u32);
+            b.data[bp2 + 8] = c8((en / 16777216u32) % 256u32);
+            bp2 = bp2 + 9;
+        } else if n->span.file == 0u32 && n->span.start == 0u32 && n->span.end == 0u32 {
+            b.data[bp2] = c8(0);
+            bp2 = bp2 + 1;
+        } else { return false; };
+        u32 p = n->parent;
+        u32 fc = n->first_child;
+        u32 lc = n->last_child;
+        u32 ns = n->next_sibling;
+        b.data[bp2] = c8(p % 256u32);
+        b.data[bp2 + 1] = c8((p / 256u32) % 256u32);
+        b.data[bp2 + 2] = c8((p / 65536u32) % 256u32);
+        b.data[bp2 + 3] = c8((p / 16777216u32) % 256u32);
+        b.data[bp2 + 4] = c8(fc % 256u32);
+        b.data[bp2 + 5] = c8((fc / 256u32) % 256u32);
+        b.data[bp2 + 6] = c8((fc / 65536u32) % 256u32);
+        b.data[bp2 + 7] = c8((fc / 16777216u32) % 256u32);
+        b.data[bp2 + 8] = c8(lc % 256u32);
+        b.data[bp2 + 9] = c8((lc / 256u32) % 256u32);
+        b.data[bp2 + 10] = c8((lc / 65536u32) % 256u32);
+        b.data[bp2 + 11] = c8((lc / 16777216u32) % 256u32);
+        b.data[bp2 + 12] = c8(ns % 256u32);
+        b.data[bp2 + 13] = c8((ns / 256u32) % 256u32);
+        b.data[bp2 + 14] = c8((ns / 65536u32) % 256u32);
+        b.data[bp2 + 15] = c8((ns / 16777216u32) % 256u32);
+        b.len = bp2 + 16;
+        if !cache_w_sv(a, b, src, n->text) { return false; };
+        if !cache_w_sv(a, b, src, n->text2) { return false; };
+        cache_w_room(a, b, 14);
+        if b.data == null { return false; };
+        usize p2 = b.len;
+        u64 pl = n->payload;
+        u64 plo = pl % 4294967296u64;
+        u64 phi = pl / 4294967296u64;
+        b.data[p2] = c8(plo % 256u64);
+        b.data[p2 + 1] = c8((plo / 256u64) % 256u64);
+        b.data[p2 + 2] = c8((plo / 65536u64) % 256u64);
+        b.data[p2 + 3] = c8((plo / 16777216u64) % 256u64);
+        b.data[p2 + 4] = c8(phi % 256u64);
+        b.data[p2 + 5] = c8((phi / 256u64) % 256u64);
+        b.data[p2 + 6] = c8((phi / 65536u64) % 256u64);
+        b.data[p2 + 7] = c8((phi / 16777216u64) % 256u64);
+        if ast::folded_is_int(n->folded) {
+            b.data[p2 + 8] = c8(1);
+            b.len = p2 + 9;
+            cache_w_u64(a, b, u64(ast::folded_get_int(n->folded)));
+        } else if ast::folded_is_float(n->folded) {
+            b.data[p2 + 8] = c8(2);
+            b.len = p2 + 9;
+            cache_w_u64(a, b, catpp_f64_bits(ast::folded_get_float(n->folded)));
+        } else if ast::folded_is_str(n->folded) {
+            b.data[p2 + 8] = c8(3);
+            b.len = p2 + 9;
+            if !cache_w_sv(a, b, src, ast::folded_get_str(n->folded)) { return false; };
+            if b.data == null || b.len + 6 > b.cap { b.reserve(a, b.len + 69); };
+            if b.data == null { return false; };
+            p2 = b.len;
+        } else {
+            b.data[p2 + 8] = c8(0);
+        };
+        u32 fm = cache_flags_mask(n->flags);
+        b.data[p2 + 9] = c8(fm % 256u32);
+        b.data[p2 + 10] = c8((fm / 256u32) % 256u32);
+        b.data[p2 + 11] = c8((fm / 65536u32) % 256u32);
+        b.data[p2 + 12] = c8((fm / 16777216u32) % 256u32);
+        b.data[p2 + 13] = c8(n->flags.layer);
+        b.len = p2 + 14;
+        ni = ni + 1;
+    };
+    if b.data == null { return false; };
+    u64 sum = catpp_fnv64((u8*)b.data, u64(b.len));
+    cache_w_u64(a, b, sum);
+    if b.data == null { return false; };
+    i32 rc = catpp_cache_write_file(dir, name, (u8*)b.data, u64(b.len));
+    return rc == 0;
+};
+
+    bool load_unit(Program& p, libAether::v0::alloc::Arena& a, c8* dir, c8* path, u64 size, u64 mtime, c8* hash, u64 max_read, usize parent, Unit& out) {
+    if dir == null || dir[0] == 0 || hash == null { return false; };
+    c8* name = cache_entry_name(a, path, hash);
+    if name == null { return false; };
+    u64 flen = 0u64;
+    c8* rawbuf = catpp_cache_read_file(dir, name, &flen);
+    if rawbuf == null || flen < 16u64 { return false; };
+    u8* buf = (u8*)rawbuf;
+    usize total = usize(flen);
+    Cache chk;
+    chk.data = buf + (total - 8);
+    chk.len = 8;
+    chk.pos = 0;
+    chk.ok = true;
+    u64 stored_sum = chk.read_u64();
+    if !chk.ok || stored_sum != catpp_fnv64(buf, u64(total - 8)) { return false; };
+    Cache r;
+    r.data = buf;
+    r.len = total - 8;
+    r.pos = 0;
+    r.ok = true;
+    r.src_data = null;
+    r.src_len = 0;
+    if r.read_u8() != u8('C') || r.read_u8() != u8('P') || r.read_u8() != u8('C') || r.read_u8() != u8('5') { return false; };
+    if r.read_u32() != CACHE_FORMAT_VERSION { return false; };
+    if r.read_u32() != CACHE_COMPILER_VERSION { return false; };
+    u32 old_fid = r.read_u32();
+    libAether::v0::str::StrView cpath = r.read_str();
+    if !r.ok || !text::sv_eq_cstr(cpath, path) { return false; };
+    if r.read_u64() != size { return false; };
+    r.read_u64(); // stored mtime is metadata; a content-hash match wins over touch-only changes
+    libAether::v0::str::StrView chash = r.read_str();
+    if !r.ok || !text::sv_eq_cstr(chash, hash) || chash.length != 64 { return false; };
+    libAether::v0::str::StrView src = r.read_str();
+    if !r.ok { return false; };
+    if max_read > 0u64 && u64(src.length) > max_read { return false; };
+    u64 tcount = r.read_u64();
+    u64 ncount = r.read_u64();
+    if !r.ok || tcount == 0u64 || ncount == 0u64 { return false; };
+    if tcount > 10000000u64 || ncount > 10000000u64 { return false; };
+    if u64(src.length) > 4294967295u64 { return false; };
+    r.src_data = src.data;
+    r.src_len = src.length;
+    u32 nfid = u32(p.sm.len);
+    // Match the parser/lexer spare-capacity policy. Analysis and comptime can
+    // append nodes (for example conversion calls) and rely on the array not
+    // reallocating while they hold node pointers; an exact-size array would
+    // reallocate on the first append and leave stale pointers.
+    usize tcap = usize(src.length) / 2 + 64;
+    if tcap > 500000 { tcap = 500000; };
+    if tcap < usize(tcount) + 64 { tcap = usize(tcount) + 64; };
+    token::TokenList tl;
+    tl.init();
+    tl.items = libAether::v0::alloc::arena_alloc_type<token::Token>(a, tcap);
+    if tl.items == null { return false; };
+    tl.len = usize(tcount);
+    tl.cap = tcap;
+    usize ti = 0;
+    while ti < tl.len {
+        if r.len - r.pos < 2 { return false; };
+        u8 k = r.data[r.pos];
+        u8 sf = r.data[r.pos + 1];
+        r.pos = r.pos + 2;
+        if u32(k) >= CACHE_TOKEN_KINDS || sf > 1u8 { return false; };
+        token::Token t;
+        t.kind = cache_token_kind_from_u32(u32(k));
+        if sf == 0u8 {
+            t.span = source::span_make(0u32, 0u32, 0u32);
+        } else {
+            if r.len - r.pos < 8 { return false; };
+            usize p0 = r.pos;
+            u32 st = u32(r.data[p0]) + u32(r.data[p0 + 1]) * 256u32 + u32(r.data[p0 + 2]) * 65536u32 + u32(r.data[p0 + 3]) * 16777216u32;
+            u32 en = u32(r.data[p0 + 4]) + u32(r.data[p0 + 5]) * 256u32 + u32(r.data[p0 + 6]) * 65536u32 + u32(r.data[p0 + 7]) * 16777216u32;
+            r.pos = p0 + 8;
+            if st > en || u64(en) > u64(r.src_len) { return false; };
+            t.span = source::span_make(nfid, st, en);
+        };
+        t.text = r.read_sv();
+        t.leading = r.read_sv();
+        t.decoded = r.read_sv();
+        t.gen = 0u32;
+        t.gen_macro = source::span_make(0u32, 0u32, 0u32);
+        t.gen_emit = source::span_make(0u32, 0u32, 0u32);
+        t.gen_call = source::span_make(0u32, 0u32, 0u32);
+        if !r.ok { return false; };
+        tl.items[ti] = t;
+        ti = ti + 1;
+    };
+    ast::AstUnit au;
+    au.init();
+    usize ncap = usize(tcount) / 2 + 64;
+    if ncap < usize(ncount) + 64 { ncap = usize(ncount) + 64; };
+    au.nodes = libAether::v0::alloc::arena_alloc_type<ast::AstNode>(a, ncap);
+    if au.nodes == null { return false; };
+    au.len = usize(ncount);
+    au.cap = ncap;
+    usize ni = 0;
+    while ni < au.len {
+        if r.len - r.pos < 2 { return false; };
+        u8 k = r.data[r.pos];
+        u8 sf = r.data[r.pos + 1];
+        r.pos = r.pos + 2;
+        if u32(k) >= CACHE_NODE_KINDS || sf > 1u8 { return false; };
+        ast::AstNode n;
+        n.kind = cache_node_kind_from_u32(u32(k));
+        if sf == 0u8 {
+            n.span = source::span_make(0u32, 0u32, 0u32);
+        } else {
+            if r.len - r.pos < 8 { return false; };
+            usize p0 = r.pos;
+            u32 st = u32(r.data[p0]) + u32(r.data[p0 + 1]) * 256u32 + u32(r.data[p0 + 2]) * 65536u32 + u32(r.data[p0 + 3]) * 16777216u32;
+            u32 en = u32(r.data[p0 + 4]) + u32(r.data[p0 + 5]) * 256u32 + u32(r.data[p0 + 6]) * 65536u32 + u32(r.data[p0 + 7]) * 16777216u32;
+            r.pos = p0 + 8;
+            if st > en || u64(en) > u64(r.src_len) { return false; };
+            n.span = source::span_make(nfid, st, en);
+        };
+        if r.len - r.pos < 16 { return false; };
+        usize p1 = r.pos;
+        n.parent = u32(r.data[p1]) + u32(r.data[p1 + 1]) * 256u32 + u32(r.data[p1 + 2]) * 65536u32 + u32(r.data[p1 + 3]) * 16777216u32;
+        n.first_child = u32(r.data[p1 + 4]) + u32(r.data[p1 + 5]) * 256u32 + u32(r.data[p1 + 6]) * 65536u32 + u32(r.data[p1 + 7]) * 16777216u32;
+        n.last_child = u32(r.data[p1 + 8]) + u32(r.data[p1 + 9]) * 256u32 + u32(r.data[p1 + 10]) * 65536u32 + u32(r.data[p1 + 11]) * 16777216u32;
+        n.next_sibling = u32(r.data[p1 + 12]) + u32(r.data[p1 + 13]) * 256u32 + u32(r.data[p1 + 14]) * 65536u32 + u32(r.data[p1 + 15]) * 16777216u32;
+        r.pos = p1 + 16;
+        n.text = r.read_sv();
+        n.text2 = r.read_sv();
+        if !r.ok { return false; };
+        if r.len - r.pos < 14 { return false; };
+        usize p2 = r.pos;
+        u64 plo = u64(u32(r.data[p2]) + u32(r.data[p2 + 1]) * 256u32 + u32(r.data[p2 + 2]) * 65536u32 + u32(r.data[p2 + 3]) * 16777216u32);
+        u64 phi = u64(u32(r.data[p2 + 4]) + u32(r.data[p2 + 5]) * 256u32 + u32(r.data[p2 + 6]) * 65536u32 + u32(r.data[p2 + 7]) * 16777216u32);
+        n.payload = plo + phi * 4294967296u64;
+        u8 ftag = r.data[p2 + 8];
+        u32 fm = u32(r.data[p2 + 9]) + u32(r.data[p2 + 10]) * 256u32 + u32(r.data[p2 + 11]) * 65536u32 + u32(r.data[p2 + 12]) * 16777216u32;
+        u8 layer = r.data[p2 + 13];
+        r.pos = p2 + 14;
+        if ftag > 3u8 || fm >= 2097152u32 { return false; };
+        if ftag == 0u8 { n.folded = ast::folded_none(); }
+        else if ftag == 1u8 { if r.len - r.pos < 8 { return false; }; n.folded = ast::FoldedValue::Int { .i = i64(r.read_u64()) }; }
+        else if ftag == 2u8 { if r.len - r.pos < 8 { return false; }; n.folded = ast::FoldedValue::Float { .f = catpp_f64_from_bits(r.read_u64()) }; }
+        else { n.folded = ast::FoldedValue::Str { .s = r.read_sv() }; };
+        n.flags = cache_flags_from_mask(fm);
+        n.flags.layer = layer;
+        n.gen = 0u32;
+        n.gen_macro = source::span_make(0u32, 0u32, 0u32);
+        n.gen_emit = source::span_make(0u32, 0u32, 0u32);
+        n.gen_call = source::span_make(0u32, 0u32, 0u32);
+        n.gen_frame = 0u32;
+        if !r.ok { return false; };
+        if u64(n.parent) > ncount || u64(n.first_child) > ncount || u64(n.last_child) > ncount || u64(n.next_sibling) > ncount { return false; };
+        au.nodes[ni] = n;
+        ni = ni + 1;
+    };
+    if !r.ok || r.pos != r.len { return false; };
+    usize before = p.sm.len;
+    p.sm.add_file(a, cstr_dup(libAether::v0::str::from_cstr(path), a), src);
+    if p.sm.len != before + 1 { return false; };
+    out = Unit { .unit = au, .tokens = tl, .fid = nfid, .path = cstr_dup(libAether::v0::str::from_cstr(path), a), .diags = p.diags, .parent_unit = parent,
+                 .cache_hit = true, .dirty = false, .dirty_reason = DIRTY_NONE,
+                 .cache_hash = cstr_dup(libAether::v0::str::from_cstr(hash), a), .cache_iface = null,
+                 .cache_size = size, .cache_mtime = mtime };
+    return true;
+};
+
+    c8* hash_text(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView s) {
+    c8* out = (c8*)libAether::v0::alloc::arena_alloc_bytes(a, 65, 1);
+    if out == null { return null; };
+    cachehash::hash_sv(s, out);
+    out[64] = 0;
+    return out;
+};
+
+    CacheRecord* manifest_find(CacheManifest& m, c8* path) {
+    for (usize i = 0; i < m.len; i = i + 1) {
+        if cache_cstr_eq(m.items[i].path, path) { return &m.items[i]; };
+    };
+    return null;
+};
+
+    bool manifest_read(libAether::v0::alloc::Arena& a, c8* dir, CacheManifest& out) {
+    out.ok = false;
+    out.items = null;
+    out.len = 0;
+    out.cap = 0;
+    if dir == null || dir[0] == 0 { return false; };
+    u64 flen = 0u64;
+    c8* rawbuf = catpp_cache_read_file(dir, CACHE_MANIFEST_NAME, &flen);
+    if rawbuf == null || flen < 16u64 { return false; };
+    u8* buf = (u8*)rawbuf;
+    usize total = usize(flen);
+    Cache chk;
+    chk.data = buf + (total - 8);
+    chk.len = 8;
+    chk.pos = 0;
+    chk.ok = true;
+    u64 stored_sum = chk.read_u64();
+    if !chk.ok || stored_sum != catpp_fnv64(buf, u64(total - 8)) { return false; };
+    Cache r;
+    r.data = buf;
+    r.len = total - 8;
+    r.pos = 0;
+    r.ok = true;
+    r.src_data = null;
+    r.src_len = 0;
+    if r.read_u8() != u8('C') || r.read_u8() != u8('P') || r.read_u8() != u8('M') || r.read_u8() != u8('1') { return false; };
+    if r.read_u32() != CACHE_FORMAT_VERSION { return false; };
+    if r.read_u32() != CACHE_COMPILER_VERSION { return false; };
+    u64 count = r.read_u64();
+    if !r.ok || count > 100000u64 { return false; };
+    CacheRecord* items = null;
+    if count > 0u64 {
+        items = libAether::v0::alloc::arena_alloc_type<CacheRecord>(a, usize(count));
+        if items == null { return false; };
+    };
+    usize i = 0;
+    while i < usize(count) {
+        libAether::v0::str::StrView pv = r.read_str();
+        if !r.ok || pv.length == 0 { return false; };
+        CacheRecord rec;
+        rec.path = cstr_dup(pv, a);
+        rec.size = r.read_u64();
+        rec.mtime = r.read_u64();
+        libAether::v0::str::StrView hv = r.read_str();
+        libAether::v0::str::StrView iv = r.read_str();
+        if !r.ok || hv.length != 64 || iv.length != 64 { return false; };
+        rec.hash = cstr_dup(hv, a);
+        rec.iface = cstr_dup(iv, a);
+        u64 dc = r.read_u64();
+        if !r.ok || dc > 100000u64 { return false; };
+        rec.deps = null;
+        rec.dep_len = usize(dc);
+        if dc > 0u64 {
+            rec.deps = libAether::v0::alloc::arena_alloc_type<CacheDep>(a, usize(dc));
+            if rec.deps == null { return false; };
+            usize di = 0;
+            while di < usize(dc) {
+                libAether::v0::str::StrView dp = r.read_str();
+                libAether::v0::str::StrView dh = r.read_str();
+                if !r.ok || dp.length == 0 || dh.length != 64 { return false; };
+                rec.deps[di].path = cstr_dup(dp, a);
+                rec.deps[di].hash = cstr_dup(dh, a);
+                di = di + 1;
+            };
+        };
+        items[i] = rec;
+        i = i + 1;
+    };
+    if !r.ok || r.pos != r.len { return false; };
+    out.ok = true;
+    out.items = items;
+    out.len = usize(count);
+    out.cap = usize(count);
+    return true;
+};
+
+    bool manifest_write(libAether::v0::alloc::Arena& a, c8* dir, CacheManifest& m) {
+    if dir == null || dir[0] == 0 { return false; };
+    text::TextBuf b;
+    b.init();
+    cache_w_u8(a, b, u8('C'));
+    cache_w_u8(a, b, u8('P'));
+    cache_w_u8(a, b, u8('M'));
+    cache_w_u8(a, b, u8('1'));
+    cache_w_u32(a, b, CACHE_FORMAT_VERSION);
+    cache_w_u32(a, b, CACHE_COMPILER_VERSION);
+    cache_w_u64(a, b, u64(m.len));
+    usize i = 0;
+    while i < m.len {
+        CacheRecord rec = m.items[i];
+        cache_w_str(a, b, libAether::v0::str::from_cstr(rec.path));
+        cache_w_u64(a, b, rec.size);
+        cache_w_u64(a, b, rec.mtime);
+        cache_w_str(a, b, libAether::v0::str::from_cstr(rec.hash));
+        cache_w_str(a, b, libAether::v0::str::from_cstr(rec.iface));
+        cache_w_u64(a, b, u64(rec.dep_len));
+        usize di = 0;
+        while di < rec.dep_len {
+            cache_w_str(a, b, libAether::v0::str::from_cstr(rec.deps[di].path));
+            cache_w_str(a, b, libAether::v0::str::from_cstr(rec.deps[di].hash));
+            di = di + 1;
+        };
+        i = i + 1;
+    };
+    if b.data == null { return false; };
+    u64 sum = catpp_fnv64((u8*)b.data, u64(b.len));
+    cache_w_u64(a, b, sum);
+    if b.data == null { return false; };
+    return catpp_cache_write_file(dir, CACHE_MANIFEST_NAME, (u8*)b.data, u64(b.len)) == 0;
+};
+
 };
 
 void cache_w_room(libAether::v0::alloc::Arena& a, text::TextBuf& b, usize need) {
@@ -340,7 +881,7 @@ void cache_w_flag(libAether::v0::alloc::Arena& a, text::TextBuf& b, bool v) {
 
 void cache_w_str(libAether::v0::alloc::Arena& a, text::TextBuf& b, libAether::v0::str::StrView s) {
     cache_w_u64(a, b, u64(s.length));
-    if s.length > 0 && s.data != null { text::tb_append(a, b, s.data, s.length); };
+    if s.length > 0 && s.data != null { b.append(a, s.data, s.length); };
     cache_w_u8(a, b, 0u8);
 };
 
@@ -350,47 +891,11 @@ void cache_w_span(libAether::v0::alloc::Arena& a, text::TextBuf& b, source::Span
     cache_w_u32(a, b, sp.end);
 };
 
-u8 cache_r_u8(CacheReader& r) {
-    if !r.ok || r.len - r.pos < 1 { r.ok = false; return 0u8; };
-    u8 v = r.data[r.pos];
-    r.pos = r.pos + 1;
-    return v;
-};
 
-u32 cache_r_u32(CacheReader& r) {
-    if !r.ok || r.len - r.pos < 4 { r.ok = false; return 0u32; };
-    u32 v = u32(r.data[r.pos]) + u32(r.data[r.pos + 1]) * 256u32 + u32(r.data[r.pos + 2]) * 65536u32 + u32(r.data[r.pos + 3]) * 16777216u32;
-    r.pos = r.pos + 4;
-    return v;
-};
 
-u64 cache_r_u64(CacheReader& r) {
-    u64 lo = u64(cache_r_u32(r));
-    u64 hi = u64(cache_r_u32(r));
-    return lo + hi * 4294967296u64;
-};
 
-bool cache_r_bool(CacheReader& r) {
-    return cache_r_u8(r) != 0u8;
-};
 
-libAether::v0::str::StrView cache_r_str(CacheReader& r) {
-    u64 l = cache_r_u64(r);
-    if !r.ok { return libAether::v0::str::StrView { .data = "", .length = 0 }; };
-    if l > u64(r.len - r.pos) { r.ok = false; return libAether::v0::str::StrView { .data = "", .length = 0 }; };
-    usize start = r.pos;
-    r.pos = r.pos + usize(l);
-    if r.pos >= r.len || r.data[r.pos] != 0u8 { r.ok = false; return libAether::v0::str::StrView { .data = "", .length = 0 }; };
-    r.pos = r.pos + 1;
-    return libAether::v0::str::StrView { .data = (c8*)(r.data + start), .length = usize(l) };
-};
 
-source::Span cache_r_span(CacheReader& r) {
-    u32 file = cache_r_u32(r);
-    u32 start = cache_r_u32(r);
-    u32 end = cache_r_u32(r);
-    return source::span_make(file, start, end);
-};
 
 bool cache_span_valid(source::Span sp, u32 old_fid, u32 nfid, usize source_len) {
     if sp.file == old_fid { return u64(sp.end) <= u64(source_len); };
@@ -479,7 +984,10 @@ bool cache_span_zero(source::Span sp) {
 
 bool cache_w_sv(libAether::v0::alloc::Arena& a, text::TextBuf& b, libAether::v0::str::StrView src, libAether::v0::str::StrView s) {
     if s.length == 0 || s.data == null {
-        cache_w_u8(a, b, 0u8);
+        if b.data == null || b.len + 2 > b.cap { b.reserve(a, b.len + 65); };
+        if b.data == null { return true; };
+        b.data[b.len] = c8(0);
+        b.len = b.len + 1;
         return true;
     };
     if s.length > 4294967295 {
@@ -487,10 +995,10 @@ bool cache_w_sv(libAether::v0::alloc::Arena& a, text::TextBuf& b, libAether::v0:
     };
     u64 off = 0u64;
     if catpp_view_offset(s.data, u64(s.length), src.data, u64(src.length), &off) != 0 {
+        if b.data == null || b.len + 10 > b.cap { b.reserve(a, b.len + 73); };
+        if b.data == null { return false; };
         u32 o = u32(off);
         u32 l = u32(s.length);
-        cache_w_room(a, b, 9);
-        if b.data == null { return false; };
         usize bp = b.len;
         b.data[bp] = c8(1);
         b.data[bp + 1] = c8(o % 256u32);
@@ -504,9 +1012,10 @@ bool cache_w_sv(libAether::v0::alloc::Arena& a, text::TextBuf& b, libAether::v0:
         b.len = bp + 9;
         return true;
     };
-    u32 l = u32(s.length);
-    cache_w_room(a, b, 5);
+    usize need = s.length + 6;
+    if b.data == null || b.len + need + 1 > b.cap { b.reserve(a, b.len + need + 64); };
     if b.data == null { return false; };
+    u32 l = u32(s.length);
     usize bp = b.len;
     b.data[bp] = c8(2);
     b.data[bp + 1] = c8(l % 256u32);
@@ -514,33 +1023,11 @@ bool cache_w_sv(libAether::v0::alloc::Arena& a, text::TextBuf& b, libAether::v0:
     b.data[bp + 3] = c8((l / 65536u32) % 256u32);
     b.data[bp + 4] = c8((l / 16777216u32) % 256u32);
     b.len = bp + 5;
-    text::tb_append(a, b, s.data, s.length);
-    cache_w_u8(a, b, 0u8);
+    b.append(a, s.data, s.length);
+    b.len = b.len + 1;
     return true;
 };
 
-libAether::v0::str::StrView cache_r_sv(CacheReader& r) {
-    u8 tag = cache_r_u8(r);
-    if !r.ok { return libAether::v0::str::StrView { .data = "", .length = 0 }; };
-    if tag == 0u8 { return libAether::v0::str::StrView { .data = "", .length = 0 }; };
-    if tag == 1u8 {
-        u32 off = cache_r_u32(r);
-        u32 l = cache_r_u32(r);
-        if !r.ok || u64(off) + u64(l) > u64(r.src_len) || r.src_data == null { r.ok = false; return libAether::v0::str::StrView { .data = "", .length = 0 }; };
-        return libAether::v0::str::StrView { .data = r.src_data + usize(off), .length = usize(l) };
-    };
-    if tag == 2u8 {
-        u32 l = cache_r_u32(r);
-        if !r.ok || u64(l) + 1u64 > u64(r.len - r.pos) { r.ok = false; return libAether::v0::str::StrView { .data = "", .length = 0 }; };
-        usize start = r.pos;
-        r.pos = r.pos + usize(l);
-        if r.data[r.pos] != 0u8 { r.ok = false; return libAether::v0::str::StrView { .data = "", .length = 0 }; };
-        r.pos = r.pos + 1;
-        return libAether::v0::str::StrView { .data = (c8*)(r.data + start), .length = usize(l) };
-    };
-    r.ok = false;
-    return libAether::v0::str::StrView { .data = "", .length = 0 };
-};
 
 bool cache_w_simple_span(libAether::v0::alloc::Arena& a, text::TextBuf& b, source::Span sp, u32 old_fid) {
     if sp.file == old_fid {
@@ -568,22 +1055,6 @@ bool cache_w_simple_span(libAether::v0::alloc::Arena& a, text::TextBuf& b, sourc
     return false;
 };
 
-bool cache_r_simple_span(CacheReader& r, u32 nfid, source::Span& out) {
-    u8 tag = cache_r_u8(r);
-    if !r.ok { return false; };
-    if tag == 0u8 {
-        out = source::span_make(0u32, 0u32, 0u32);
-        return true;
-    };
-    if tag == 1u8 {
-        u32 st = cache_r_u32(r);
-        u32 en = cache_r_u32(r);
-        if !r.ok || u64(en) > u64(r.src_len) || st > en { return false; };
-        out = source::span_make(nfid, st, en);
-        return true;
-    };
-    return false;
-};
 
 u32 cache_flags_mask(ast::NodeFlags f) {
     u32 m = 0u32;
@@ -641,326 +1112,8 @@ ast::NodeFlags cache_flags_from_mask(u32 m) {
 // Stores one parsed source file (main or included), keyed by path and SHA-256
 // content hash. Stored fields: path, size, mtime, SHA-256, format/compiler
 // version, source bytes, tokens and AST.
-bool cache_store_unit(libAether::v0::alloc::Arena& a, c8* dir, c8* path, u64 size, u64 mtime, c8* hash, u32 old_fid, libAether::v0::str::StrView src, token::TokenList& tl, ast::AstUnit& au) {
-    if dir == null || dir[0] == 0 || hash == null { return false; };
-    c8* name = cache_entry_name(a, path, hash);
-    if name == null { return false; };
-    text::TextBuf b;
-    text::tb_init(b);
-    b.reserve(a, 256 + libAether::v0::str::cstr_len(path) + src.length + tl.len * 64 + au.len * 128);
-    cache_w_u8(a, b, u8('C'));
-    cache_w_u8(a, b, u8('P'));
-    cache_w_u8(a, b, u8('C'));
-    cache_w_u8(a, b, u8('5'));
-    cache_w_u32(a, b, CACHE_FORMAT_VERSION);
-    cache_w_u32(a, b, CACHE_COMPILER_VERSION);
-    cache_w_u32(a, b, old_fid);
-    cache_w_str(a, b, libAether::v0::str::from_cstr(path));
-    cache_w_u64(a, b, size);
-    cache_w_u64(a, b, mtime);
-    cache_w_str(a, b, libAether::v0::str::from_cstr(hash));
-    cache_w_str(a, b, src);
-    cache_w_u64(a, b, u64(tl.len));
-    cache_w_u64(a, b, u64(au.len));
-    usize ti = 0;
-    while ti < tl.len {
-        token::Token* t = &tl.items[ti];
-        if t->gen != 0u32 || !cache_span_zero(t->gen_macro) || !cache_span_zero(t->gen_emit) || !cache_span_zero(t->gen_call) { return false; };
-        if u32(t->kind) >= CACHE_TOKEN_KINDS { return false; };
-        cache_w_room(a, b, 10);
-        if b.data == null { return false; };
-        usize bp = b.len;
-        u32 kv = u32(t->kind);
-        b.data[bp] = c8(kv);
-        usize bp2 = bp + 1;
-        if t->span.file == old_fid {
-            u32 st = t->span.start;
-            u32 en = t->span.end;
-            b.data[bp2] = c8(1);
-            b.data[bp2 + 1] = c8(st % 256u32);
-            b.data[bp2 + 2] = c8((st / 256u32) % 256u32);
-            b.data[bp2 + 3] = c8((st / 65536u32) % 256u32);
-            b.data[bp2 + 4] = c8((st / 16777216u32) % 256u32);
-            b.data[bp2 + 5] = c8(en % 256u32);
-            b.data[bp2 + 6] = c8((en / 256u32) % 256u32);
-            b.data[bp2 + 7] = c8((en / 65536u32) % 256u32);
-            b.data[bp2 + 8] = c8((en / 16777216u32) % 256u32);
-            bp2 = bp2 + 9;
-        } else if t->span.file == 0u32 && t->span.start == 0u32 && t->span.end == 0u32 {
-            b.data[bp2] = c8(0);
-            bp2 = bp2 + 1;
-        } else { return false; };
-        b.len = bp2;
-        if !cache_w_sv(a, b, src, t->text) { return false; };
-        if !cache_w_sv(a, b, src, t->leading) { return false; };
-        if !cache_w_sv(a, b, src, t->decoded) { return false; };
-        ti = ti + 1;
-    };
-    usize ni = 0;
-    while ni < au.len {
-        ast::AstNode* n = &au.nodes[ni];
-        if n->gen != 0u32 || n->gen_frame != 0u32 || !cache_span_zero(n->gen_macro) || !cache_span_zero(n->gen_emit) || !cache_span_zero(n->gen_call) { return false; };
-        if u32(n->kind) >= CACHE_NODE_KINDS { return false; };
-        cache_w_room(a, b, 26);
-        if b.data == null { return false; };
-        usize bp = b.len;
-        u32 kv = u32(n->kind);
-        b.data[bp] = c8(kv);
-        usize bp2 = bp + 1;
-        if n->span.file == old_fid {
-            u32 st = n->span.start;
-            u32 en = n->span.end;
-            b.data[bp2] = c8(1);
-            b.data[bp2 + 1] = c8(st % 256u32);
-            b.data[bp2 + 2] = c8((st / 256u32) % 256u32);
-            b.data[bp2 + 3] = c8((st / 65536u32) % 256u32);
-            b.data[bp2 + 4] = c8((st / 16777216u32) % 256u32);
-            b.data[bp2 + 5] = c8(en % 256u32);
-            b.data[bp2 + 6] = c8((en / 256u32) % 256u32);
-            b.data[bp2 + 7] = c8((en / 65536u32) % 256u32);
-            b.data[bp2 + 8] = c8((en / 16777216u32) % 256u32);
-            bp2 = bp2 + 9;
-        } else if n->span.file == 0u32 && n->span.start == 0u32 && n->span.end == 0u32 {
-            b.data[bp2] = c8(0);
-            bp2 = bp2 + 1;
-        } else { return false; };
-        u32 p = n->parent;
-        u32 fc = n->first_child;
-        u32 lc = n->last_child;
-        u32 ns = n->next_sibling;
-        b.data[bp2] = c8(p % 256u32);
-        b.data[bp2 + 1] = c8((p / 256u32) % 256u32);
-        b.data[bp2 + 2] = c8((p / 65536u32) % 256u32);
-        b.data[bp2 + 3] = c8((p / 16777216u32) % 256u32);
-        b.data[bp2 + 4] = c8(fc % 256u32);
-        b.data[bp2 + 5] = c8((fc / 256u32) % 256u32);
-        b.data[bp2 + 6] = c8((fc / 65536u32) % 256u32);
-        b.data[bp2 + 7] = c8((fc / 16777216u32) % 256u32);
-        b.data[bp2 + 8] = c8(lc % 256u32);
-        b.data[bp2 + 9] = c8((lc / 256u32) % 256u32);
-        b.data[bp2 + 10] = c8((lc / 65536u32) % 256u32);
-        b.data[bp2 + 11] = c8((lc / 16777216u32) % 256u32);
-        b.data[bp2 + 12] = c8(ns % 256u32);
-        b.data[bp2 + 13] = c8((ns / 256u32) % 256u32);
-        b.data[bp2 + 14] = c8((ns / 65536u32) % 256u32);
-        b.data[bp2 + 15] = c8((ns / 16777216u32) % 256u32);
-        b.len = bp2 + 16;
-        if !cache_w_sv(a, b, src, n->text) { return false; };
-        if !cache_w_sv(a, b, src, n->text2) { return false; };
-        cache_w_room(a, b, 14);
-        if b.data == null { return false; };
-        usize p2 = b.len;
-        u64 pl = n->payload;
-        u64 plo = pl % 4294967296u64;
-        u64 phi = pl / 4294967296u64;
-        b.data[p2] = c8(plo % 256u64);
-        b.data[p2 + 1] = c8((plo / 256u64) % 256u64);
-        b.data[p2 + 2] = c8((plo / 65536u64) % 256u64);
-        b.data[p2 + 3] = c8((plo / 16777216u64) % 256u64);
-        b.data[p2 + 4] = c8(phi % 256u64);
-        b.data[p2 + 5] = c8((phi / 256u64) % 256u64);
-        b.data[p2 + 6] = c8((phi / 65536u64) % 256u64);
-        b.data[p2 + 7] = c8((phi / 16777216u64) % 256u64);
-        if ast::folded_is_int(n->folded) {
-            b.data[p2 + 8] = c8(1);
-            b.len = p2 + 9;
-            cache_w_u64(a, b, u64(ast::folded_get_int(n->folded)));
-        } else if ast::folded_is_float(n->folded) {
-            b.data[p2 + 8] = c8(2);
-            b.len = p2 + 9;
-            cache_w_u64(a, b, catpp_f64_bits(ast::folded_get_float(n->folded)));
-        } else if ast::folded_is_str(n->folded) {
-            b.data[p2 + 8] = c8(3);
-            b.len = p2 + 9;
-            if !cache_w_sv(a, b, src, ast::folded_get_str(n->folded)) { return false; };
-            cache_w_room(a, b, 5);
-            if b.data == null { return false; };
-            p2 = b.len;
-        } else {
-            b.data[p2 + 8] = c8(0);
-        };
-        u32 fm = cache_flags_mask(n->flags);
-        b.data[p2 + 9] = c8(fm % 256u32);
-        b.data[p2 + 10] = c8((fm / 256u32) % 256u32);
-        b.data[p2 + 11] = c8((fm / 65536u32) % 256u32);
-        b.data[p2 + 12] = c8((fm / 16777216u32) % 256u32);
-        b.data[p2 + 13] = c8(n->flags.layer);
-        b.len = p2 + 14;
-        ni = ni + 1;
-    };
-    if b.data == null { return false; };
-    u64 sum = catpp_fnv64((u8*)b.data, u64(b.len));
-    cache_w_u64(a, b, sum);
-    if b.data == null { return false; };
-    i32 rc = catpp_cache_write_file(dir, name, (u8*)b.data, u64(b.len));
-    return rc == 0;
-};
-
 // Loads one parsed source file if the path, content hash, format/compiler
 // version and trailing checksum all match. Any mismatch falls back to parsing.
-bool cache_load_unit(Program& p, libAether::v0::alloc::Arena& a, c8* dir, c8* path, u64 size, u64 mtime, c8* hash, u64 max_read, usize parent, Unit& out) {
-    if dir == null || dir[0] == 0 || hash == null { return false; };
-    c8* name = cache_entry_name(a, path, hash);
-    if name == null { return false; };
-    u64 flen = 0u64;
-    c8* rawbuf = catpp_cache_read_file(dir, name, &flen);
-    if rawbuf == null || flen < 16u64 { return false; };
-    u8* buf = (u8*)rawbuf;
-    usize total = usize(flen);
-    CacheReader chk;
-    chk.data = buf + (total - 8);
-    chk.len = 8;
-    chk.pos = 0;
-    chk.ok = true;
-    u64 stored_sum = cache_r_u64(chk);
-    if !chk.ok || stored_sum != catpp_fnv64(buf, u64(total - 8)) { return false; };
-    CacheReader r;
-    r.data = buf;
-    r.len = total - 8;
-    r.pos = 0;
-    r.ok = true;
-    r.src_data = null;
-    r.src_len = 0;
-    if cache_r_u8(r) != u8('C') || cache_r_u8(r) != u8('P') || cache_r_u8(r) != u8('C') || cache_r_u8(r) != u8('5') { return false; };
-    if cache_r_u32(r) != CACHE_FORMAT_VERSION { return false; };
-    if cache_r_u32(r) != CACHE_COMPILER_VERSION { return false; };
-    u32 old_fid = cache_r_u32(r);
-    libAether::v0::str::StrView cpath = cache_r_str(r);
-    if !r.ok || !text::sv_eq_cstr(cpath, path) { return false; };
-    if cache_r_u64(r) != size { return false; };
-    cache_r_u64(r); // stored mtime is metadata; a content-hash match wins over touch-only changes
-    libAether::v0::str::StrView chash = cache_r_str(r);
-    if !r.ok || !text::sv_eq_cstr(chash, hash) || chash.length != 64 { return false; };
-    libAether::v0::str::StrView src = cache_r_str(r);
-    if !r.ok { return false; };
-    if max_read > 0u64 && u64(src.length) > max_read { return false; };
-    u64 tcount = cache_r_u64(r);
-    u64 ncount = cache_r_u64(r);
-    if !r.ok || tcount == 0u64 || ncount == 0u64 { return false; };
-    if tcount > 10000000u64 || ncount > 10000000u64 { return false; };
-    if u64(src.length) > 4294967295u64 { return false; };
-    r.src_data = src.data;
-    r.src_len = src.length;
-    u32 nfid = u32(p.sm.len);
-    // Match the parser/lexer spare-capacity policy. Analysis and comptime can
-    // append nodes (for example conversion calls) and rely on the array not
-    // reallocating while they hold node pointers; an exact-size array would
-    // reallocate on the first append and leave stale pointers.
-    usize tcap = usize(src.length) / 2 + 64;
-    if tcap > 500000 { tcap = 500000; };
-    if tcap < usize(tcount) + 64 { tcap = usize(tcount) + 64; };
-    token::TokenList tl;
-    token::tl_init(tl);
-    tl.items = libAether::v0::alloc::arena_alloc_type<token::Token>(a, tcap);
-    if tl.items == null { return false; };
-    tl.len = usize(tcount);
-    tl.cap = tcap;
-    usize ti = 0;
-    while ti < tl.len {
-        if r.len - r.pos < 2 { return false; };
-        u8 k = r.data[r.pos];
-        u8 sf = r.data[r.pos + 1];
-        r.pos = r.pos + 2;
-        if u32(k) >= CACHE_TOKEN_KINDS || sf > 1u8 { return false; };
-        token::Token t;
-        t.kind = cache_token_kind_from_u32(u32(k));
-        if sf == 0u8 {
-            t.span = source::span_make(0u32, 0u32, 0u32);
-        } else {
-            if r.len - r.pos < 8 { return false; };
-            usize p0 = r.pos;
-            u32 st = u32(r.data[p0]) + u32(r.data[p0 + 1]) * 256u32 + u32(r.data[p0 + 2]) * 65536u32 + u32(r.data[p0 + 3]) * 16777216u32;
-            u32 en = u32(r.data[p0 + 4]) + u32(r.data[p0 + 5]) * 256u32 + u32(r.data[p0 + 6]) * 65536u32 + u32(r.data[p0 + 7]) * 16777216u32;
-            r.pos = p0 + 8;
-            if st > en || u64(en) > u64(r.src_len) { return false; };
-            t.span = source::span_make(nfid, st, en);
-        };
-        t.text = cache_r_sv(r);
-        t.leading = cache_r_sv(r);
-        t.decoded = cache_r_sv(r);
-        t.gen = 0u32;
-        t.gen_macro = source::span_make(0u32, 0u32, 0u32);
-        t.gen_emit = source::span_make(0u32, 0u32, 0u32);
-        t.gen_call = source::span_make(0u32, 0u32, 0u32);
-        if !r.ok { return false; };
-        tl.items[ti] = t;
-        ti = ti + 1;
-    };
-    ast::AstUnit au;
-    ast::au_init(au);
-    usize ncap = usize(tcount) / 2 + 64;
-    if ncap < usize(ncount) + 64 { ncap = usize(ncount) + 64; };
-    au.nodes = libAether::v0::alloc::arena_alloc_type<ast::AstNode>(a, ncap);
-    if au.nodes == null { return false; };
-    au.len = usize(ncount);
-    au.cap = ncap;
-    usize ni = 0;
-    while ni < au.len {
-        if r.len - r.pos < 2 { return false; };
-        u8 k = r.data[r.pos];
-        u8 sf = r.data[r.pos + 1];
-        r.pos = r.pos + 2;
-        if u32(k) >= CACHE_NODE_KINDS || sf > 1u8 { return false; };
-        ast::AstNode n;
-        n.kind = cache_node_kind_from_u32(u32(k));
-        if sf == 0u8 {
-            n.span = source::span_make(0u32, 0u32, 0u32);
-        } else {
-            if r.len - r.pos < 8 { return false; };
-            usize p0 = r.pos;
-            u32 st = u32(r.data[p0]) + u32(r.data[p0 + 1]) * 256u32 + u32(r.data[p0 + 2]) * 65536u32 + u32(r.data[p0 + 3]) * 16777216u32;
-            u32 en = u32(r.data[p0 + 4]) + u32(r.data[p0 + 5]) * 256u32 + u32(r.data[p0 + 6]) * 65536u32 + u32(r.data[p0 + 7]) * 16777216u32;
-            r.pos = p0 + 8;
-            if st > en || u64(en) > u64(r.src_len) { return false; };
-            n.span = source::span_make(nfid, st, en);
-        };
-        if r.len - r.pos < 16 { return false; };
-        usize p1 = r.pos;
-        n.parent = u32(r.data[p1]) + u32(r.data[p1 + 1]) * 256u32 + u32(r.data[p1 + 2]) * 65536u32 + u32(r.data[p1 + 3]) * 16777216u32;
-        n.first_child = u32(r.data[p1 + 4]) + u32(r.data[p1 + 5]) * 256u32 + u32(r.data[p1 + 6]) * 65536u32 + u32(r.data[p1 + 7]) * 16777216u32;
-        n.last_child = u32(r.data[p1 + 8]) + u32(r.data[p1 + 9]) * 256u32 + u32(r.data[p1 + 10]) * 65536u32 + u32(r.data[p1 + 11]) * 16777216u32;
-        n.next_sibling = u32(r.data[p1 + 12]) + u32(r.data[p1 + 13]) * 256u32 + u32(r.data[p1 + 14]) * 65536u32 + u32(r.data[p1 + 15]) * 16777216u32;
-        r.pos = p1 + 16;
-        n.text = cache_r_sv(r);
-        n.text2 = cache_r_sv(r);
-        if !r.ok { return false; };
-        if r.len - r.pos < 14 { return false; };
-        usize p2 = r.pos;
-        u64 plo = u64(u32(r.data[p2]) + u32(r.data[p2 + 1]) * 256u32 + u32(r.data[p2 + 2]) * 65536u32 + u32(r.data[p2 + 3]) * 16777216u32);
-        u64 phi = u64(u32(r.data[p2 + 4]) + u32(r.data[p2 + 5]) * 256u32 + u32(r.data[p2 + 6]) * 65536u32 + u32(r.data[p2 + 7]) * 16777216u32);
-        n.payload = plo + phi * 4294967296u64;
-        u8 ftag = r.data[p2 + 8];
-        u32 fm = u32(r.data[p2 + 9]) + u32(r.data[p2 + 10]) * 256u32 + u32(r.data[p2 + 11]) * 65536u32 + u32(r.data[p2 + 12]) * 16777216u32;
-        u8 layer = r.data[p2 + 13];
-        r.pos = p2 + 14;
-        if ftag > 3u8 || fm >= 2097152u32 { return false; };
-        if ftag == 0u8 { n.folded = ast::folded_none(); }
-        else if ftag == 1u8 { if r.len - r.pos < 8 { return false; }; n.folded = ast::FoldedValue::Int { .i = i64(cache_r_u64(r)) }; }
-        else if ftag == 2u8 { if r.len - r.pos < 8 { return false; }; n.folded = ast::FoldedValue::Float { .f = catpp_f64_from_bits(cache_r_u64(r)) }; }
-        else { n.folded = ast::FoldedValue::Str { .s = cache_r_sv(r) }; };
-        n.flags = cache_flags_from_mask(fm);
-        n.flags.layer = layer;
-        n.gen = 0u32;
-        n.gen_macro = source::span_make(0u32, 0u32, 0u32);
-        n.gen_emit = source::span_make(0u32, 0u32, 0u32);
-        n.gen_call = source::span_make(0u32, 0u32, 0u32);
-        n.gen_frame = 0u32;
-        if !r.ok { return false; };
-        if u64(n.parent) > ncount || u64(n.first_child) > ncount || u64(n.last_child) > ncount || u64(n.next_sibling) > ncount { return false; };
-        au.nodes[ni] = n;
-        ni = ni + 1;
-    };
-    if !r.ok || r.pos != r.len { return false; };
-    usize before = p.sm.len;
-    source::sm_add_file(p.sm, a, cstr_dup(libAether::v0::str::from_cstr(path), a), src);
-    if p.sm.len != before + 1 { return false; };
-    out = Unit { .unit = au, .tokens = tl, .fid = nfid, .path = cstr_dup(libAether::v0::str::from_cstr(path), a), .diags = p.diags, .parent_unit = parent,
-                 .cache_hit = true, .dirty = false, .dirty_reason = DIRTY_NONE,
-                 .cache_hash = cstr_dup(libAether::v0::str::from_cstr(hash), a), .cache_iface = null,
-                 .cache_size = size, .cache_mtime = mtime };
-    return true;
-};
-
 // ---------------------------------------------------------------- cache manifest and module dirty set
 
 bool cache_cstr_eq(c8* a, c8* b) {
@@ -968,137 +1121,11 @@ bool cache_cstr_eq(c8* a, c8* b) {
     return libAether::v0::str::eq(libAether::v0::str::from_cstr(a), libAether::v0::str::from_cstr(b));
 };
 
-c8* cache_hash_text(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView s) {
-    c8* out = (c8*)libAether::v0::alloc::arena_alloc_bytes(a, 65, 1);
-    if out == null { return null; };
-    cachehash::hash_sv(s, out);
-    out[64] = 0;
-    return out;
-};
-
 bool cache_hash_valid(c8* h) {
     if h == null { return false; };
     usize n = 0;
     while h[n] != 0 { n = n + 1; };
     return n == 64;
-};
-
-CacheRecord* cache_manifest_find(CacheManifest& m, c8* path) {
-    for (usize i = 0; i < m.len; i = i + 1) {
-        if cache_cstr_eq(m.items[i].path, path) { return &m.items[i]; };
-    };
-    return null;
-};
-
-bool cache_manifest_read(libAether::v0::alloc::Arena& a, c8* dir, CacheManifest& out) {
-    out.ok = false;
-    out.items = null;
-    out.len = 0;
-    out.cap = 0;
-    if dir == null || dir[0] == 0 { return false; };
-    u64 flen = 0u64;
-    c8* rawbuf = catpp_cache_read_file(dir, CACHE_MANIFEST_NAME, &flen);
-    if rawbuf == null || flen < 16u64 { return false; };
-    u8* buf = (u8*)rawbuf;
-    usize total = usize(flen);
-    CacheReader chk;
-    chk.data = buf + (total - 8);
-    chk.len = 8;
-    chk.pos = 0;
-    chk.ok = true;
-    u64 stored_sum = cache_r_u64(chk);
-    if !chk.ok || stored_sum != catpp_fnv64(buf, u64(total - 8)) { return false; };
-    CacheReader r;
-    r.data = buf;
-    r.len = total - 8;
-    r.pos = 0;
-    r.ok = true;
-    r.src_data = null;
-    r.src_len = 0;
-    if cache_r_u8(r) != u8('C') || cache_r_u8(r) != u8('P') || cache_r_u8(r) != u8('M') || cache_r_u8(r) != u8('1') { return false; };
-    if cache_r_u32(r) != CACHE_FORMAT_VERSION { return false; };
-    if cache_r_u32(r) != CACHE_COMPILER_VERSION { return false; };
-    u64 count = cache_r_u64(r);
-    if !r.ok || count > 100000u64 { return false; };
-    CacheRecord* items = null;
-    if count > 0u64 {
-        items = libAether::v0::alloc::arena_alloc_type<CacheRecord>(a, usize(count));
-        if items == null { return false; };
-    };
-    usize i = 0;
-    while i < usize(count) {
-        libAether::v0::str::StrView pv = cache_r_str(r);
-        if !r.ok || pv.length == 0 { return false; };
-        CacheRecord rec;
-        rec.path = cstr_dup(pv, a);
-        rec.size = cache_r_u64(r);
-        rec.mtime = cache_r_u64(r);
-        libAether::v0::str::StrView hv = cache_r_str(r);
-        libAether::v0::str::StrView iv = cache_r_str(r);
-        if !r.ok || hv.length != 64 || iv.length != 64 { return false; };
-        rec.hash = cstr_dup(hv, a);
-        rec.iface = cstr_dup(iv, a);
-        u64 dc = cache_r_u64(r);
-        if !r.ok || dc > 100000u64 { return false; };
-        rec.deps = null;
-        rec.dep_len = usize(dc);
-        if dc > 0u64 {
-            rec.deps = libAether::v0::alloc::arena_alloc_type<CacheDep>(a, usize(dc));
-            if rec.deps == null { return false; };
-            usize di = 0;
-            while di < usize(dc) {
-                libAether::v0::str::StrView dp = cache_r_str(r);
-                libAether::v0::str::StrView dh = cache_r_str(r);
-                if !r.ok || dp.length == 0 || dh.length != 64 { return false; };
-                rec.deps[di].path = cstr_dup(dp, a);
-                rec.deps[di].hash = cstr_dup(dh, a);
-                di = di + 1;
-            };
-        };
-        items[i] = rec;
-        i = i + 1;
-    };
-    if !r.ok || r.pos != r.len { return false; };
-    out.ok = true;
-    out.items = items;
-    out.len = usize(count);
-    out.cap = usize(count);
-    return true;
-};
-
-bool cache_manifest_write(libAether::v0::alloc::Arena& a, c8* dir, CacheManifest& m) {
-    if dir == null || dir[0] == 0 { return false; };
-    text::TextBuf b;
-    text::tb_init(b);
-    cache_w_u8(a, b, u8('C'));
-    cache_w_u8(a, b, u8('P'));
-    cache_w_u8(a, b, u8('M'));
-    cache_w_u8(a, b, u8('1'));
-    cache_w_u32(a, b, CACHE_FORMAT_VERSION);
-    cache_w_u32(a, b, CACHE_COMPILER_VERSION);
-    cache_w_u64(a, b, u64(m.len));
-    usize i = 0;
-    while i < m.len {
-        CacheRecord rec = m.items[i];
-        cache_w_str(a, b, libAether::v0::str::from_cstr(rec.path));
-        cache_w_u64(a, b, rec.size);
-        cache_w_u64(a, b, rec.mtime);
-        cache_w_str(a, b, libAether::v0::str::from_cstr(rec.hash));
-        cache_w_str(a, b, libAether::v0::str::from_cstr(rec.iface));
-        cache_w_u64(a, b, u64(rec.dep_len));
-        usize di = 0;
-        while di < rec.dep_len {
-            cache_w_str(a, b, libAether::v0::str::from_cstr(rec.deps[di].path));
-            cache_w_str(a, b, libAether::v0::str::from_cstr(rec.deps[di].hash));
-            di = di + 1;
-        };
-        i = i + 1;
-    };
-    if b.data == null { return false; };
-    u64 sum = catpp_fnv64((u8*)b.data, u64(b.len));
-    cache_w_u64(a, b, sum);
-    if b.data == null { return false; };
-    return catpp_cache_write_file(dir, CACHE_MANIFEST_NAME, (u8*)b.data, u64(b.len)) == 0;
 };
 
 struct CacheSkipRange {
@@ -1122,7 +1149,7 @@ void cache_interface_hash(Unit& u, libAether::v0::alloc::Arena& a, c8* out65) {
             u32 par = n->parent;
             usize guard = 0;
             while par != 0 && guard < 64 {
-                ast::AstNode* pn = ast::ast_get(u.unit, par);
+                ast::AstNode* pn = u.unit.get(par);
                 if pn == null { break; };
                 if pn->kind == ast::NodeKind::Extension { under_ext = true; break; };
                 par = pn->parent;
@@ -1131,7 +1158,7 @@ void cache_interface_hash(Unit& u, libAether::v0::alloc::Arena& a, c8* out65) {
             if !under_ext {
                 u32 bc = n->first_child;
                 while bc != 0 {
-                    ast::AstNode* bn = ast::ast_get(u.unit, bc);
+                    ast::AstNode* bn = u.unit.get(bc);
                     if bn == null { break; };
                     if bn->kind == ast::NodeKind::Block { range_count = range_count + 1; break; };
                     bc = bn->next_sibling;
@@ -1154,7 +1181,7 @@ void cache_interface_hash(Unit& u, libAether::v0::alloc::Arena& a, c8* out65) {
                 u32 par = n->parent;
                 usize guard = 0;
                 while par != 0 && guard < 64 {
-                    ast::AstNode* pn = ast::ast_get(u.unit, par);
+                    ast::AstNode* pn = u.unit.get(par);
                     if pn == null { break; };
                     if pn->kind == ast::NodeKind::Extension { under_ext = true; break; };
                     par = pn->parent;
@@ -1163,7 +1190,7 @@ void cache_interface_hash(Unit& u, libAether::v0::alloc::Arena& a, c8* out65) {
                 if !under_ext {
                     u32 bc = n->first_child;
                     while bc != 0 {
-                        ast::AstNode* bn = ast::ast_get(u.unit, bc);
+                        ast::AstNode* bn = u.unit.get(bc);
                         if bn == null { break; };
                         if bn->kind == ast::NodeKind::Block && ri < range_count {
                             ranges[ri].start = bn->span.start;
@@ -1179,7 +1206,7 @@ void cache_interface_hash(Unit& u, libAether::v0::alloc::Arena& a, c8* out65) {
         };
     };
     text::TextBuf ib;
-    text::tb_init(ib);
+    ib.init();
     usize ti = 0;
     while ti < u.tokens.len {
         token::Token t = u.tokens.items[ti];
@@ -1192,11 +1219,11 @@ void cache_interface_hash(Unit& u, libAether::v0::alloc::Arena& a, c8* out65) {
         if !skip {
             cache_w_u32(a, ib, u32(t.kind));
             cache_w_u32(a, ib, u32(t.text.length));
-            if t.text.length > 0 && t.text.data != null { text::tb_append(a, ib, t.text.data, t.text.length); };
+            if t.text.length > 0 && t.text.data != null { ib.append(a, t.text.data, t.text.length); };
         };
         ti = ti + 1;
     };
-    cachehash::hash_sv(text::tb_view(ib), out65);
+    cachehash::hash_sv(ib.view(), out65);
     out65[64] = 0;
 };
 
@@ -1204,18 +1231,18 @@ void cache_interface_hash(Unit& u, libAether::v0::alloc::Arena& a, c8* out65) {
 // the included unit's current content hash.
 CacheDep* cache_collect_unit_deps(Program& p, Unit& u, libAether::v0::alloc::Arena& a, usize& out_len) {
     out_len = 0;
-    ast::AstNode* root = ast::ast_get(u.unit, 1);
+    ast::AstNode* root = u.unit.get(1);
     if root == null { return null; };
     usize count = 0;
     u32 ch = root->first_child;
     while ch != 0 {
-        ast::AstNode* attr = ast::ast_get(u.unit, ch);
+        ast::AstNode* attr = u.unit.get(ch);
         if attr == null { break; };
         u32 next = attr->next_sibling;
         if attr->kind == ast::NodeKind::Attribute && text::sv_eq_cstr(attr->text, "static_include") {
             u32 sc = attr->first_child;
             while sc != 0 {
-                ast::AstNode* s = ast::ast_get(u.unit, sc);
+                ast::AstNode* s = u.unit.get(sc);
                 if s == null { break; };
                 if s->kind == ast::NodeKind::StringLit && s->text2.length > 0 { count = count + 1; };
                 sc = s->next_sibling;
@@ -1230,13 +1257,13 @@ CacheDep* cache_collect_unit_deps(Program& p, Unit& u, libAether::v0::alloc::Are
     usize di = 0;
     ch = root->first_child;
     while ch != 0 {
-        ast::AstNode* attr = ast::ast_get(u.unit, ch);
+        ast::AstNode* attr = u.unit.get(ch);
         if attr == null { break; };
         u32 next = attr->next_sibling;
         if attr->kind == ast::NodeKind::Attribute && text::sv_eq_cstr(attr->text, "static_include") {
             u32 sc = attr->first_child;
             while sc != 0 {
-                ast::AstNode* s = ast::ast_get(u.unit, sc);
+                ast::AstNode* s = u.unit.get(sc);
                 if s == null { break; };
                 if s->kind == ast::NodeKind::StringLit && s->text2.length > 0 && di < count {
                     c8* joined = join_normalise(dir, s->text2, a);

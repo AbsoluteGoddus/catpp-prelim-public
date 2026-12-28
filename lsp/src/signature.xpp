@@ -1,0 +1,224 @@
+// Signature help for functions, methods, macros and template calls.
+pub module lsp_signature {
+    workspace::JsonWriter jw;
+    @static_root: true;
+
+struct SigItem {
+        public:
+    i64 doc;
+    i64 sym;
+};
+
+bool same_sig_sym(query::Doc& a, query::Symbol& sa, query::Doc& b, query::Symbol& sb) {
+    if !workspace::seq(sa.name, sb.name) { return false; };
+    if !workspace::seq(sa.qname, sb.qname) { return false; };
+    if sa.kind != sb.kind { return false; };
+    return true;
+};
+
+void add_sig_item(SigItem* items, u32& count, i64 doc, i64 sym, query::Doc& d, query::Symbol& s) {
+    if count >= 64 { return; };
+    for (u32 i = 0; i < count; i = i + 1) {
+        if items[i].doc == doc && items[i].sym == sym { return; };
+    };
+    items[count] = SigItem { .doc = doc, .sym = sym };
+    count = count + 1;
+};
+
+u32 count_sig_params(libAether::v0::str::StrView args) {
+    if args.length == 0 { return 0; };
+    u32 count = 0;
+    let start = usize(0);
+    let depth = u32(0);
+    for (usize i = 0; i <= args.length; i = i + 1) {
+        let at_end = i == args.length;
+        if !at_end {
+            let c = u8(args.data[i]);
+            if c == '(' || c == '[' || c == '<' { depth = depth + 1; continue; };
+            if c == ')' || c == ']' || c == '>' { if depth > 0 { depth = depth - 1; }; continue; };
+            if c != ',' || depth != 0 { continue; };
+        };
+        let any = false;
+        for (usize k = start; k < i; k = k + 1) {
+            let c = u8(args.data[k]);
+            if c != 32 && c != 9 && c != 10 && c != 13 { any = true; break; };
+        };
+        if any { count = count + 1; };
+        start = i + 1;
+        if at_end { break; };
+    };
+    return count;
+};
+
+void emit_sig_params(libAether::v0::alloc::Arena& a, text::TextBuf& b, libAether::v0::str::StrView args) {
+    jw.str(a, b, "[");
+    let first = true;
+    let start = usize(0);
+    let depth = u32(0);
+    for (usize i = 0; i <= args.length; i = i + 1) {
+        let at_end = i == args.length;
+        if !at_end {
+            let c = u8(args.data[i]);
+            if c == '(' || c == '[' || c == '<' { depth = depth + 1; continue; };
+            if c == ')' || c == ']' || c == '>' { if depth > 0 { depth = depth - 1; }; continue; };
+            if c != ',' || depth != 0 { continue; };
+        };
+        let any = false;
+        for (usize k = start; k < i; k = k + 1) {
+            let c = u8(args.data[k]);
+            if c != 32 && c != 9 && c != 10 && c != 13 { any = true; break; };
+        };
+        if any {
+            if !first { b.putc(a, ','); };
+            first = false;
+            libAether::v0::str::StrView part = libAether::v0::str::slice(args, start, i);
+            // Trim outer whitespace.
+            let ps = usize(0);
+            let pe = part.length;
+            while ps < pe && (part.data[ps] == 32 || part.data[ps] == 9 || part.data[ps] == 10 || part.data[ps] == 13) { ps = ps + 1; };
+            while pe > ps && (part.data[pe - 1] == 32 || part.data[pe - 1] == 9 || part.data[pe - 1] == 10 || part.data[pe - 1] == 13) { pe = pe - 1; };
+            part = libAether::v0::str::slice(part, ps, pe);
+            jw.str(a, b, "{\"label\":");
+            jw.sv(a, b, part);
+            jw.str(a, b, "}");
+        };
+        start = i + 1;
+        if at_end { break; };
+    };
+    jw.str(a, b, "]");
+};
+
+pub libAether::v0::str::StrView signature_json(Workspace& s, libAether::v0::alloc::Arena& a, json::JVal params) {
+    workspace::ensure_workspace(s, a);
+    libAether::v0::str::StrView uri = lsp_common::td_uri(params);
+    query::Doc* dp = workspace::doc_at(s, a, uri);
+    i64 didx = workspace::find_doc(s, uri);
+    query::Doc& d = *dp;
+    u32 off = lsp_common::params_offset(d, params);
+    if d.tokens.len < 3 { return workspace::csv("null"); };
+    // Track open parenthesis stack up to the cursor.
+    u32* stack = libAether::v0::alloc::arena_alloc_type<u32>(a, d.tokens.len + 1);
+    if stack == null { return workspace::csv("null"); };
+    u32 top = 0;
+    usize open_i = 0;
+    let have_open = false;
+    for (usize i = 1; i + 1 < d.tokens.len; i = i + 1) {
+        token::Token t = d.tokens.items[i];
+        if t.span.start >= off { break; };
+        if t.kind == token::TokenKind::LParen {
+            if top < u32(d.tokens.len) { stack[top] = u32(i); top = top + 1; };
+        } else if t.kind == token::TokenKind::RParen {
+            if top > 0 { top = top - 1; };
+        };
+    };
+    if top == 0 { return workspace::csv("null"); };
+    open_i = usize(stack[top - 1]);
+    have_open = true;
+    if !have_open || open_i == 0 { return workspace::csv("null"); };
+    // Find callee, allowing a template argument list before '('.
+    usize callee_i = open_i - 1;
+    token::Token callee = d.tokens.items[callee_i];
+    if callee.kind == token::TokenKind::Gt || callee.kind == token::TokenKind::Ge {
+        // Walk back over a balanced < ... > list.
+        let depth = i32(1);
+        let j = i64(callee_i) - 1;
+        while j >= 1 && depth > 0 {
+            token::Token tj = d.tokens.items[usize(j)];
+            if tj.kind == token::TokenKind::Gt || tj.kind == token::TokenKind::Ge { depth = depth + 1; }
+            else if tj.kind == token::TokenKind::Lt || tj.kind == token::TokenKind::Le { depth = depth - 1; };
+            j = j - 1;
+        };
+        if depth != 0 || j < 0 { return workspace::csv("null"); };
+        callee_i = usize(j);
+        if callee_i == 0 { return workspace::csv("null"); };
+        callee = d.tokens.items[callee_i];
+    };
+    if callee.kind != token::TokenKind::Ident { return workspace::csv("null"); };
+    // Active parameter from commas at top nesting level.
+    u32 active = 0;
+    let depth = u32(0);
+    for (usize i = open_i + 1; i + 1 < d.tokens.len; i = i + 1) {
+        token::Token t = d.tokens.items[i];
+        if t.span.start >= off { break; };
+        let k = t.kind;
+        if k == token::TokenKind::LParen || k == token::TokenKind::LBracket || k == token::TokenKind::LBrace { depth = depth + 1; }
+        else if k == token::TokenKind::RParen || k == token::TokenKind::RBracket || k == token::TokenKind::RBrace { if depth > 0 { depth = depth - 1; }; }
+        else if k == token::TokenKind::Comma && depth == 0 { active = active + 1; };
+    };
+    // Collect signatures of the resolved callee (and its overloads).
+    workspace::SymRef r = workspace::resolve_ref(s, d, callee_i, callee.span.start, didx);
+    SigItem* items = libAether::v0::alloc::arena_alloc_type<SigItem>(a, 64);
+    if items == null { return workspace::csv("null"); };
+    u32 count = 0;
+    if r.ok {
+        query::Doc& td = s.docs.data[usize(r.doc)];
+        query::Symbol* tsym = &td.syms[usize(r.sym)];
+        if tsym->kind == query::SK_FUNCTION || tsym->kind == query::SK_TRAIT {
+            add_sig_item(items, count, r.doc, r.sym, td, *tsym);
+            for (usize di = 0; di < s.docs.len; di = di + 1) {
+                query::Doc& od = s.docs.data[di];
+                for (usize k = 0; k < od.sym_count && count < 64; k = k + 1) {
+                    query::Symbol& osym = od.syms[k];
+                    if osym.kind != query::SK_FUNCTION && osym.kind != query::SK_TRAIT { continue; };
+                    if same_sig_sym(td, *tsym, od, osym) {
+                        add_sig_item(items, count, i64(di), i64(k), od, osym);
+                    };
+                };
+            };
+        };
+    };
+    if count == 0 {
+        for (usize di = 0; di < s.docs.len; di = di + 1) {
+            query::Doc& od = s.docs.data[di];
+            for (usize k = 0; k < od.sym_count && count < 64; k = k + 1) {
+                query::Symbol& osym = od.syms[k];
+                if (osym.kind != query::SK_FUNCTION && osym.kind != query::SK_TRAIT) { continue; };
+                if !workspace::seq(osym.name, callee.text) { continue; };
+                add_sig_item(items, count, i64(di), i64(k), od, osym);
+            };
+        };
+    };
+    if count == 0 { return workspace::csv("null"); };
+    // Choose the signature whose parameter list covers the active parameter.
+    u32 best_sig = 0;
+    let chosen = false;
+    u32* param_counts = libAether::v0::alloc::arena_alloc_type<u32>(a, 64);
+    if param_counts == null { return workspace::csv("null"); };
+    for (u32 i = 0; i < count; i = i + 1) {
+        query::Symbol& sym = s.docs.data[usize(items[i].doc)].syms[usize(items[i].sym)];
+        let pc = count_sig_params(sym.args);
+        param_counts[i] = pc;
+        if !chosen && pc > active { best_sig = i; chosen = true; };
+    };
+    if !chosen { best_sig = 0; };
+    u32 clamped = active;
+    u32 best_pc = param_counts[best_sig];
+    if best_pc > 0 && clamped >= best_pc { clamped = best_pc - 1; };
+    text::TextBuf b;
+    b.init();
+    jw.str(a, b, "{\"signatures\":[");
+    for (u32 i = 0; i < count; i = i + 1) {
+        if i != 0 { b.putc(a, ','); };
+        query::Doc& sd = s.docs.data[usize(items[i].doc)];
+        query::Symbol& sym = sd.syms[usize(items[i].sym)];
+        libAether::v0::str::StrView label = workspace::full_signature(a, sym);
+        jw.str(a, b, "{\"label\":");
+        jw.sv(a, b, label);
+        jw.str(a, b, ",\"parameters\":");
+        emit_sig_params(a, b, sym.args);
+        if sym.doc.length > 0 {
+            jw.str(a, b, ",\"documentation\":{\"kind\":\"markdown\",\"value\":");
+            jw.sv(a, b, sym.doc);
+            jw.str(a, b, "}");
+        };
+        jw.str(a, b, "}");
+    };
+    jw.str(a, b, "],\"activeSignature\":");
+    jw.num(a, b, i64(best_sig));
+    jw.str(a, b, ",\"activeParameter\":");
+    jw.num(a, b, i64(clamped));
+    jw.str(a, b, "}");
+    return b.view();
+};
+
+};

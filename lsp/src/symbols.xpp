@@ -1,0 +1,303 @@
+// Document symbols (nested Structure view / breadcrumbs) and workspace symbols.
+pub module lsp_symbols {
+    workspace::JsonWriter jw;
+    @static_root: true;
+
+comptime u32 MAX_DOC_SYMBOLS = 20000;
+comptime u32 MAX_WS_RESULTS = 50;
+
+struct SymNode {
+        public:
+    u32 sym_index;
+    i64 doc_index;
+    bool merged_namespace;
+    bool is_container;
+    u32 full_start;
+    u32 full_end;
+    i32 parent;
+    u32 first_child;
+    u32 next_sibling;
+};
+
+struct WsCandidate {
+        public:
+    i64 doc;
+    i64 sym;
+    i32 score;
+};
+
+u32 doc_symbol_kind(query::Doc& d, query::Symbol& sym) {
+    if sym.kind == query::SK_FUNCTION {
+        if sym.scope.length > 0 {
+            for (usize i = 0; i < d.sym_count; i = i + 1) {
+                query::Symbol& p = d.syms[i];
+                if workspace::seq(p.qname, sym.scope) {
+                    if p.kind == query::SK_CLASS || p.kind == query::SK_STRUCT || p.kind == query::SK_ENUM || p.kind == query::SK_EXTENSION || p.kind == query::SK_TRAIT { return 6; };
+                    return 12;
+                };
+            };
+        };
+        return 12;
+    };
+    if sym.kind == query::SK_TRAIT { return 11; };
+    if sym.kind == query::SK_STRUCT { return 23; };
+    if sym.kind == query::SK_CLASS { return 5; };
+    if sym.kind == query::SK_ENUM { return 10; };
+    if sym.kind == query::SK_ENUM_MEMBER { return 22; };
+    if sym.kind == query::SK_MODULE { return 2; };
+    if sym.kind == query::SK_NAMESPACE { return 3; };
+    if sym.kind == query::SK_EXTENSION { return 5; };
+    if sym.kind == query::SK_FIELD { return 8; };
+    if sym.kind == query::SK_PROPERTY { return 7; };
+    if sym.kind == query::SK_TYPE_PARAM { return 26; };
+    if sym.kind == query::SK_PARAM { return 13; };
+    return 13;
+};
+
+bool container_symbol_kind(u32 k) {
+    return k == query::SK_MODULE || k == query::SK_NAMESPACE || k == query::SK_CLASS || k == query::SK_STRUCT || k == query::SK_ENUM || k == query::SK_EXTENSION || k == query::SK_FUNCTION || k == query::SK_TRAIT;
+};
+
+u32 hash_sv(libAether::v0::str::StrView s) {
+    let h = u32(2166136261);
+    for (usize i = 0; i < s.length; i = i + 1) {
+        h = h ^ u32(u8(s.data[i]));
+        h = h * u32(16777619);
+    };
+    return h;
+};
+
+void emit_symbol_node(libAether::v0::alloc::Arena& a, text::TextBuf& b, query::Doc& d, query::Symbol* syms, SymNode* nodes, u32 ni) {
+    SymNode& node = nodes[ni];
+    query::Symbol& sym = syms[node.sym_index];
+    jw.str(a, b, "{\"name\":");
+    jw.sv(a, b, sym.name);
+    jw.str(a, b, ",\"kind\":");
+    jw.num(a, b, i64(doc_symbol_kind(d, sym)));
+    jw.str(a, b, ",\"detail\":");
+    jw.sv(a, b, sym.detail);
+    jw.str(a, b, ",\"range\":");
+    b.view_add(a, workspace::range_json(a, d, node.full_start, node.full_end));
+    jw.str(a, b, ",\"selectionRange\":");
+    b.view_add(a, workspace::range_json(a, d, sym.start, sym.end));
+    if (sym.flags & query::SF_DEPRECATED) != 0 {
+        jw.str(a, b, ",\"tags\":[1]");
+    };
+    jw.str(a, b, ",\"children\":[");
+    let first_child = true;
+    u32 ci = node.first_child;
+    while ci != 0 {
+        if !first_child { b.putc(a, ','); };
+        first_child = false;
+        emit_symbol_node(a, b, d, syms, nodes, ci - 1);
+        ci = nodes[ci - 1].next_sibling;
+    };
+    jw.str(a, b, "]}");
+};
+
+pub libAether::v0::str::StrView document_symbols_json(Workspace& s, libAether::v0::alloc::Arena& a, json::JVal params) {
+    libAether::v0::str::StrView uri = lsp_common::td_uri(params);
+    query::Doc* dp = workspace::doc_at(s, a, uri);
+    query::Doc& d = *dp;
+    usize n = d.sym_count;
+    if n > usize(MAX_DOC_SYMBOLS) { n = usize(MAX_DOC_SYMBOLS); };
+    if n == 0 { return workspace::csv("[]"); };
+    SymNode* nodes = libAether::v0::alloc::arena_alloc_type<SymNode>(a, n);
+    i64* sym_to_node = libAether::v0::alloc::arena_alloc_type<i64>(a, n);
+    if nodes == null || sym_to_node == null { return workspace::csv("[]"); };
+    for (usize i = 0; i < n; i = i + 1) { sym_to_node[i] = -1; };
+    // Hash table for container qname -> 0-based node index.
+    u32 cap = 16;
+    while cap < u32(n) * 2 + 8 { cap = cap * 2; };
+    libAether::v0::str::StrView* keys = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(a, usize(cap));
+    i64* vals = libAether::v0::alloc::arena_alloc_type<i64>(a, usize(cap));
+    if keys == null || vals == null { return workspace::csv("[]"); };
+    for (u32 k = 0; k < cap; k = k + 1) { keys[k] = workspace::esv(); vals[k] = -1; };
+    u32 node_count = 0;
+    for (usize i = 0; i < n; i = i + 1) {
+        query::Symbol& sym = d.syms[i];
+        u32 fs = sym.full_start;
+        u32 fe = sym.full_end;
+        if fe <= fs || fs > sym.start || fe < sym.end { fs = sym.start; fe = sym.end; };
+        let is_cont = container_symbol_kind(sym.kind) && sym.qname.length > 0;
+        // Merge repeated namespace blocks with the same qname into one node.
+        if sym.kind == query::SK_NAMESPACE {
+            let h = hash_sv(sym.qname) & (cap - 1);
+            let found = false;
+            for (u32 p = 0; p < cap; p = p + 1) {
+                if keys[h].length == 0 { break; };
+                if workspace::seq(keys[h], sym.qname) {
+                    i64 existing = vals[h];
+                    if existing >= 0 {
+                        SymNode& old = nodes[usize(existing)];
+                        if fs < old.full_start { old.full_start = fs; };
+                        if fe > old.full_end { old.full_end = fe; };
+                        sym_to_node[i] = existing;
+                        found = true;
+                    };
+                    break;
+                };
+                h = (h + 1) & (cap - 1);
+            };
+            if found { continue; };
+        };
+        u32 ni = node_count;
+        node_count = node_count + 1;
+        SymNode& node = nodes[ni];
+        node.sym_index = u32(i);
+        node.doc_index = -1;
+        node.merged_namespace = false;
+        node.is_container = is_cont;
+        node.full_start = fs;
+        node.full_end = fe;
+        node.parent = -1;
+        node.first_child = 0;
+        node.next_sibling = 0;
+        sym_to_node[i] = i64(ni);
+        if is_cont {
+            let h = hash_sv(sym.qname) & (cap - 1);
+            for (u32 p = 0; p < cap; p = p + 1) {
+                if keys[h].length == 0 { keys[h] = sym.qname; vals[h] = i64(ni); break; };
+                if workspace::seq(keys[h], sym.qname) { vals[h] = i64(ni); break; };
+                h = (h + 1) & (cap - 1);
+            };
+        };
+    };
+    // Resolve parents after all containers are in the table (params precede their function in the symbol list).
+    for (u32 ni = 0; ni < node_count; ni = ni + 1) {
+        u32 si = nodes[ni].sym_index;
+        query::Symbol sym = d.syms[usize(si)];
+        if sym.scope.length == 0 { continue; };
+        let h = hash_sv(sym.scope) & (cap - 1);
+        for (u32 p = 0; p < cap; p = p + 1) {
+            if keys[h].length == 0 { break; };
+            if workspace::seq(keys[h], sym.scope) {
+                i64 pi = vals[h];
+                if pi >= 0 && pi != i64(ni) {
+                    SymNode& pn = nodes[usize(pi)];
+                    if pn.full_end == 0 || (pn.full_start <= sym.start && sym.end <= pn.full_end) {
+                        nodes[ni].parent = pi;
+                    };
+                };
+                break;
+            };
+            h = (h + 1) & (cap - 1);
+        };
+    };
+    // Link nodes into parent/child lists in source order.
+    u32* tail = libAether::v0::alloc::arena_alloc_type<u32>(a, usize(node_count) + 1);
+    if tail == null { return workspace::csv("[]"); };
+    for (u32 i = 0; i <= node_count; i = i + 1) { tail[i] = 0; };
+    for (u32 ni = 0; ni < node_count; ni = ni + 1) {
+        i32 pi = nodes[ni].parent;
+        if pi < 0 { continue; };
+        u32 p1 = u32(pi) + 1;
+        u32 c1 = ni + 1;
+        if nodes[usize(pi)].first_child == 0 {
+            nodes[usize(pi)].first_child = c1;
+            tail[p1] = c1;
+        } else {
+            nodes[usize(tail[p1] - 1)].next_sibling = c1;
+            tail[p1] = c1;
+        };
+    };
+    text::TextBuf b;
+    b.init();
+    jw.str(a, b, "[");
+    let first_root = true;
+    for (u32 ni = 0; ni < node_count; ni = ni + 1) {
+        if nodes[ni].parent >= 0 { continue; };
+        if !first_root { b.putc(a, ','); };
+        first_root = false;
+        emit_symbol_node(a, b, d, d.syms, nodes, ni);
+    };
+    jw.str(a, b, "]");
+    return b.view();
+};
+
+bool scope_is_type_in(query::Doc& d, libAether::v0::str::StrView scope) {
+    for (usize i = 0; i < d.sym_count; i = i + 1) {
+        query::Symbol& p = d.syms[i];
+        if workspace::seq(p.qname, scope) && lsp_common::is_member_container_kind(p.kind) { return true; };
+    };
+    return false;
+};
+
+u32 workspace_symbol_kind(Workspace& s, query::Doc& d, query::Symbol& sym) {
+    if sym.kind == query::SK_FUNCTION && sym.scope.length > 0 {
+        if scope_is_type_in(d, sym.scope) { return 6; };
+        for (usize di = 0; di < s.docs.len; di = di + 1) {
+            query::Doc& od = s.docs.data[di];
+            if scope_is_type_in(od, sym.scope) { return 6; };
+        };
+        return 12;
+    };
+    return doc_symbol_kind(d, sym);
+};
+
+void insert_candidate(WsCandidate* best, u32& count, i64 doc, i64 sym, i32 score) {
+    if count < MAX_WS_RESULTS {
+        u32 pos = count;
+        best[pos] = WsCandidate { .doc = doc, .sym = sym, .score = score };
+        while pos > 0 && best[pos - 1].score < best[pos].score {
+            WsCandidate tmp = best[pos - 1];
+            best[pos - 1] = best[pos];
+            best[pos] = tmp;
+            pos = pos - 1;
+        };
+        count = count + 1;
+        return;
+    };
+    if score <= best[MAX_WS_RESULTS - 1].score { return; };
+    best[MAX_WS_RESULTS - 1] = WsCandidate { .doc = doc, .sym = sym, .score = score };
+    u32 pos = MAX_WS_RESULTS - 1;
+    while pos > 0 && best[pos - 1].score < best[pos].score {
+        WsCandidate tmp = best[pos - 1];
+        best[pos - 1] = best[pos];
+        best[pos] = tmp;
+        pos = pos - 1;
+    };
+};
+
+pub libAether::v0::str::StrView workspace_symbols_json(Workspace& s, libAether::v0::alloc::Arena& a, json::JVal params) {
+    workspace::ensure_workspace(s, a);
+    libAether::v0::str::StrView q = json::jstr(json::jget(params, "query"));
+    WsCandidate* best = libAether::v0::alloc::arena_alloc_type<WsCandidate>(a, usize(MAX_WS_RESULTS));
+    if best == null { return workspace::csv("[]"); };
+    u32 count = 0;
+    for (usize di = 0; di < s.docs.len; di = di + 1) {
+        query::Doc& d = s.docs.data[di];
+        for (usize i = 0; i < d.sym_count; i = i + 1) {
+            query::Symbol& sym = d.syms[i];
+            if sym.kind == query::SK_PARAM || sym.kind == query::SK_TYPE_PARAM { continue; };
+            if sym.kind == query::SK_VARIABLE && sym.scope.length > 0 { continue; };
+            i32 ns = lsp_common::fuzzy_score(sym.name, q);
+            i32 qs = lsp_common::fuzzy_score(sym.qname, q);
+            i32 score = ns;
+            if qs > 50 && qs - 50 > score { score = qs - 50; };
+            if score <= 0 { continue; };
+            insert_candidate(best, count, i64(di), i64(i), score);
+        };
+    };
+    text::TextBuf b;
+    b.init();
+    jw.str(a, b, "[");
+    for (u32 ci = 0; ci < count; ci = ci + 1) {
+        if ci != 0 { b.putc(a, ','); };
+        query::Doc& d = s.docs.data[usize(best[ci].doc)];
+        query::Symbol& sym = d.syms[usize(best[ci].sym)];
+        jw.str(a, b, "{\"name\":");
+        jw.sv(a, b, sym.name);
+        jw.str(a, b, ",\"kind\":");
+        jw.num(a, b, i64(workspace_symbol_kind(s, d, sym)));
+        jw.str(a, b, ",\"containerName\":");
+        if sym.scope.length > 0 { jw.sv(a, b, sym.scope); } else { jw.str(a, b, "null"); };
+        jw.str(a, b, ",\"location\":");
+        b.view_add(a, workspace::location_obj(a, d, sym.start, sym.end));
+        jw.str(a, b, "}");
+    };
+    jw.str(a, b, "]");
+    return b.view();
+};
+
+};

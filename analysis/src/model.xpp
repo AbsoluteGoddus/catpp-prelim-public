@@ -1,0 +1,536 @@
+// Index data model, symbol table, reference resolution and JSON symbol output.
+pub module model {
+    workspace::JsonWriter jw;
+    @static_root: true;
+
+pub c8* K_NAMESPACE = "namespace";
+pub c8* K_MODULE = "module";
+pub c8* K_CLASS = "class";
+pub c8* K_STRUCT = "struct";
+pub c8* K_ENUM = "enum";
+pub c8* K_ENUM_MEMBER = "enum_member";
+pub c8* K_TRAIT = "trait";
+pub c8* K_TYPE_PARAM = "type_param";
+pub c8* K_FUNCTION = "function";
+pub c8* K_METHOD = "method";
+pub c8* K_FIELD = "field";
+pub c8* K_GLOBAL = "global";
+pub c8* K_MACRO = "macro";
+pub c8* K_TYPE_ALIAS = "type_alias";
+pub c8* K_EXTEND = "extend";
+pub c8* K_EXTENSION = "extension";
+pub c8* K_PARAMETER = "parameter";
+pub c8* K_LOCAL = "local";
+
+pub c8* F_READ = "read";
+pub c8* F_WRITE = "write";
+pub c8* F_DECL = "declaration";
+
+pub struct Sym {
+        public:
+    libAether::v0::str::StrView kind;
+    libAether::v0::str::StrView name;
+    libAether::v0::str::StrView qname;
+    libAether::v0::str::StrView scope;
+    libAether::v0::str::StrView signature;
+    libAether::v0::str::StrView doc;
+    u32 start;
+    u32 end;
+    u32 full_start;
+    u32 full_end;
+    bool template_flag;
+    bool is_pub;
+};
+
+pub struct RawRef {
+        public:
+    libAether::v0::str::StrView name;
+    libAether::v0::str::StrView group;
+    libAether::v0::str::StrView scope;
+    u32 start;
+    u32 end;
+    u16 seg_index;
+    u16 seg_count;
+    u8 flag; // 0 read, 1 write
+    bool call;
+    bool member;
+};
+
+pub struct ExtendRec {
+        public:
+    libAether::v0::str::StrView target;
+    libAether::v0::str::StrView ext;
+    u32 start;
+    u32 end;
+};
+
+pub struct DocIndex {
+        public:
+    libAether::v0::str::StrView path;
+    libAether::v0::str::StrView text;
+    libAether::v0::str::StrView hash_hex;
+    Sym* syms;
+    usize sym_count;
+    RawRef* refs;
+    usize ref_count;
+    libAether::v0::str::StrView* includes;
+    usize include_count;
+    ExtendRec* extends;
+    usize extend_count;
+    util::LineMap lm;
+    u32 syntax_errors;
+    bool reused;
+};
+
+pub struct SymFlat {
+        public:
+    Sym* sym;
+    u32 doc;
+};
+
+pub struct RRef {
+        public:
+    u32 doc;
+    u32 start;
+    u32 end;
+    libAether::v0::str::StrView flag;
+    bool call;
+    i64 sym;
+    i64 caller;
+};
+
+pub struct Index {
+        public:
+    libAether::v0::alloc::Arena* arena;
+    libAether::v0::str::StrView root;
+    libAether::v0::str::StrView* include_paths;
+    usize include_count;
+    DocIndex* docs;
+    usize doc_count;
+    SymFlat* syms;
+    usize sym_count;
+    RRef* refs;
+    usize ref_count;
+    i64* q_slots;
+    u32 q_cap;
+    i64* n_slots;
+    u32 n_cap;
+    i64* next_same;
+    usize unresolved;
+};
+
+pub bool is_type_kind(libAether::v0::str::StrView k) {
+    if util::seqc(k, "struct") || util::seqc(k, "class") || util::seqc(k, "enum") || util::seqc(k, "trait") || util::seqc(k, "extension") { return true; };
+    return false;
+};
+pub bool is_callable_kind(libAether::v0::str::StrView k) {
+    if util::seqc(k, "function") || util::seqc(k, "method") || util::seqc(k, "macro") || util::seqc(k, "trait") { return true; };
+    return false;
+};
+pub bool is_member_kind(libAether::v0::str::StrView k) {
+    if util::seqc(k, "field") || util::seqc(k, "method") || util::seqc(k, "enum_member") { return true; };
+    return false;
+};
+pub libAether::v0::str::StrView join_qname(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView scope, libAether::v0::str::StrView name) {
+    if scope.length == 0 { return name; };
+    return util::concat3(a, scope, util::csv("::"), name);
+};
+pub libAether::v0::str::StrView scope_parent(libAether::v0::str::StrView s) {
+    let last = i64(-1);
+    for (usize i = 0; i + 1 < s.length; i = i + 1) {
+        if s.data[i] == 58 && s.data[i + 1] == 58 { last = i64(i); };
+    };
+    if last < 0 { return util::esv(); };
+    return libAether::v0::str::slice(s, 0, usize(last));
+};
+// Calls `suffix` for each prefix of a scope chain, longest first, then empty.
+// Returns the first non-negative lookup result, or -1.
+pub i64 lookup_in_scopes(Index& idx, libAether::v0::str::StrView scope, libAether::v0::str::StrView name) {
+    let cur = scope;
+    let guard = 0;
+    while guard < 64 {
+        libAether::v0::alloc::Arena& a = *idx.arena;
+        libAether::v0::str::StrView cand = util::esv();
+        if cur.length == 0 { cand = util::dup_sv(a, name); }
+        else { cand = util::concat3(a, cur, util::csv("::"), name); };
+        i64 hit = qname_lookup(idx, cand);
+        if hit >= 0 { return hit; };
+        if cur.length == 0 { break; };
+        cur = scope_parent(cur);
+        guard = guard + 1;
+    };
+    return -1;
+};
+u64 hash_qname(libAether::v0::str::StrView s) {
+    let h = u64(14695981039346656037);
+    for (usize i = 0; i < s.length; i = i + 1) {
+        h = h ^ u64(u8(s.data[i]));
+        h = h * u64(1099511628211);
+    };
+    return h;
+};
+pub i64 qname_lookup(Index& idx, libAether::v0::str::StrView qn) {
+    if idx.q_slots == null || idx.q_cap == 0 { return -1; };
+    let h = u32(hash_qname(qn) % u64(idx.q_cap));
+    u32 guard = 0;
+    while guard < idx.q_cap {
+        i64 slot = idx.q_slots[usize(h)];
+        if slot < 0 { return -1; };
+        usize si = usize(slot);
+        if util::sv_eq(idx.syms[si].sym->qname, qn) { return slot; };
+        h = (h + 1) % idx.q_cap;
+        guard = guard + 1;
+    };
+    return -1;
+};
+pub i64 name_lookup_first(Index& idx, libAether::v0::str::StrView name) {
+    if idx.n_slots == null || idx.n_cap == 0 { return -1; };
+    let h = u32(hash_qname(name) % u64(idx.n_cap));
+    u32 guard = 0;
+    while guard < idx.n_cap {
+        i64 slot = idx.n_slots[usize(h)];
+        if slot < 0 { return -1; };
+        usize si = usize(slot);
+        if util::sv_eq(idx.syms[si].sym->name, name) { return slot; };
+        h = (h + 1) % idx.n_cap;
+        guard = guard + 1;
+    };
+    return -1;
+};
+
+void q_insert(Index& idx, libAether::v0::str::StrView qn, i64 flat) {
+    let h = u32(hash_qname(qn) % u64(idx.q_cap));
+    u32 guard = 0;
+    while guard < idx.q_cap {
+        if idx.q_slots[usize(h)] < 0 { idx.q_slots[usize(h)] = flat; return; };
+        usize si = usize(idx.q_slots[usize(h)]);
+        if util::sv_eq(idx.syms[si].sym->qname, qn) { return; };
+        h = (h + 1) % idx.q_cap;
+        guard = guard + 1;
+    };
+};
+void n_insert(Index& idx, libAether::v0::str::StrView name, i64 flat) {
+    let h = u32(hash_qname(name) % u64(idx.n_cap));
+    u32 guard = 0;
+    while guard < idx.n_cap {
+        if idx.n_slots[usize(h)] < 0 { idx.n_slots[usize(h)] = flat; return; };
+        usize si = usize(idx.n_slots[usize(h)]);
+        if util::sv_eq(idx.syms[si].sym->name, name) { return; };
+        h = (h + 1) % idx.n_cap;
+        guard = guard + 1;
+    };
+};
+
+pub void table_build(libAether::v0::alloc::Arena& a, Index& idx) {
+    usize total = 0;
+    for (usize di = 0; di < idx.doc_count; di = di + 1) { total = total + idx.docs[di].sym_count; };
+    idx.sym_count = total;
+    idx.syms = libAether::v0::alloc::arena_alloc_type<SymFlat>(a, total + 1);
+    let k = usize(0);
+    for (usize di = 0; di < idx.doc_count; di = di + 1) {
+        DocIndex& d = idx.docs[di];
+        for (usize si = 0; si < d.sym_count; si = si + 1) {
+            idx.syms[k].sym = &d.syms[si];
+            idx.syms[k].doc = u32(di);
+            k = k + 1;
+        };
+    };
+    u32 cap = 16;
+    while cap < u32(total) * 2 + 16 { cap = cap * 2; };
+    idx.q_cap = cap;
+    idx.n_cap = cap;
+    idx.q_slots = libAether::v0::alloc::arena_alloc_type<i64>(a, usize(cap));
+    idx.n_slots = libAether::v0::alloc::arena_alloc_type<i64>(a, usize(cap));
+    idx.next_same = libAether::v0::alloc::arena_alloc_type<i64>(a, total + 1);
+    if idx.q_slots == null || idx.n_slots == null || idx.next_same == null { return; };
+    for (u32 i = 0; i < cap; i = i + 1) { idx.q_slots[usize(i)] = -1; idx.n_slots[usize(i)] = -1; };
+    for (usize i = 0; i < total; i = i + 1) {
+        idx.next_same[i] = -1;
+        Sym* s = idx.syms[i].sym;
+        q_insert(idx, s->qname, i64(i));
+        n_insert(idx, s->name, i64(i));
+    };
+    // Link same-name symbols after insertion.
+    for (usize i = 0; i < total; i = i + 1) {
+        Sym* s = idx.syms[i].sym;
+        i64 first = name_lookup_first(idx, s->name);
+        if first < 0 || usize(first) == i { continue; };
+        // Prepend `i` after `first` only when it is not already reachable.
+        let cur = first;
+        let seen = false;
+        u32 guard = 0;
+        while cur >= 0 && guard < total + 1 {
+            if usize(cur) == i { seen = true; break; };
+            cur = idx.next_same[usize(cur)];
+            guard = guard + 1;
+        };
+        if !seen {
+            idx.next_same[i] = idx.next_same[usize(first)];
+            idx.next_same[usize(first)] = i64(i);
+        };
+    };
+};
+
+// Finds a symbol by qualified suffix when `name` is unique across the index.
+pub i64 unique_name_lookup(Index& idx, libAether::v0::str::StrView name, u32& count) {
+    let first = name_lookup_first(idx, name);
+    count = 0;
+    if first < 0 { return -1; };
+    let best = first;
+    let cur = first;
+    let guard = 0;
+    while cur >= 0 && guard < idx.sym_count + 1 {
+        count = count + 1;
+        cur = idx.next_same[usize(cur)];
+        guard = guard + 1;
+    };
+    return best;
+};
+
+// Resolves one raw reference from document `doc`. Returns the flat symbol index
+// or -1 when unresolved.
+pub i64 resolve_ref(libAether::v0::alloc::Arena& a, Index& idx, u32 doc, RawRef& r) {
+    if r.seg_count > 1 {
+        // Build the qualified prefix covered by this segment.
+        usize end = usize(0);
+        u32 want = u32(r.seg_index) + 1;
+        if want > u32(r.seg_count) { want = u32(r.seg_count); };
+        u32 seen = 0;
+        let last_end = usize(0);
+        usize i = usize(0);
+        while i < r.group.length && seen < want {
+            let seg_start = i;
+            while i < r.group.length && !(r.group.data[i] == 58 && i + 1 < r.group.length && r.group.data[i + 1] == 58) { i = i + 1; };
+            last_end = i;
+            seen = seen + 1;
+            if i < r.group.length { i = i + 2; };
+            if seen == want { break; };
+        };
+        libAether::v0::str::StrView prefix = libAether::v0::str::slice(r.group, 0, last_end);
+        // Exact qualified lookup.
+        let direct = qname_lookup(idx, prefix);
+        if direct >= 0 { return direct; };
+        // Inside the lexical scope chain.
+        let cur = r.scope;
+        let guard = 0;
+        while guard < 64 {
+            libAether::v0::str::StrView cand = util::esv();
+            if cur.length == 0 { cand = prefix; }
+            else { cand = util::concat3(a, cur, util::csv("::"), prefix); };
+            i64 hit = qname_lookup(idx, cand);
+            if hit >= 0 { return hit; };
+            if cur.length == 0 { break; };
+            cur = scope_parent(cur);
+            guard = guard + 1;
+        };
+        // Unique suffix match over all symbols.
+        let found = i64(-1);
+        let count = u32(0);
+        for (usize si = 0; si < idx.sym_count; si = si + 1) {
+            libAether::v0::str::StrView qn = idx.syms[si].sym->qname;
+            if qn.length == prefix.length && util::sv_eq(qn, prefix) { return i64(si); };
+            if qn.length > prefix.length {
+                if qn.data[qn.length - prefix.length - 1] == 58 && qn.data[qn.length - prefix.length - 2] == 58 {
+                    if util::sv_eq(libAether::v0::str::slice(qn, qn.length - prefix.length, qn.length), prefix) {
+                        found = i64(si);
+                        count = count + 1;
+                    };
+                };
+            };
+        };
+        if count == 1 { return found; };
+        return -1;
+    };
+    // Plain identifier or member access.
+    if !r.member {
+        i64 hit = lookup_in_scopes(idx, r.scope, r.name);
+        if hit >= 0 { return hit; };
+        hit = qname_lookup(idx, r.name);
+        if hit >= 0 { return hit; };
+    } else {
+        // Member: scope chain finds fields/methods of the enclosing type first.
+        i64 hit = lookup_in_scopes(idx, r.scope, r.name);
+        if hit >= 0 { return hit; };
+    };
+    // Same-document match by name.
+    DocIndex& d = idx.docs[usize(doc)];
+    let found = i64(-1);
+    let count = u32(0);
+    for (usize si = 0; si < idx.sym_count; si = si + 1) {
+        Sym* s = idx.syms[si].sym;
+        if util::sv_eq(s->name, r.name) {
+            if idx.syms[si].doc == doc {
+                found = i64(si);
+                count = count + 1;
+            };
+        };
+    };
+    if count >= 1 { return found; };
+    // Unique name across the whole index.
+    let uniq = unique_name_lookup(idx, r.name, count);
+    if count == 1 { return uniq; };
+    return -1;
+};
+
+pub i64 resolve_caller(libAether::v0::str::StrView scope) {
+    // Caller resolution is finished in build_refs with the index available.
+    return -1;
+};
+
+pub i64 caller_for_scope(Index& idx, libAether::v0::str::StrView scope) {
+    let cur = scope;
+    let guard = 0;
+    while guard < 64 && cur.length > 0 {
+        i64 hit = qname_lookup(idx, cur);
+        if hit >= 0 {
+            Sym* s = idx.syms[usize(hit)].sym;
+            if is_callable_kind(s->kind) { return hit; };
+        };
+        cur = scope_parent(cur);
+        guard = guard + 1;
+    };
+    return -1;
+};
+
+pub void build_refs(libAether::v0::alloc::Arena& a, Index& idx) {
+    usize cap = 0;
+    for (usize di = 0; di < idx.doc_count; di = di + 1) {
+        cap = cap + idx.docs[di].ref_count + idx.docs[di].sym_count + 8;
+    };
+    idx.refs = libAether::v0::alloc::arena_alloc_type<RRef>(a, cap + 8);
+    let n = usize(0);
+    let unresolved = usize(0);
+    if idx.refs == null { idx.ref_count = 0; return; };
+    for (usize di = 0; di < idx.doc_count; di = di + 1) {
+        DocIndex& d = idx.docs[di];
+        for (usize ri = 0; ri < d.ref_count; ri = ri + 1) {
+            RawRef r = d.refs[ri];
+            i64 target = resolve_ref(a, idx, u32(di), r);
+            if target < 0 { unresolved = unresolved + 1; continue; };
+            RRef rr = RRef {
+                .doc = u32(di),
+                .start = r.start,
+                .end = r.end,
+                .flag = util::csv("read"),
+                .call = r.call,
+                .sym = target,
+                .caller = -1
+            };
+            if r.flag == 1u8 { rr.flag = util::csv("write"); };
+            if r.call { rr.caller = caller_for_scope(idx, r.scope); };
+            idx.refs[n] = rr;
+            n = n + 1;
+        };
+    };
+    // Declaration references, one per symbol.
+    for (usize di = 0; di < idx.doc_count; di = di + 1) {
+        DocIndex& d = idx.docs[di];
+        let base = usize(0);
+        for (usize dj = 0; dj < di; dj = dj + 1) { base = base + idx.docs[dj].sym_count; };
+        for (usize si = 0; si < d.sym_count; si = si + 1) {
+            Sym* s = &d.syms[si];
+            RRef rr = RRef {
+                .doc = u32(di),
+                .start = s->start,
+                .end = s->end,
+                .flag = util::csv("declaration"),
+                .call = false,
+                .sym = i64(base + si),
+                .caller = -1
+            };
+            idx.refs[n] = rr;
+            n = n + 1;
+        };
+    };
+    idx.ref_count = n;
+    idx.unresolved = unresolved;
+};
+
+// ---------------------------------------------------------------- symbol JSON
+
+pub void write_range_obj(libAether::v0::alloc::Arena& a, text::TextBuf& b, DocIndex& d, u32 s, u32 e) {
+    let sl = u32(0);
+    let sc = u32(0);
+    let el = u32(0);
+    let ec = u32(0);
+    util::line_col_at(d.lm, d.text, s, sl, sc);
+    util::line_col_at(d.lm, d.text, e, el, ec);
+    util::jw.str(a, b, "{\"start\":{\"line\":");
+    util::jw.num(a, b, i64(sl));
+    util::jw.str(a, b, ",\"column\":");
+    util::jw.num(a, b, i64(sc));
+    util::jw.str(a, b, ",\"offset\":");
+    util::jw.num(a, b, i64(s));
+    util::jw.str(a, b, "},\"end\":{\"line\":");
+    util::jw.num(a, b, i64(el));
+    util::jw.str(a, b, ",\"column\":");
+    util::jw.num(a, b, i64(ec));
+    util::jw.str(a, b, ",\"offset\":");
+    util::jw.num(a, b, i64(e));
+    util::jw.str(a, b, "}}");
+};
+pub void write_location(libAether::v0::alloc::Arena& a, text::TextBuf& b, DocIndex& d, u32 s, u32 e) {
+    let sl = u32(0);
+    let sc = u32(0);
+    util::line_col_at(d.lm, d.text, s, sl, sc);
+    util::jw.str(a, b, "{\"file\":");
+    util::jw.sv(a, b, d.path);
+    util::jw.str(a, b, ",\"line\":");
+    util::jw.num(a, b, i64(sl));
+    util::jw.str(a, b, ",\"column\":");
+    util::jw.num(a, b, i64(sc));
+    util::jw.str(a, b, ",\"start\":");
+    util::jw.num(a, b, i64(s));
+    util::jw.str(a, b, ",\"end\":");
+    util::jw.num(a, b, i64(e));
+    util::jw.str(a, b, "}");
+};
+pub void write_symbol_obj(libAether::v0::alloc::Arena& a, text::TextBuf& b, Index& idx, i64 flat) {
+    if flat < 0 || usize(flat) >= idx.sym_count { util::jw.str(a, b, "null"); return; };
+    Sym* s = idx.syms[usize(flat)].sym;
+    DocIndex& d = idx.docs[usize(idx.syms[usize(flat)].doc)];
+    util::jw.str(a, b, "{\"kind\":");
+    util::jw.sv(a, b, s->kind);
+    util::jw.str(a, b, ",\"name\":");
+    util::jw.sv(a, b, s->name);
+    util::jw.str(a, b, ",\"qualified_name\":");
+    util::jw.sv(a, b, s->qname);
+    util::jw.str(a, b, ",\"scope\":");
+    util::jw.sv(a, b, s->scope);
+    util::jw.str(a, b, ",\"signature\":");
+    util::jw.sv(a, b, s->signature);
+    util::jw.str(a, b, ",\"doc\":");
+    util::jw.sv(a, b, s->doc);
+    util::jw.str(a, b, ",\"template\":");
+    util::jw.bool_(a, b, s->template_flag);
+    util::jw.str(a, b, ",\"public\":");
+    util::jw.bool_(a, b, s->is_pub);
+    util::jw.str(a, b, ",\"location\":");
+    write_location(a, b, d, s->start, s->end);
+    util::jw.str(a, b, ",\"full_range\":");
+    write_range_obj(a, b, d, s->full_start, s->full_end);
+    util::jw.str(a, b, "}");
+};
+pub void write_ref_obj(libAether::v0::alloc::Arena& a, text::TextBuf& b, Index& idx, RRef& r, bool include_symbol) {
+    DocIndex& d = idx.docs[usize(r.doc)];
+    util::jw.str(a, b, "{\"flag\":");
+    util::jw.sv(a, b, r.flag);
+    util::jw.str(a, b, ",\"call\":");
+    util::jw.bool_(a, b, r.call);
+    util::jw.str(a, b, ",\"location\":");
+    write_location(a, b, d, r.start, r.end);
+    if include_symbol {
+        util::jw.str(a, b, ",\"symbol\":");
+        write_symbol_obj(a, b, idx, r.sym);
+    };
+    util::jw.str(a, b, "}");
+};
+pub i64 find_symbol_in_doc(DocIndex& d, u32 off) {
+    // Exact or containing declaration name span.
+    for (usize i = 0; i < d.sym_count; i = i + 1) {
+        Sym* s = &d.syms[i];
+        if off >= s->start && off < s->end { return i64(i); };
+    };
+    return -1;
+};
+};

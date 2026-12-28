@@ -812,3 +812,133 @@ Still rebuilt or not cached that could be:
 - Windows parallel compile uses a fixed FIFO wait (`WaitForMultipleObjects`
   on the oldest handle) rather than waking the first finished job; equal-sized
   modules scale fine, but one slow module can hold a slot.
+
+## Round 9 optimization profile and results (2026-12-26)
+
+This round changed no language behavior. Measurements used
+`CATPP_BUILD_TIMING=1` and a fresh relative cache for each cold run. The
+start-of-round run on the old compiler and old source had cold wall 6387 ms
+(`catpp=1922 gcc=3875 link=422 total=6219`; breakdown `load=672 analyze=109
+typeof=32 comptime=187 prove=0 emit=313 hash=609`), warm no-op wall 951 ms
+(`catpp=797 gcc=0 link=0 total=797`; breakdown `load=125 analyze=94 typeof=31
+comptime=188 prove=0 emit=328 hash=31`), and self-compile single-C median
+890 ms. All runs had 63 split modules and 16 jobs.
+
+### Profile: top costs per stage
+
+Temporary timed copies of the emitted compiler C gave the call counts and
+inclusive cycle costs below. Cycle numbers come from an `rdtsc` probe; timer
+overhead inflates leaf functions, so call counts and stage timings are the
+main guide.
+
+**Emit (warm ~328 ms)**
+
+| Cost | Calls | Time or cycles |
+|---|---:|---:|
+| `generate_split_units` | 1 | ~312-331 ms |
+| `generate_impl` (split generation body) | 1 | ~252-269 ms |
+| discovery `emit_core` | 1 | ~110 ms |
+| `emit_fn_def` (discovery and body) | 4382 | ~190-202 ms |
+| `emit_stmt` (recursive) | 94842 | top-level ~166 ms |
+| `emit_expr` / `emit_expr_raw` | 333618 / 333618 | top-level ~121 ms |
+| `AstUnit::new_node` inside `combine_units` | 269754 | ~247M cycles |
+| `type_sym_of_text` | 91512 | ~21-23 ms |
+| `emit_type_defs` | 2 | ~15-16 ms |
+| `emit_fn_signature` | 8394 | ~13-14 ms |
+| `emit_struct_init` | 1066 | ~9-10 ms |
+| `emit_fn_protos` | 2 | ~8-9 ms |
+| `emit_includes` | 268117 recursive | top-level ~6.6 ms |
+| `resolve_type_text` | 28814 | ~6.5 ms |
+
+**Comptime (warm ~188 ms) and analyze inside it**
+
+| Cost | Calls | Time or cycles |
+|---|---:|---:|
+| `comptime_pass_rt` | 1 | ~184 ms |
+| second `process::analyze` | 1 | ~137 ms |
+| `merge_units` | 1 | ~18-20 ms |
+| `ct_collect_calls` | 2 | ~15-18 ms |
+| `ct_check_string_emit` | 1 | ~8-9 ms |
+| `process::analyze` (whole build) | 2 | ~199-202 ms |
+| `check_operators` | 2 | ~129-136 ms |
+| `walk_stmt` / `lower_stmt` | 126799 / 108143 | ~241M / ~235M cycles |
+| `walk_expr` / `lower_expr` | 410997 / 333817 | - |
+| `infer` | 355992 | ~142M cycles |
+| `scan_chains` | 506169 | ~59M cycles |
+| `lower_binary` | 43050 | ~67M cycles |
+| `check_member` / `infer_member` | 51593 / 45688 | ~58M / ~58M cycles |
+| `convert_child` | 29146 | ~47M cycles |
+| `tf_base` / `tf_trim` | 648347 / 1486536 | ~70M / ~40M cycles |
+| `typetext::parse` | 94277 | ~46M cycles |
+| `op_fn_owners` / `op_fn_syms` | 252 / 252 | ~11.8M / ~9.7M cycles |
+| `check_ast` / `check_lambda_captures` | 534856 / 524477 | ~96M / ~61M cycles |
+
+**Load (warm ~125 ms, cold ~672 ms)**
+
+| Cost | Calls | Time or cycles |
+|---|---:|---:|
+| warm `load_includes` | 1 | ~109.8 ms |
+| warm `load_unit` | 63 | ~107.6 ms |
+| `read_sv` | 2052162 | ~197M cycles |
+| `read_u8` / `read_u32` | 2052418 / 1929084 | ~44M / ~35M cycles |
+| `cache_token_kind_from_u32` / `cache_node_kind_from_u32` | 506228 / 266739 | small |
+| cold `load_includes` | 1 | ~634-665 ms |
+| cold `store_unit` | 63 | ~464-483 ms |
+| cold `parse_unit` | 64 | ~97-104 ms |
+| `lx_scan` / `read_text` | 877 / 75 | ~29 / ~13.5-15 ms |
+| `cache_w_sv` / `cache_w_room` / `cache_w_u8` | 2052162 / 3199896 / 1095548 | ~159M / ~75M / ~55M cycles |
+| `cache_w_u32` / `cache_w_str` | 94133 / 504 | ~7M / ~1M cycles |
+
+Cache files totaled about 37 MB for 63 files.
+
+### Wins implemented
+
+1. Commit `337ff5a`: `combine_units` allocates the merged AST node array once
+   and copies each node directly. It keeps the same node ids, parent/child
+   links, payload and flags; `last_child` stays zero as before.
+2. Commits `9c725aa` and `509a761`: cache string-view reads decode the tag and
+   little-endian fields directly, and cache writes check capacity and write
+   empty/inline strings without helper calls. Cache files stay byte-identical.
+3. Commit `68b0d11`: `check_operators` builds per-unit function owner and
+   symbol maps once per analyze call and reuses them for validation and
+   lowering; validation reads symbols through a pointer; `scan_chains` skips
+   nodes without children.
+
+Old and new compilers emitted the same single C for `code/v0/main.xpp`
+(`cmp` reported no difference). A cold comparison of `hello_run` cache files
+also had no difference. No generated C changed and no design decision was
+needed.
+
+### Before and after (same final source, old compiler binary vs new binary)
+
+Medians from interleaved warm runs (7 runs each); cold rows use 2 fresh cache
+runs each. Cold wall includes gcc variation, so the `catpp` part and stage
+rows are the better signal.
+
+| Measure | Old binary | New binary | Change |
+|---|---:|---:|---:|
+| Cold build wall | 5937 ms | 5779 ms | -158 ms |
+| Cold `catpp_timing_ms` total | 5790 ms | 5632 ms | -158 ms |
+| Cold compiler part (`catpp=`) | 1758 ms | 1672 ms | -86 ms |
+| Warm no-op wall | 899 ms | 878 ms | -21 ms |
+| Warm `catpp_timing_ms` total | 750 ms | 703 ms | -47 ms |
+| Self-compile single C median | 849 ms | 805 ms | -44 ms |
+| `load` warm | 110 ms | 94 ms | -16 ms |
+| `load` cold | 649 ms | 625 ms | -24 ms |
+| `emit` warm | 312 ms | 281 ms | -31 ms |
+| `emit` cold | 305 ms | 281 ms | -24 ms |
+| `comptime` warm | 171 ms | 157 ms | -14 ms |
+| `comptime` cold | 164 ms | 149 ms | -15 ms |
+| `analyze` warm | 94 ms | 93 ms | -1 ms |
+
+Absolute final runs stay well inside the limits: cold wall 5.779 s
+(catpp timing total 5.632 s, under 11 s), warm no-op wall 0.878 s (catpp timing
+total 0.703 s, under 1.2 s), self-compile median 805 ms.
+
+### Gates
+
+Full suite 612/612; `bash selfhost.sh` passed with stage-2 and stage-3 C
+identical and 612/612 tests on stage 2; demos 20/20; stress 208/208; LSP build
+and `PASS lsp features` / `PASS lsp stress`; `api_selftest.sh` passed;
+`cache_ext_include.sh` passed with 63/63 modules rebuilt after a
+`csupport.h` change.

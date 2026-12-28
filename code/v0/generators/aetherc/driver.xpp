@@ -7,11 +7,11 @@ pub module aetherc {
 // Reports top-level Extension / Extend items in the root module and in nested
 // modules (including root modules of included files).
 void report_unsupported_top(Generator* g, u32 id) {
-    ast::AstNode* n = ast::ast_get(*g->unit, id);
+    ast::AstNode* n = g->unit->get(id);
     if n == null { return; };
     u32 ch = n->first_child;
     while ch != 0 {
-        ast::AstNode* c = ast::ast_get(*g->unit, ch);
+        ast::AstNode* c = g->unit->get(ch);
         if c == null { break; };
         u32 next = c->next_sibling;
         if c->kind == ast::NodeKind::Extension || c->kind == ast::NodeKind::Extend {
@@ -29,72 +29,44 @@ void report_unsupported_top(Generator* g, u32 id) {
 // (a top-level file module, not a submodule of the main file).
 ast::AstUnit combine_units(ast::AstUnit* units, usize count, libAether::v0::alloc::Arena& a) {
     ast::AstUnit cu;
-    ast::au_init(cu);
+    cu.init();
+    usize total = 0;
+    for (usize k = 0; k < count; k = k + 1) { total = total + units[k].len; };
+    if total == 0 { return cu; };
+    cu.nodes = libAether::v0::alloc::arena_alloc_type<ast::AstNode>(a, total);
+    if cu.nodes == null { return cu; };
+    cu.cap = total;
     if count > 0 {
         ast::AstUnit* u0 = &units[0];
-        for (usize i = 1; i <= u0->len; i = i + 1) {
-            ast::AstNode* n = null;
-            if (u32(i) != 0 && usize(u32(i)) <= u0->len) { n = &u0->nodes[usize(u32(i) - 1)]; };
-            if n == null { continue; };
-            ast::ast_new(cu, a, n->kind, n->span, n->text, n->text2);
+        usize i = 0;
+        while i < u0->len {
+            ast::AstNode n = u0->nodes[i];
+            n.last_child = 0u32;
+            cu.nodes[i] = n;
+            i = i + 1;
         };
-        for (usize i = 1; i <= u0->len; i = i + 1) {
-            ast::AstNode* src = null;
-            if (u32(i) != 0 && usize(u32(i)) <= u0->len) { src = &u0->nodes[usize(u32(i) - 1)]; };
-            ast::AstNode* dst = null;
-            if (u32(i) != 0 && usize(u32(i)) <= cu.len) { dst = &cu.nodes[usize(u32(i) - 1)]; };
-            if src == null || dst == null { continue; };
-            dst->parent = src->parent;
-            dst->first_child = src->first_child;
-            dst->next_sibling = src->next_sibling;
-            dst->payload = src->payload;
-            dst->folded = src->folded;
-            dst->flags = src->flags;
-            dst->gen = src->gen;
-            dst->gen_macro = src->gen_macro;
-            dst->gen_emit = src->gen_emit;
-            dst->gen_call = src->gen_call;
-            dst->gen_frame = src->gen_frame;
-        };
+        cu.len = u0->len;
     };
     for (usize k = 1; k < count; k = k + 1) {
         ast::AstUnit* uk = &units[k];
         if uk->len == 0 { continue; };
-        ast::AstNode* kroot = null;
-        if (1 != 0 && usize(1) <= uk->len) { kroot = &uk->nodes[usize(1 - 1)]; };
-        if kroot == null || kroot->kind != ast::NodeKind::Module { continue; };
+        ast::AstNode* kroot = &uk->nodes[0];
+        if kroot->kind != ast::NodeKind::Module { continue; };
         usize base = cu.len;
-        for (usize i = 1; i <= uk->len; i = i + 1) {
-            ast::AstNode* n = null;
-            if (u32(i) != 0 && usize(u32(i)) <= uk->len) { n = &uk->nodes[usize(u32(i) - 1)]; };
-            if n == null { continue; };
-            ast::ast_new(cu, a, n->kind, n->span, n->text, n->text2);
+        usize i = 0;
+        while i < uk->len {
+            ast::AstNode n = uk->nodes[i];
+            n.last_child = 0u32;
+            if n.parent != 0u32 { n.parent = n.parent + u32(base); };
+            if n.first_child != 0u32 { n.first_child = n.first_child + u32(base); };
+            if n.next_sibling != 0u32 { n.next_sibling = n.next_sibling + u32(base); };
+            cu.nodes[base + i] = n;
+            i = i + 1;
         };
-        for (usize i = 1; i <= uk->len; i = i + 1) {
-            ast::AstNode* src = null;
-            if (u32(i) != 0 && usize(u32(i)) <= uk->len) { src = &uk->nodes[usize(u32(i) - 1)]; };
-            ast::AstNode* dst = null;
-            if (u32(base + i) != 0 && usize(u32(base + i)) <= cu.len) { dst = &cu.nodes[usize(u32(base + i) - 1)]; };
-            if src == null || dst == null { continue; };
-            if src->parent == 0 { dst->parent = 0; } else { dst->parent = src->parent + u32(base); };
-            if src->first_child == 0 { dst->first_child = 0; } else { dst->first_child = src->first_child + u32(base); };
-            if src->next_sibling == 0 { dst->next_sibling = 0; } else { dst->next_sibling = src->next_sibling + u32(base); };
-            dst->payload = src->payload;
-            dst->folded = src->folded;
-            dst->flags = src->flags;
-            dst->gen = src->gen;
-            dst->gen_macro = src->gen_macro;
-            dst->gen_emit = src->gen_emit;
-            dst->gen_call = src->gen_call;
-            dst->gen_frame = src->gen_frame;
-        };
+        cu.len = base + uk->len;
         u32 new_root = u32(base) + 1;
-        ast::AstNode* attached = null;
-        if (new_root != 0 && usize(new_root) <= cu.len) { attached = &cu.nodes[usize(new_root - 1)]; };
-        if attached != null {
-            attached->payload = 9001;
-            ast::ast_append(cu, 1, new_root);
-        };
+        cu.nodes[usize(new_root - 1)].payload = 9001;
+        cu.append(1, new_root);
     };
     return cu;
 };
@@ -211,9 +183,10 @@ bool c_uses_var_helpers(libAether::v0::str::StrView s) {
     return false;
 };
 
-libAether::v0::str::StrView generate_impl(ast::AstUnit& unit, process::Program* prog, u32* bases, usize count, usize unit_total, source::SourceManager& sm, libAether::v0::alloc::Arena& arena, diag::DiagList& diags, bool split, SplitResult* srout) {
+libAether::v0::str::StrView generate_impl(ast::AstUnit& unit, process::Program* prog, u32* bases, usize count, usize unit_total, source::SourceManager& sm, libAether::v0::alloc::Arena& arena, diag::DiagList& diags, bool split, SplitResult* srout, libAether::v0::str::StrView out_dir) {
     Generator g;
     g.unit = &unit;
+    g.out_dir = out_dir;
     g.prog = prog;
     g.unit_base = bases;
     g.unit_count = count;
@@ -225,8 +198,8 @@ libAether::v0::str::StrView generate_impl(ast::AstUnit& unit, process::Program* 
     g.sm = &sm;
     g.arena = &arena;
     g.diags = &diags;
-    text::tb_init(g.out);
-    text::tb_init(g.head);
+    g.out.init();
+    g.head.init();
     g.fnptrs = null;
     g.fnptr_len = 0;
     g.fnptr_cap = 0;
@@ -251,7 +224,7 @@ libAether::v0::str::StrView generate_impl(ast::AstUnit& unit, process::Program* 
     g.thread_sig_cap = 0;
     g.uses_threads = false;
     g.thread_real = false;
-    process::mono_init(g.mono);
+    g.mono.init();
     g.inst_templ = null;
     g.inst_owner = null;
     g.inst_args = null;
@@ -292,7 +265,7 @@ libAether::v0::str::StrView generate_impl(ast::AstUnit& unit, process::Program* 
     g.axiom_cap = 0;
     idx_init(&g);
 
-    ast::AstNode* root = ast::ast_get(unit, 1);
+    ast::AstNode* root = unit.get(1);
     if root != null && root->kind == ast::NodeKind::Module {
         g.root_name = root->text;
     };
@@ -319,7 +292,7 @@ libAether::v0::str::StrView generate_impl(ast::AstUnit& unit, process::Program* 
     usize dl_before = g.diags->len;
     u32 err_before = g.errors;
     emit_core(&g);
-    bool uses_var_helpers = c_uses_var_helpers(text::tb_view(g.out));
+    bool uses_var_helpers = c_uses_var_helpers(g.out.view());
     g.diags->len = dl_before;
     g.errors = err_before;
     // Instantiate nested generic field types found during the discovery pass,
@@ -350,7 +323,7 @@ libAether::v0::str::StrView generate_impl(ast::AstUnit& unit, process::Program* 
     bool prim_need = g.prim_checked;
     g.safe_used = false;
     g.safe_real = safe_need;
-    text::tb_init(g.head);
+    g.head.init();
     if safe_need || prim_need { emit_safe_helpers(&g); };
     g.fnptr_len = 0;
     g.mptr_len = 0;
@@ -400,7 +373,7 @@ libAether::v0::str::StrView generate_impl(ast::AstUnit& unit, process::Program* 
             usize mi = 0;
             while mi < mc {
                 text::TextBuf tmpb;
-                text::tb_init(tmpb);
+                tmpb.init();
                 tmpb.reserve(arena, out_reserve / 8 + 4096);
                 mods[mi] = tmpb;
                 mi = mi + 1;
@@ -445,16 +418,17 @@ libAether::v0::str::StrView generate_impl(ast::AstUnit& unit, process::Program* 
             // Compose the final header with the final typedef prelude.
             text::TextBuf header = new_tb();
             header.reserve(arena, usize(inc.len) + usize(g.head.len) + usize(header_tail.len) + 16);
-            text::tb_view_add(arena, header, text::tb_view(inc));
-            text::tb_view_add(arena, header, text::tb_view(g.head));
-            text::tb_view_add(arena, header, text::tb_view(header_tail));
-            srout->header = text::tb_view(header);
+            header.view_add(arena, inc.view());
+            header.view_add(arena, g.head.view());
+            header.view_add(arena, header_tail.view());
+            srout->header = header.view();
             SplitUnit* arr = libAether::v0::alloc::arena_alloc_type<SplitUnit>(arena, mc);
             if arr != null {
                 usize vi = 0;
                 while vi < mc {
                     arr[vi].name = emptyv();
-                    arr[vi].c = text::tb_view(mods[vi]);
+                    text::TextBuf* _t457 = &mods[vi];
+                    arr[vi].c = _t457->view();
                     arr[vi].index = u32(vi);
                     vi = vi + 1;
                 };
@@ -473,10 +447,10 @@ libAether::v0::str::StrView generate_impl(ast::AstUnit& unit, process::Program* 
     // Compose: includes, prelude typedefs, body.
     text::TextBuf fin = new_tb();
     fin.reserve(arena, usize(inc.len) + usize(g.head.len) + usize(g.out.len) + 16);
-    text::tb_view_add(arena, fin, text::tb_view(inc));
-    text::tb_view_add(arena, fin, text::tb_view(g.head));
-    text::tb_view_add(arena, fin, text::tb_view(g.out));
-    libAether::v0::str::StrView full = text::tb_view(fin);
+    fin.view_add(arena, inc.view());
+    fin.view_add(arena, g.head.view());
+    fin.view_add(arena, g.out.view());
+    libAether::v0::str::StrView full = fin.view();
     if split && srout != null {
         SplitUnit* arr = libAether::v0::alloc::arena_alloc_type<SplitUnit>(arena, 1);
         if arr != null {
@@ -495,7 +469,7 @@ libAether::v0::str::StrView generate_impl(ast::AstUnit& unit, process::Program* 
 // Generates one C file for several loaded files. `units[0]` is the main file.
 // `prog` is the shared processing result for these units; the generator's
 // symbol table is built from it (collect_from_program).
-pub libAether::v0::str::StrView generate_units(process::Program& prog, ast::AstUnit* units, usize count, source::SourceManager& sm, libAether::v0::alloc::Arena& arena, diag::DiagList& diags) {
+pub libAether::v0::str::StrView generate_units_to(process::Program& prog, ast::AstUnit* units, usize count, source::SourceManager& sm, libAether::v0::alloc::Arena& arena, diag::DiagList& diags, libAether::v0::str::StrView out_dir) {
     process::resolve_typeof(prog, units, count, sm, arena, diags);
     // Node ids of unit k in the combined AST start at the total length of all
     // earlier units (combine_units appends them in order).
@@ -507,14 +481,18 @@ pub libAether::v0::str::StrView generate_units(process::Program& prog, ast::AstU
     usize total = 0;
     for (usize k = 0; k < count; k = k + 1) { total = total + units[k].len; };
     ast::AstUnit cu = combine_units(units, count, arena);
-    return generate_impl(cu, &prog, bases, count, total, sm, arena, diags, false, null);
+    return generate_impl(cu, &prog, bases, count, total, sm, arena, diags, false, null, out_dir);
+};
+
+pub libAether::v0::str::StrView generate_units(process::Program& prog, ast::AstUnit* units, usize count, source::SourceManager& sm, libAether::v0::alloc::Arena& arena, diag::DiagList& diags) {
+    return generate_units_to(prog, units, count, sm, arena, diags, libAether::v0::str::from_cstr("."));
 };
 
 // Split generation entry: same pipeline as generate_units, but returns a
 // shared header plus one C body per loaded source unit. Programs that use
 // constructs which need one translation unit (lambdas, safe helpers, threads
 // or Apex axiom bridges) fall back to one combined unit with the full C.
-pub SplitResult generate_split_units(process::Program& prog, ast::AstUnit* units, usize count, source::SourceManager& sm, libAether::v0::alloc::Arena& arena, diag::DiagList& diags) {
+pub SplitResult generate_split_units_to(process::Program& prog, ast::AstUnit* units, usize count, source::SourceManager& sm, libAether::v0::alloc::Arena& arena, diag::DiagList& diags, libAether::v0::str::StrView out_dir) {
     SplitResult sr;
     sr.header = emptyv();
     sr.units = null;
@@ -529,8 +507,12 @@ pub SplitResult generate_split_units(process::Program& prog, ast::AstUnit* units
     usize total = 0;
     for (usize k = 0; k < count; k = k + 1) { total = total + units[k].len; };
     ast::AstUnit cu = combine_units(units, count, arena);
-    generate_impl(cu, &prog, bases, count, total, sm, arena, diags, true, &sr);
+    generate_impl(cu, &prog, bases, count, total, sm, arena, diags, true, &sr, out_dir);
     return sr;
+};
+
+pub SplitResult generate_split_units(process::Program& prog, ast::AstUnit* units, usize count, source::SourceManager& sm, libAether::v0::alloc::Arena& arena, diag::DiagList& diags) {
+    return generate_split_units_to(prog, units, count, sm, arena, diags, libAether::v0::str::from_cstr("."));
 };
 
 // Single-unit entry (kept for selftests and one-file programs): runs the

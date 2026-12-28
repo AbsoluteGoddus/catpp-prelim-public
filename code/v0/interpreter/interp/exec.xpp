@@ -6,7 +6,8 @@ pub module interp {
 
 libAether::v0::str::StrView trait_span_slice(Interp& p, source::Span sp) {
     if p.sm == null || sp.end <= sp.start { return sve(); };
-    libAether::v0::str::StrView src = source::sm_text(*p.sm, sp.file);
+    source::SourceManager& _r9 = *p.sm;
+    libAether::v0::str::StrView src = _r9.text(sp.file);
     if usize(sp.end) > usize(src.length) { return sve(); };
     return source::sm_slice(src, sp.start, sp.end);
 };
@@ -71,14 +72,14 @@ pub Value builtin_trait_args(Interp& p, libAether::v0::alloc::Arena& a, Value v)
     i64 idx = value_i(v);
     if idx < 0 || usize(idx) >= p.trait_arg_vals_len {
         text::TextBuf mb;
-        text::tb_init(mb);
-        text::tb_str(a, mb, "read argument ");
-        text::tb_i64(a, mb, idx);
-        text::tb_str(a, mb, " but it has ");
-        text::tb_u32(a, mb, u32(p.trait_arg_vals_len));
-        text::tb_str(a, mb, " value argument(s)");
+        mb.init();
+        mb.str(a, "read argument ");
+        mb.add_i64(a, idx);
+        mb.str(a, " but it has ");
+        mb.add_u32(a, u32(p.trait_arg_vals_len));
+        mb.str(a, " value argument(s)");
         p.trait_arg_read_err = true;
-        p.trait_arg_read_msg = text::tb_view(mb);
+        p.trait_arg_read_msg = mb.view();
         p.failed = true;
         p.error_code = 4033;
         return val_void();
@@ -117,7 +118,7 @@ pub Value eval_call(Interp& p, libAether::v0::alloc::Arena& a, u32 id) {
         return eval_method_call(p, a, id, callee);
     };
     // Collect argument nodes (skip explicit type arguments).
-    u32 nargs = count_call_args(p, sib(p, callee));
+    u32 nargs = p.count_call_args(sib(p, callee));
     u32* argids = null;
     interp::Value* vals = null;
     bool is_tc = (cn->kind == ast::NodeKind::Ident || cn->kind == ast::NodeKind::Path) && interp_is_thread_create_name(p, cn->text);
@@ -129,7 +130,7 @@ pub Value eval_call(Interp& p, libAether::v0::alloc::Arena& a, u32 id) {
             if is_tc && p.policy_on { p.policy_thread_entry_ok = p.policy_thread_entry_ok - 1u32; };
             rt(p, a, 10007, n->span, "out of memory"); return val_void();
         };
-        fill_call_args(p, sib(p, callee), argids);
+        p.fill_call_args(sib(p, callee), argids);
         for (u32 k = 0; k < nargs; k = k + 1) {
             vals[k] = eval_expr(p, a, argids[k]);
             if p.failed { break; };
@@ -160,20 +161,20 @@ pub Value eval_call(Interp& p, libAether::v0::alloc::Arena& a, u32 id) {
             if nargs < 1 { return val_str(apex_copy_sv(a, sv("0"))); };
             Value nv = apex_deref(vals[0]);
             text::TextBuf tb;
-            text::tb_init(tb);
-            text::tb_i64(a, tb, value_i(nv));
-            return val_str(text::tb_view(tb));
+            tb.init();
+            tb.add_i64(a, value_i(nv));
+            return val_str(tb.view());
         };
         if apex_api_name_is(cn->text, sv("text_join")) {
             text::TextBuf tb;
-            text::tb_init(tb);
+            tb.init();
             if nargs >= 2 {
                 libAether::v0::str::StrView sa = apex_value_strview(p, vals[0]);
                 libAether::v0::str::StrView sb = apex_value_strview(p, vals[1]);
-                text::tb_view_add(a, tb, sa);
-                text::tb_view_add(a, tb, sb);
+                tb.view_add(a, sa);
+                tb.view_add(a, sb);
             };
-            return val_str(apex_copy_sv(a, text::tb_view(tb)));
+            return val_str(apex_copy_sv(a, tb.view()));
         };
     };
     // Interpreter builtins: exec(...) and its host helpers.
@@ -193,12 +194,12 @@ pub Value eval_call(Interp& p, libAether::v0::alloc::Arena& a, u32 id) {
             if ta == null { rt(p, a, 10007, n->span, "out of memory"); return val_void(); };
             fill_type_args(p, sib(p, callee), ta);
             text::TextBuf tb;
-            text::tb_init(tb);
+            tb.init();
             for (u32 k = 0; k < nt; k = k + 1) {
-                if k > 0 { text::tb_str(a, tb, ", "); };
-                text::tb_view_add(a, tb, ta[usize(k)]);
+                if k > 0 { tb.str(a, ", "); };
+                tb.view_add(a, ta[usize(k)]);
             };
-            return val_str(text::tb_view(tb));
+            return val_str(tb.view());
         };
         if sv_eq(cn->text, "apex_cache_stats") { return builtin_apex_cache_stats(p, a, n->span); };
         if sv_eq(cn->text, "trait_block_kind") { return builtin_trait_block_kind(p); };
@@ -328,7 +329,7 @@ pub Value eval_call(Interp& p, libAether::v0::alloc::Arena& a, u32 id) {
             };
             interp::FuncEntry* ffe = find_func_by_node(p, u32(value_i(*fcell)));
             if ffe == null { rt(p, a, 10005, n->span, "unknown function pointer"); return val_void(); };
-            return call_user(p, a, ffe, null, argids, nargs, vals, n->span, null, 0);
+            return p.call_user(a, ffe, null, argids, nargs, vals, n->span, null, 0);
         };
     };
     // Explicit type/value arguments: `identity<u32>(7)` or `fact<5>()`.
@@ -348,7 +349,7 @@ pub Value eval_call(Interp& p, libAether::v0::alloc::Arena& a, u32 id) {
         u32 inst = process::mono_fn(*p.unit, a, p.mono, gfe->node_id, targs, usize(ntargs));
         if inst == 0 { process::tmpl_emit_fallback(*p.unit, a, gfe->node_id, targs, usize(ntargs), *p.diags, n->span, gfe->name); return val_void(); };
         interp::FuncEntry tmp = interp::FuncEntry { .name = gfe->name, .qname = gfe->qname, .node_id = inst, .struct_id = gfe->struct_id, .is_extern = gfe->is_extern };
-        return call_user(p, a, &tmp, null, argids, nargs, vals, n->span, targs, usize(ntargs));
+        return p.call_user(a, &tmp, null, argids, nargs, vals, n->span, targs, usize(ntargs));
     };
     interp::FuncEntry* fe = find_free_func_best(p, name, nargs, vals);
     if p.ambiguous { rt(p, a, 10007, n->span, "ambiguous call to overloaded function"); return val_void(); };
@@ -364,7 +365,7 @@ pub Value eval_call(Interp& p, libAether::v0::alloc::Arena& a, u32 id) {
         if value_obj(tv) != 0 && usize(value_obj(tv)) <= p.objs_len { ttid = p.objs[usize(value_obj(tv) - 1)].type_id; };
         interp::FuncEntry* mfe = find_method_best(p, ttid, sv_last_segment(name), nargs, vals);
         if mfe == null { mfe = find_ext_method_best(p, ttid, sv_last_segment(name), nargs, vals); };
-        if mfe != null { return call_user(p, a, mfe, p.this_cell, argids, nargs, vals, n->span, null, 0); };
+        if mfe != null { return p.call_user(a, mfe, p.this_cell, argids, nargs, vals, n->span, null, 0); };
     };
     if fe == null {
         rt(p, a, 10005, n->span, "unknown function");
@@ -380,7 +381,7 @@ pub Value eval_call(Interp& p, libAether::v0::alloc::Arena& a, u32 id) {
         };
         return router_extern(p, a, fe->name, vals, nargs, n->span);
     };
-    return call_user(p, a, fe, null, argids, nargs, vals, n->span, null, 0);
+    return p.call_user(a, fe, null, argids, nargs, vals, n->span, null, 0);
 };
 
 libAether::v0::str::StrView prim_code_name(u32 c) {
@@ -478,11 +479,11 @@ i64 prim_sat_bin(u32 c, bool is_add, i64 x, i64 y) {
 
 Value interp_prim_result(Interp& p, libAether::v0::alloc::Arena& a, u32 code, bool safe, bool ok, Value payload, i64 errcode, source::Span sp) {
     text::TextBuf tb;
-    text::tb_init(tb);
-    text::tb_str(a, tb, "Result<");
-    text::tb_view_add(a, tb, prim_code_name(code));
-    text::tb_str(a, tb, ", u32>");
-    libAether::v0::str::StrView full = sv_trim(text::tb_view(tb));
+    tb.init();
+    tb.str(a, "Result<");
+    tb.view_add(a, prim_code_name(code));
+    tb.str(a, ", u32>");
+    libAether::v0::str::StrView full = sv_trim(tb.view());
     u32 rtid = find_type(p, full);
     if rtid == 0 { rtid = instantiate_struct_type(p, a, full); };
     if rtid == 0 {
@@ -515,10 +516,10 @@ Value eval_prim_method(Interp& p, libAether::v0::alloc::Arena& a, Value rv, libA
     else if sv_eq(nm, "saturating_sub") { kind = 3; is_add = false; }
     else { return val_void(); };
     handled = true;
-    u32 nargs = count_call_args(p, sib(p, mem_id));
+    u32 nargs = p.count_call_args(sib(p, mem_id));
     if nargs != 1 { rt(p, a, 10007, sp, "primitive method needs exactly one integer argument"); return val_void(); };
     u32 argid = 0;
-    fill_call_args(p, sib(p, mem_id), &argid);
+    p.fill_call_args(sib(p, mem_id), &argid);
     Value av = eval_expr(p, a, argid);
     if p.failed { return val_void(); };
     if !value_is_int(av) { rt(p, a, 10007, sp, "primitive method argument must be an integer"); return val_void(); };
@@ -597,14 +598,14 @@ pub Value eval_method_call(Interp& p, libAether::v0::alloc::Arena& a, u32 id, u3
     if value_obj(rv) != 0 && usize(value_obj(rv)) <= p.objs_len {
         tid = p.objs[usize(value_obj(rv) - 1)].type_id;
     };
-    u32 nargs = count_call_args(p, sib(p, mem_id));
+    u32 nargs = p.count_call_args(sib(p, mem_id));
     u32* argids = null;
     interp::Value* vals = null;
     if nargs > 0 {
         argids = libAether::v0::alloc::arena_alloc_type<u32>(a, usize(nargs));
         vals = libAether::v0::alloc::arena_alloc_type<interp::Value>(a, usize(nargs));
         if argids == null || vals == null { rt(p, a, 10007, n->span, "out of memory"); return val_void(); };
-        fill_call_args(p, sib(p, mem_id), argids);
+        p.fill_call_args(sib(p, mem_id), argids);
         for (u32 k = 0; k < nargs; k = k + 1) {
             vals[k] = eval_expr(p, a, argids[k]);
             if p.failed { return val_void(); };
@@ -652,7 +653,7 @@ pub Value eval_method_call(Interp& p, libAether::v0::alloc::Arena& a, u32 id, u3
         u32 inst = process::mono_fn(*p.unit, a, p.mono, fe->node_id, targs, usize(ntargs));
         if inst == 0 { process::tmpl_emit_fallback(*p.unit, a, fe->node_id, targs, usize(ntargs), *p.diags, n->span, fe->name); return val_void(); };
         interp::FuncEntry tmpm = interp::FuncEntry { .name = fe->name, .qname = fe->qname, .node_id = inst, .struct_id = fe->struct_id, .is_extern = fe->is_extern };
-        return call_user(p, a, &tmpm, recv, argids, nargs, vals, n->span, targs, usize(ntargs));
+        return p.call_user(a, &tmpm, recv, argids, nargs, vals, n->span, targs, usize(ntargs));
     };
     u32 indirect_fn = 0;
     if fe == null {
@@ -679,7 +680,7 @@ pub Value eval_method_call(Interp& p, libAether::v0::alloc::Arena& a, u32 id, u3
                         if p.ambiguous { rt(p, a, 10007, m->span, "ambiguous call to overloaded method"); return val_void(); };
                     };
                     if ofe != null {
-                        return call_user(p, a, ofe, opc, argids, nargs, vals, n->span, null, 0);
+                        return p.call_user(a, ofe, opc, argids, nargs, vals, n->span, null, 0);
                     };
                     interp::Value* pf = member_cell(p, a, opc, m->text, m->span);
                     if pf != null {
@@ -715,9 +716,9 @@ pub Value eval_method_call(Interp& p, libAether::v0::alloc::Arena& a, u32 id, u3
         };
         interp::FuncEntry* ife = find_func_by_node(p, indirect_fn);
         if ife == null { rt(p, a, 10005, n->span, "unknown function pointer"); return val_void(); };
-        return call_user(p, a, ife, null, argids, nargs, vals, n->span, null, 0);
+        return p.call_user(a, ife, null, argids, nargs, vals, n->span, null, 0);
     };
-    return call_user(p, a, fe, recv, argids, nargs, vals, n->span, null, 0);
+    return p.call_user(a, fe, recv, argids, nargs, vals, n->span, null, 0);
 };
 
 // ---------------------------------------------------------------- member function pointers
@@ -954,9 +955,9 @@ pub Value call_member_ptr(Interp& p, libAether::v0::alloc::Arena& a, void* h, u3
         u32 inst = process::mono_fn(*p.unit, a, p.mono, fe->node_id, d->targs, d->ntargs);
         if inst == 0 { process::tmpl_emit_fallback(*p.unit, a, fe->node_id, d->targs, d->ntargs, *p.diags, sp, fe->name); return val_void(); };
         interp::FuncEntry tmpf = interp::FuncEntry { .name = fe->name, .qname = fe->qname, .node_id = inst, .struct_id = fe->struct_id, .is_extern = fe->is_extern };
-        return call_user(p, a, &tmpf, recv_cell, aid, na, av, sp, d->targs, d->ntargs);
+        return p.call_user(a, &tmpf, recv_cell, aid, na, av, sp, d->targs, d->ntargs);
     };
-    return call_user(p, a, fe, recv_cell, aid, na, av, sp, null, 0);
+    return p.call_user(a, fe, recv_cell, aid, na, av, sp, null, 0);
 };
 
 // `m1->(b, 5)`: callee is the first child, the rest are receiver + arguments.
@@ -966,14 +967,14 @@ pub Value eval_arrow_call(Interp& p, libAether::v0::alloc::Arena& a, u32 id) {
     u32 callee = c0(p, id);
     Value fv = eval_expr(p, a, callee);
     if p.failed { return val_void(); };
-    u32 nargs = count_call_args(p, sib(p, callee));
+    u32 nargs = p.count_call_args(sib(p, callee));
     u32* argids = null;
     interp::Value* vals = null;
     if nargs > 0 {
         argids = libAether::v0::alloc::arena_alloc_type<u32>(a, usize(nargs));
         vals = libAether::v0::alloc::arena_alloc_type<interp::Value>(a, usize(nargs));
         if argids == null || vals == null { rt(p, a, 10007, n->span, "out of memory"); return val_void(); };
-        fill_call_args(p, sib(p, callee), argids);
+        p.fill_call_args(sib(p, callee), argids);
         for (u32 k = 0; k < nargs; k = k + 1) {
             vals[k] = eval_expr(p, a, argids[k]);
             if p.failed { return val_void(); };
@@ -984,7 +985,7 @@ pub Value eval_arrow_call(Interp& p, libAether::v0::alloc::Arena& a, u32 id) {
     };
     if value_is_fn(fv) && value_i(fv) != 0 {
         interp::FuncEntry* fe = find_func_by_node(p, u32(value_i(fv)));
-        if fe != null { return call_user(p, a, fe, null, argids, nargs, vals, n->span, null, 0); };
+        if fe != null { return p.call_user(a, fe, null, argids, nargs, vals, n->span, null, 0); };
     };
     rt(p, a, 10001, n->span, "call to null function pointer");
     return val_void();
@@ -1057,7 +1058,7 @@ pub Value eval_expr(Interp& p, libAether::v0::alloc::Arena& a, u32 id) {
         ast::NodeKind::StructInit: { return eval_struct_init(p, a, id); };
         ast::NodeKind::ArrayInit: { return eval_array_init(p, a, id); };
         ast::NodeKind::TupleInit: { return eval_array_init(p, a, id); };
-        ast::NodeKind::Lambda: { return eval_lambda(p, a, id); };
+        ast::NodeKind::Lambda: { return p.eval_lambda(a, id); };
         ast::NodeKind::Emit: {
             if p.ct_mode {
                 u32 cs = u32(n->payload);
@@ -1268,6 +1269,14 @@ pub Ctl exec_stmt(Interp& p, libAether::v0::alloc::Arena& a, u32 id) {
                 if in0 != null && (in0->kind == ast::NodeKind::IntLit || (in0->kind == ast::NodeKind::Unary && sv_eq(in0->text, "-"))) {
                     typetext = process::infer_let_type(*p.unit, init);
                 };
+            };
+            if init != 0 && type_is_ref(p, typetext) {
+                interp::Value* rc = try_lvalue(p, a, init);
+                if rc != null { bind_cell(p, a, n->text, rc); return ctl_normal(); };
+                Value rv = eval_expr(p, a, init);
+                if p.failed { return ctl_normal(); };
+                interp::Value* tc = tmp_cell(p, a, rv);
+                if tc != null { bind_cell(p, a, n->text, tc); return ctl_normal(); };
             };
             libAether::v0::str::StrView tb0 = type_base(p, typetext);
             if sv_is_var_name(tb0) {

@@ -242,7 +242,7 @@ bool eval_const_text(Generator* g, libAether::v0::str::StrView text, i64& out) {
 // Evaluates a constant AST expression. `saw` becomes true when a value
 // generic parameter takes part in it.
 bool eval_const_ast(Generator* g, u32 id, i64& out, bool& saw) {
-    ast::AstNode* n = ast::ast_get(*g->unit, id);
+    ast::AstNode* n = g->unit->get(id);
     if n == null { return false; };
     if n->kind == ast::NodeKind::IntLit || n->kind == ast::NodeKind::CharLit || n->kind == ast::NodeKind::BoolLit {
         out = i64(n->payload);
@@ -265,7 +265,7 @@ bool eval_const_ast(Generator* g, u32 id, i64& out, bool& saw) {
     };
     if n->kind == ast::NodeKind::Binary {
         u32 left = n->first_child;
-        ast::AstNode* ln = ast::ast_get(*g->unit, left);
+        ast::AstNode* ln = g->unit->get(left);
         if ln == null { return false; };
         u32 right = ln->next_sibling;
         i64 a = 0;
@@ -299,7 +299,7 @@ libAether::v0::str::StrView normalize_generic_args(Generator* g, u32 templ, libA
     libAether::v0::str::StrView tr = trimv(raw);
     if tr.length == 0 { return tr; };
     u32 tnode = g->syms[templ - 1].node;
-    ast::AstNode* tn = ast::ast_get(*g->unit, tnode);
+    ast::AstNode* tn = g->unit->get(tnode);
     let from_children = false;
     if tn != null && tn->kind == ast::NodeKind::Function { from_children = true; };
     libAether::v0::str::StrView* names = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(*g->arena, 64);
@@ -314,17 +314,17 @@ libAether::v0::str::StrView normalize_generic_args(Generator* g, u32 templ, libA
     usize na = split_list(g, tr, parts, 64);
     text::TextBuf b = new_tb();
     for (usize i = 0; i < na; i = i + 1) {
-        if i > 0 { text::tb_str(*g->arena, b, ", "); };
+        if i > 0 { b.str(*g->arena, ", "); };
         libAether::v0::str::StrView part = trimv(parts[i]);
         if i < np && isvals[i] {
             i64 v = 0;
-            if eval_const_text(g, part, v) { text::tb_i64(*g->arena, b, v); }
-            else { text::tb_view_add(*g->arena, b, part); };
+            if eval_const_text(g, part, v) { b.add_i64(*g->arena, v); }
+            else { b.view_add(*g->arena, part); };
         } else {
-            text::tb_view_add(*g->arena, b, qualify_type_args(g, part, call_scope));
+            b.view_add(*g->arena, qualify_type_args(g, part, call_scope));
         };
     };
-    return text::tb_view(b);
+    return b.view();
 };
 
 // Qualifies unqualified named types inside a generic argument list with the
@@ -348,13 +348,13 @@ libAether::v0::str::StrView qualify_type_args(Generator* g, libAether::v0::str::
         };
         if sep {
             libAether::v0::str::StrView part = trimv(libAether::v0::str::slice(a, seg, i));
-            if !first { text::tb_str(*g->arena, b, ", "); };
+            if !first { b.str(*g->arena, ", "); };
             first = false;
-            text::tb_view_add(*g->arena, b, qualify_type_part(g, part, call_scope));
+            b.view_add(*g->arena, qualify_type_part(g, part, call_scope));
             seg = i + 1;
         };
     };
-    return text::tb_view(b);
+    return b.view();
 };
 
 libAether::v0::str::StrView qualify_type_part(Generator* g, libAether::v0::str::StrView t, libAether::v0::str::StrView call_scope) {
@@ -400,12 +400,12 @@ libAether::v0::str::StrView qualify_type_part(Generator* g, libAether::v0::str::
     };
     if angle >= tt.length { return new_head; };
     text::TextBuf b = new_tb();
-    text::tb_view_add(*g->arena, b, new_head);
-    text::tb_putc(*g->arena, b, '<');
-    text::tb_view_add(*g->arena, b, qualify_type_args(g, inner, call_scope));
-    text::tb_putc(*g->arena, b, '>');
-    text::tb_view_add(*g->arena, b, tail);
-    return text::tb_view(b);
+    b.view_add(*g->arena, new_head);
+    b.putc(*g->arena, '<');
+    b.view_add(*g->arena, qualify_type_args(g, inner, call_scope));
+    b.putc(*g->arena, '>');
+    b.view_add(*g->arena, tail);
+    return b.view();
 };
 
 // Instance table of the generator: one concrete sym per template + owner + args.
@@ -425,12 +425,12 @@ void record_instance(Generator* g, u32 templ, u32 owner, libAether::v0::str::Str
 // Registers the fields/methods/variants of a cloned generic instance node
 // (the clone already has concrete type texts substituted by process::mono_*).
 void collect_clone_children(Generator* g, u32 clone_node, SymKind k, u32 ni, libAether::v0::str::StrView scope, libAether::v0::str::StrView concrete_cname) {
-    ast::AstNode* tn = ast::ast_get(*g->unit, clone_node);
+    ast::AstNode* tn = g->unit->get(clone_node);
     if tn == null { return; };
     if k == SymKind::StructT {
         u32 ch = tn->first_child;
         while ch != 0 {
-            ast::AstNode* c = ast::ast_get(*g->unit, ch);
+            ast::AstNode* c = g->unit->get(ch);
             if c == null { break; };
             u32 next = c->next_sibling;
             if c->kind == ast::NodeKind::Field {
@@ -463,7 +463,7 @@ void collect_clone_children(Generator* g, u32 clone_node, SymKind k, u32 ni, lib
     if k == SymKind::EnumStructT {
         u32 ch = tn->first_child;
         while ch != 0 {
-            ast::AstNode* c = ast::ast_get(*g->unit, ch);
+            ast::AstNode* c = g->unit->get(ch);
             if c == null { break; };
             u32 next = c->next_sibling;
             if c->kind == ast::NodeKind::Variant {
@@ -478,7 +478,7 @@ void collect_clone_children(Generator* g, u32 clone_node, SymKind k, u32 ni, lib
                 };
                 u32 fch = c->first_child;
                 while fch != 0 {
-                    ast::AstNode* f = ast::ast_get(*g->unit, fch);
+                    ast::AstNode* f = g->unit->get(fch);
                     if f == null { break; };
                     u32 fnext = f->next_sibling;
                     if f->kind == ast::NodeKind::Field {
@@ -524,13 +524,13 @@ u32 generic_type_sym(Generator* g, libAether::v0::str::StrView base, libAether::
     // Instantiate through the shared monomorphization: the clone carries the
     // substituted fields/methods/variants and its extension bindings.
     text::TextBuf fb = new_tb();
-    text::tb_view_add(*g->arena, fb, tqual);
-    text::tb_putc(*g->arena, fb, '<');
-    text::tb_view_add(*g->arena, fb, args);
-    text::tb_putc(*g->arena, fb, '>');
+    fb.view_add(*g->arena, tqual);
+    fb.putc(*g->arena, '<');
+    fb.view_add(*g->arena, args);
+    fb.putc(*g->arena, '>');
     u32 clone = 0;
     if g->prog != null {
-        clone = process::mono_instance_struct(*g->prog, *g->unit, *g->arena, g->mono, text::tb_view(fb), tnode, tqual, g->unit_base, g->unit_count);
+        clone = process::mono_instance_struct(*g->prog, *g->unit, *g->arena, g->mono, fb.view(), tnode, tqual, g->unit_base, g->unit_count);
     };
     if clone == 0 {
         process::tmpl_emit_fallback(*g->unit, *g->arena, tnode, st_args, st_n, *g->diags, ae_span(g, span_node), tname);
@@ -572,7 +572,7 @@ u32 instantiate_generic_fn(Generator* g, u32 templ, u32 owner, libAether::v0::st
         return 0;
     };
     // The clone carries the substituted return type in its text2.
-    ast::AstNode* cl = ast::ast_get(*g->unit, clone);
+    ast::AstNode* cl = g->unit->get(clone);
     if cl != null && cl->text2.length > 0 { tty = cl->text2; };
     libAether::v0::str::StrView qpath = tqual;
     if owner != 0 {
@@ -645,13 +645,13 @@ libAether::v0::str::StrView ctype_of(Generator* g, libAether::v0::str::StrView t
             if typetext::parse(g->prog->type_pattern, *g->arena, ft.generic_args.items[0], fn) && fn.is_callable && fn.call_head.length > 0 {
                 libAether::v0::str::StrView rc = ctype_of(g, fn.call_head, scope, span_node);
                 text::TextBuf rb = new_tb();
-                text::tb_view_add(*g->arena, rb, rc);
+                rb.view_add(*g->arena, rc);
                 u32 k = 0;
                 while k < ft.ptr_count + ft.ref_count {
-                    text::tb_putc(*g->arena, rb, '*');
+                    rb.putc(*g->arena, '*');
                     k = k + 1;
                 };
-                return text::tb_view(rb);
+                return rb.view();
             };
         };
         aerr(g, span_node, "malformed fn_result type in AetherC");
@@ -686,25 +686,25 @@ libAether::v0::str::StrView ctype_of(Generator* g, libAether::v0::str::StrView t
         while pi < tt.call_params.len {
             libAether::v0::str::StrView pt = tt.call_params.items[pi];
             if pt.length > 0 {
-                if nargs > 0 { text::tb_str(*g->arena, ab, ", "); };
-                text::tb_view_add(*g->arena, ab, ctype_of(g, pt, scope, span_node));
+                if nargs > 0 { ab.str(*g->arena, ", "); };
+                ab.view_add(*g->arena, ctype_of(g, pt, scope, span_node));
                 if type_is_ref(g, pt) { refflags = refflags + refbit; };
                 nargs = nargs + 1;
                 refbit = refbit * 2;
             };
             pi = pi + 1;
         };
-        libAether::v0::str::StrView args_c = text::tb_view(ab);
+        libAether::v0::str::StrView args_c = ab.view();
         if nargs == 0 { args_c = sv("void"); };
         libAether::v0::str::StrView rb = generic_or_base_c(g, base, gen_args, has_generic, scope, span_node);
         text::TextBuf retb = new_tb();
-        if is_const { text::tb_str(*g->arena, retb, "const "); };
-        text::tb_view_add(*g->arena, retb, rb);
-        for (u32 si = 0; si < stars_before; si = si + 1) { text::tb_putc(*g->arena, retb, '*'); };
-        libAether::v0::str::StrView ret_c = text::tb_view(retb);
+        if is_const { retb.str(*g->arena, "const "); };
+        retb.view_add(*g->arena, rb);
+        for (u32 si = 0; si < stars_before; si = si + 1) { retb.putc(*g->arena, '*'); };
+        libAether::v0::str::StrView ret_c = retb.view();
         libAether::v0::str::StrView fn_typedef = fnptr_typedef(g, ret_c, args_c, refflags);
-        text::tb_view_add(*g->arena, b, fn_typedef);
-        text::tb_putc(*g->arena, b, '*');
+        b.view_add(*g->arena, fn_typedef);
+        b.putc(*g->arena, '*');
     } else {
         libAether::v0::str::StrView base_c = emptyv();
         let str_alias = eqc(base, "str") && !has_generic;
@@ -715,24 +715,24 @@ libAether::v0::str::StrView ctype_of(Generator* g, libAether::v0::str::StrView t
             base_c = generic_or_base_c(g, base, gen_args, has_generic, scope, span_node);
         };
         text::TextBuf eb = new_tb();
-        if is_const { text::tb_str(*g->arena, eb, "const "); };
-        text::tb_view_add(*g->arena, eb, base_c);
+        if is_const { eb.str(*g->arena, "const "); };
+        eb.view_add(*g->arena, base_c);
         u32 stars = tt.ptr_count + tt.ref_count;
         u32 k = 0;
         while k < stars {
-            text::tb_putc(*g->arena, eb, '*');
+            eb.putc(*g->arena, '*');
             k = k + 1;
         };
-        libAether::v0::str::StrView cur_c = text::tb_view(eb);
+        libAether::v0::str::StrView cur_c = eb.view();
         u32 asfx = u32(tt.array_suffix_count);
         u32 ai = 0;
         while ai < asfx {
             cur_c = arr_typedef(g, cur_c);
             ai = ai + 1;
         };
-        text::tb_view_add(*g->arena, b, cur_c);
+        b.view_add(*g->arena, cur_c);
     };
-    return text::tb_view(b);
+    return b.view();
 };
 
 // ---------------------------------------------------------------- threads
@@ -742,9 +742,9 @@ libAether::v0::str::StrView thread_norm_sig(Generator* g, libAether::v0::str::St
     for (usize i = 0; i < raw.length; i = i + 1) {
         u8 c = u8(raw.data[i]);
         if c == 32 || c == 9 || c == 10 || c == 13 { continue; };
-        text::tb_putc(*g->arena, b, c);
+        b.putc(*g->arena, c);
     };
-    return text::tb_view(b);
+    return b.view();
 };
 
 // Splits a normalized function signature R(A, B) into out[0]=R and
@@ -786,12 +786,12 @@ u32 thread_sig_ensure(Generator* g, libAether::v0::str::StrView sig, libAether::
     for (u32 pi = 1; pi < cnt; pi = pi + 1) { ctype_of(g, parts[pi], scope, span); };
     ctype_of(g, ns, scope, span);
     text::TextBuf cb = new_tb();
-    text::tb_str(*g->arena, cb, "__catpp_thr_ctx_");
-    text::tb_u32(*g->arena, cb, u32(g->thread_sig_len));
+    cb.str(*g->arena, "__catpp_thr_ctx_");
+    cb.add_u32(*g->arena, u32(g->thread_sig_len));
     text::TextBuf trb = new_tb();
-    text::tb_str(*g->arena, trb, "__catpp_thr_tramp_");
-    text::tb_u32(*g->arena, trb, u32(g->thread_sig_len));
-    ThreadSig rec = ThreadSig { .sig = ns, .scope = scope, .ctx_cname = text::tb_view(cb), .tramp_cname = text::tb_view(trb) };
+    trb.str(*g->arena, "__catpp_thr_tramp_");
+    trb.add_u32(*g->arena, u32(g->thread_sig_len));
+    ThreadSig rec = ThreadSig { .sig = ns, .scope = scope, .ctx_cname = cb.view(), .tramp_cname = trb.view() };
     if !g->push_thread_sig(*g->arena, rec) { return 0; };
     g->uses_threads = true;
     return u32(g->thread_sig_len);
@@ -830,7 +830,7 @@ libAether::v0::str::StrView thread_create_ret_text(Generator* g, ast::AstNode* c
     u32 nt = 0;
     u32 ch = callee->next_sibling;
     while ch != 0 {
-        ast::AstNode* a = ast::ast_get(*g->unit, ch);
+        ast::AstNode* a = g->unit->get(ch);
         if a == null { break; };
         if a->kind != ast::NodeKind::TypeArg { break; };
         if nt < 16 { ta[nt] = trimv(a->text); nt = nt + 1; };
@@ -838,16 +838,16 @@ libAether::v0::str::StrView thread_create_ret_text(Generator* g, ast::AstNode* c
     };
     if nt == 0 { return emptyv(); };
     text::TextBuf b = new_tb();
-    text::tb_str(*g->arena, b, "libAether::async::Thread<");
-    text::tb_view_add(*g->arena, b, ta[0]);
-    text::tb_putc(*g->arena, b, '(');
+    b.str(*g->arena, "libAether::async::Thread<");
+    b.view_add(*g->arena, ta[0]);
+    b.putc(*g->arena, '(');
     for (u32 i = 1; i < nt; i = i + 1) {
-        if i > 1 { text::tb_putc(*g->arena, b, ','); };
-        text::tb_view_add(*g->arena, b, ta[i]);
+        if i > 1 { b.putc(*g->arena, ','); };
+        b.view_add(*g->arena, ta[i]);
     };
-    text::tb_putc(*g->arena, b, ')');
-    text::tb_putc(*g->arena, b, '>');
-    return text::tb_view(b);
+    b.putc(*g->arena, ')');
+    b.putc(*g->arena, '>');
+    return b.view();
 };
 
 libAether::v0::str::StrView thread_wait_ret_c(Generator* g, u32 ss, u32 span, bool* is_void) {
@@ -885,7 +885,7 @@ void emit_thread_defs(Generator* g) {
             oc(g, "  ");
             ov(g, ctype_of(g, parts[ai + 1], ts.scope, 0));
             oc(g, " a");
-            text::tb_u32(*g->arena, g->out, ai);
+            g->out.add_u32(*g->arena, ai);
             oc(g, ";\n");
         };
         oc(g, "} ");
@@ -903,7 +903,7 @@ void emit_thread_defs(Generator* g) {
             for (u32 ai = 0; ai < narr; ai = ai + 1) {
                 if ai > 0 { oc(g, ", "); };
                 oc(g, "c->a");
-                text::tb_u32(*g->arena, g->out, ai);
+                g->out.add_u32(*g->arena, ai);
             };
             oc(g, ");\n  return NULL;\n};\n");
         } else {
@@ -913,7 +913,7 @@ void emit_thread_defs(Generator* g) {
             for (u32 ai = 0; ai < narr; ai = ai + 1) {
                 if ai > 0 { oc(g, ", "); };
                 oc(g, "c->a");
-                text::tb_u32(*g->arena, g->out, ai);
+                g->out.add_u32(*g->arena, ai);
             };
             oc(g, ");\n  ");
             ov(g, ret_c);
@@ -1099,9 +1099,9 @@ bool lambda_sv_has(libAether::v0::str::StrView s, u8 ch) {
 
 libAether::v0::str::StrView lambda_join_star(Generator* g, libAether::v0::str::StrView a) {
     text::TextBuf b = new_tb();
-    text::tb_view_add(*g->arena, b, trimv(a));
-    text::tb_putc(*g->arena, b, '*');
-    return text::tb_view(b);
+    b.view_add(*g->arena, trimv(a));
+    b.putc(*g->arena, '*');
+    return b.view();
 };
 
 libAether::v0::str::StrView lambda_strip_star(libAether::v0::str::StrView a) {
@@ -1112,10 +1112,10 @@ libAether::v0::str::StrView lambda_strip_star(libAether::v0::str::StrView a) {
 
 libAether::v0::str::StrView lambda_concat(Generator* g, c8* prefix, libAether::v0::str::StrView mid, c8* suffix) {
     text::TextBuf b = new_tb();
-    text::tb_str(*g->arena, b, prefix);
-    text::tb_view_add(*g->arena, b, mid);
-    text::tb_str(*g->arena, b, suffix);
-    return text::tb_view(b);
+    b.str(*g->arena, prefix);
+    b.view_add(*g->arena, mid);
+    b.str(*g->arena, suffix);
+    return b.view();
 };
 
 LambdaInfo* lambda_find(Generator* g, u32 node) {
@@ -1184,7 +1184,7 @@ bool lambda_cap_type(Generator* g, Env* e, ast::AstNode* cap, libAether::v0::str
 };
 
 libAether::v0::str::StrView lambda_find_return(Generator* g, Env* le, u32 id, bool& found) {
-    ast::AstNode* n = ast::ast_get(*g->unit, id);
+    ast::AstNode* n = g->unit->get(id);
     if n == null { return emptyv(); };
     if n->kind == ast::NodeKind::Lambda || n->kind == ast::NodeKind::Function { return emptyv(); };
     if n->kind == ast::NodeKind::Return && n->first_child != 0 {
@@ -1193,7 +1193,7 @@ libAether::v0::str::StrView lambda_find_return(Generator* g, Env* le, u32 id, bo
     };
     u32 ch = n->first_child;
     while ch != 0 {
-        ast::AstNode* c = ast::ast_get(*g->unit, ch);
+        ast::AstNode* c = g->unit->get(ch);
         if c == null { break; };
         libAether::v0::str::StrView r = lambda_find_return(g, le, ch, found);
         if found { return r; };
@@ -1207,46 +1207,46 @@ void lambda_add_cap(Generator* g, LambdaCap cap) {
 };
 
 void lambda_aerr(Generator* g, u32 node, c8* msg) {
-    diag::diag_error(*g->diags, *g->arena, 3004, ae_span(g, node), sv(msg), emptyv());
+    g->diags->error(*g->arena, 3004, ae_span(g, node), sv(msg), emptyv());
     g->errors = g->errors + 1;
 };
 
 LambdaInfo* lambda_info(Generator* g, Env* e, u32 node) {
     LambdaInfo* existing = lambda_find(g, node);
     if existing != null { return existing; };
-    ast::AstNode* ln = ast::ast_get(*g->unit, node);
+    ast::AstNode* ln = g->unit->get(node);
     if ln == null { return null; };
     if !g->reserve_lambdas(*g->arena, g->lambda_len + 1) { return null; };
     usize idx = g->lambda_len;
     g->lambda_len = g->lambda_len + 1;
     libAether::v0::str::StrView cname = emptyv();
     text::TextBuf cb = new_tb();
-    text::tb_str(*g->arena, cb, "__catpp_closure_");
-    text::tb_u32(*g->arena, cb, node);
-    libAether::v0::str::StrView closure_c = text::tb_view(cb);
+    cb.str(*g->arena, "__catpp_closure_");
+    cb.add_u32(*g->arena, node);
+    libAether::v0::str::StrView closure_c = cb.view();
 
     // Parameter list C text.
     text::TextBuf ab = new_tb();
     u32 nparams = 0;
     u32 ch = ln->first_child;
     while ch != 0 {
-        ast::AstNode* c = ast::ast_get(*g->unit, ch);
+        ast::AstNode* c = g->unit->get(ch);
         if c == null { break; };
         if c->kind == ast::NodeKind::Param && !is_param_ellipsis(c->text2) {
-            if nparams > 0 { text::tb_str(*g->arena, ab, ", "); };
-            text::tb_view_add(*g->arena, ab, ctype_of(g, c->text2, e->scope, ch));
+            if nparams > 0 { ab.str(*g->arena, ", "); };
+            ab.view_add(*g->arena, ctype_of(g, c->text2, e->scope, ch));
             nparams = nparams + 1;
         };
         ch = c->next_sibling;
     };
-    libAether::v0::str::StrView args_c = text::tb_view(ab);
+    libAether::v0::str::StrView args_c = ab.view();
     if nparams == 0 { args_c = sv("void"); };
 
     bool has_caps = false;
     u32 ccount = 0;
     ch = ln->first_child;
     while ch != 0 {
-        ast::AstNode* c = ast::ast_get(*g->unit, ch);
+        ast::AstNode* c = g->unit->get(ch);
         if c == null { break; };
         if c->kind != ast::NodeKind::Capture { break; };
         has_caps = true;
@@ -1261,7 +1261,7 @@ LambdaInfo* lambda_info(Generator* g, Env* e, u32 node) {
     usize cap_start = g->lcap_len;
     ch = ln->first_child;
     while ch != 0 {
-        ast::AstNode* c = ast::ast_get(*g->unit, ch);
+        ast::AstNode* c = g->unit->get(ch);
         if c == null { break; };
         if c->kind != ast::NodeKind::Capture { break; };
         libAether::v0::str::StrView fc = emptyv();
@@ -1287,7 +1287,7 @@ LambdaInfo* lambda_info(Generator* g, Env* e, u32 node) {
     };
     ch = ln->first_child;
     while ch != 0 {
-        ast::AstNode* c = ast::ast_get(*g->unit, ch);
+        ast::AstNode* c = g->unit->get(ch);
         if c == null { break; };
         if c->kind == ast::NodeKind::Param && c->text.length > 0 && !is_param_ellipsis(c->text2) {
             libAether::v0::str::StrView pct = ctype_of(g, c->text2, e->scope, ch);
@@ -1307,7 +1307,7 @@ LambdaInfo* lambda_info(Generator* g, Env* e, u32 node) {
     u32 body = 0;
     ch = ln->first_child;
     while ch != 0 {
-        ast::AstNode* c = ast::ast_get(*g->unit, ch);
+        ast::AstNode* c = g->unit->get(ch);
         if c == null { break; };
         if c->kind == ast::NodeKind::Block { body = ch; };
         ch = c->next_sibling;
@@ -1323,46 +1323,46 @@ LambdaInfo* lambda_info(Generator* g, Env* e, u32 node) {
     libAether::v0::str::StrView struct_def = emptyv();
     if has_caps {
         text::TextBuf sb = new_tb();
-        text::tb_str(*g->arena, sb, "typedef struct ");
-        text::tb_view_add(*g->arena, sb, closure_c);
-        text::tb_str(*g->arena, sb, " {\n  ");
-        text::tb_view_add(*g->arena, sb, ret_c);
-        text::tb_str(*g->arena, sb, " (*fn)(struct ");
-        text::tb_view_add(*g->arena, sb, closure_c);
-        text::tb_str(*g->arena, sb, "*");
+        sb.str(*g->arena, "typedef struct ");
+        sb.view_add(*g->arena, closure_c);
+        sb.str(*g->arena, " {\n  ");
+        sb.view_add(*g->arena, ret_c);
+        sb.str(*g->arena, " (*fn)(struct ");
+        sb.view_add(*g->arena, closure_c);
+        sb.str(*g->arena, "*");
         if !eqc(trimv(args_c), "void") {
-            text::tb_str(*g->arena, sb, ", ");
-            text::tb_view_add(*g->arena, sb, args_c);
+            sb.str(*g->arena, ", ");
+            sb.view_add(*g->arena, args_c);
         };
-        text::tb_str(*g->arena, sb, ");\n");
+        sb.str(*g->arena, ");\n");
         for (usize ci = cap_start; ci < g->lcap_len; ci = ci + 1) {
-            text::tb_str(*g->arena, sb, "  ");
-            text::tb_view_add(*g->arena, sb, g->lcaps[ci].field_ctype);
-            text::tb_str(*g->arena, sb, " c_");
-            text::tb_view_add(*g->arena, sb, g->lcaps[ci].name);
-            text::tb_str(*g->arena, sb, ";\n");
+            sb.str(*g->arena, "  ");
+            sb.view_add(*g->arena, g->lcaps[ci].field_ctype);
+            sb.str(*g->arena, " c_");
+            sb.view_add(*g->arena, g->lcaps[ci].name);
+            sb.str(*g->arena, ";\n");
         };
-        text::tb_str(*g->arena, sb, "} ");
-        text::tb_view_add(*g->arena, sb, closure_c);
-        text::tb_str(*g->arena, sb, ";\n");
-        struct_def = text::tb_view(sb);
+        sb.str(*g->arena, "} ");
+        sb.view_add(*g->arena, closure_c);
+        sb.str(*g->arena, ";\n");
+        struct_def = sb.view();
     };
 
     text::TextBuf lb = new_tb();
-    text::tb_str(*g->arena, lb, "lambda_");
-    text::tb_u32(*g->arena, lb, node);
-    libAether::v0::str::StrView synth = text::tb_view(lb);
+    lb.str(*g->arena, "lambda_");
+    lb.add_u32(*g->arena, node);
+    libAether::v0::str::StrView synth = lb.view();
     text::TextBuf cb2 = new_tb();
-    text::tb_str(*g->arena, cb2, "_Z");
+    cb2.str(*g->arena, "_Z");
     libAether::v0::str::StrView lpath = qual_join(g, e->scope, synth);
     ink_add_nested(g, cb2, lpath, emptyv(), e->scope);
     if has_caps {
-        text::tb_putc(*g->arena, cb2, 'P');
+        cb2.putc(*g->arena, 'P');
         ink_add_len_name(g, cb2, closure_c);
     };
-    if has_caps { text::tb_view_add(*g->arena, cb2, ink_params(g, node, e->scope, false)); }
-    else { text::tb_view_add(*g->arena, cb2, ink_params(g, node, e->scope, true)); };
-    cname = text::tb_view(cb2);
+    if has_caps { cb2.view_add(*g->arena, ink_params(g, node, e->scope, false)); }
+    else { cb2.view_add(*g->arena, ink_params(g, node, e->scope, true)); };
+    cname = cb2.view();
     g->lambdas[idx] = LambdaInfo {
         .node = node,
         .cname = cname,
@@ -1478,7 +1478,7 @@ void emit_lambda_defs(Generator* g) {
     usize i = 0;
     while i < g->lambda_len {
         LambdaInfo* li = &g->lambdas[i];
-        ast::AstNode* ln = ast::ast_get(*g->unit, li->node);
+        ast::AstNode* ln = g->unit->get(li->node);
         if ln != null {
             Env e;
             env_init(g, &e, li->scope, li->cur_struct);
@@ -1501,7 +1501,7 @@ void emit_lambda_defs(Generator* g) {
             u32 nparams = 0;
             u32 ch = ln->first_child;
             while ch != 0 {
-                ast::AstNode* c = ast::ast_get(*g->unit, ch);
+                ast::AstNode* c = g->unit->get(ch);
                 if c == null { break; };
                 if c->kind == ast::NodeKind::Param && !is_param_ellipsis(c->text2) && c->text.length > 0 {
                     libAether::v0::str::StrView pct = ctype_of(g, c->text2, li->scope, ch);
@@ -1533,7 +1533,7 @@ void emit_lambda_defs(Generator* g) {
             let first = true;
             ch = ln->first_child;
             while ch != 0 {
-                ast::AstNode* c = ast::ast_get(*g->unit, ch);
+                ast::AstNode* c = g->unit->get(ch);
                 if c == null { break; };
                 if c->kind == ast::NodeKind::Param && !is_param_ellipsis(c->text2) && c->text.length > 0 {
                     if !first { oc(g, ", "); };
@@ -1556,7 +1556,7 @@ void emit_lambda_defs(Generator* g) {
             u32 body = 0;
             ch = ln->first_child;
             while ch != 0 {
-                ast::AstNode* c = ast::ast_get(*g->unit, ch);
+                ast::AstNode* c = g->unit->get(ch);
                 if c == null { break; };
                 if c->kind == ast::NodeKind::Block { body = ch; };
                 ch = c->next_sibling;
@@ -1585,7 +1585,7 @@ bool text_is_var(Generator* g, libAether::v0::str::StrView t, libAether::v0::str
 // True when expression `id` is a Var value. Uses syntax and declared local
 // types only, so generic calls are never instantiated from this check.
 bool expr_is_var(Generator* g, Env* e, u32 id) {
-    ast::AstNode* n = ast::ast_get(*g->unit, id);
+    ast::AstNode* n = g->unit->get(id);
     if n == null { return false; };
     if n->kind == ast::NodeKind::Unary && eqc(n->text, "?") { return expr_is_var(g, e, n->first_child); };
     if n->kind == ast::NodeKind::Ident {
@@ -1608,7 +1608,7 @@ bool expr_is_var(Generator* g, Env* e, u32 id) {
         return expr_is_var(g, e, n->first_child);
     };
     if n->kind == ast::NodeKind::Call {
-        ast::AstNode* callee = ast::ast_get(*g->unit, n->first_child);
+        ast::AstNode* callee = g->unit->get(n->first_child);
         if callee == null { return false; };
         if callee->kind == ast::NodeKind::Path {
             libAether::v0::str::StrView nm = callee->text;
@@ -1625,7 +1625,7 @@ bool expr_is_var(Generator* g, Env* e, u32 id) {
         if callee->kind == ast::NodeKind::Ident && eqc(callee->text, "copy") {
             u32 a0 = callee->next_sibling;
             while a0 != 0 {
-                ast::AstNode* an = ast::ast_get(*g->unit, a0);
+                ast::AstNode* an = g->unit->get(a0);
                 if an != null && an->kind != ast::NodeKind::TypeArg { return expr_is_var(g, e, a0); };
                 if an == null { break; };
                 a0 = an->next_sibling;
@@ -1714,14 +1714,14 @@ libAether::v0::str::StrView var_tname_from_ctype(Generator* g, libAether::v0::st
 
 // Emits an expression that makes a box handle from a non-Var value.
 void emit_var_box_from_expr(Generator* g, Env* e, u32 id) {
-    ast::AstNode* n = ast::ast_get(*g->unit, id);
+    ast::AstNode* n = g->unit->get(id);
     libAether::v0::str::StrView ct = emptyv();
     if n != null { ct = infer_ctype(g, e, id); };
     libAether::v0::str::StrView mt = trimv(ct);
     if n != null {
         let untyped = n->kind == ast::NodeKind::IntLit && n->text2.length == 0;
         if n->kind == ast::NodeKind::Unary && eqc(trimv(n->text), "-") {
-            ast::AstNode* ch = ast::ast_get(*g->unit, n->first_child);
+            ast::AstNode* ch = g->unit->get(n->first_child);
             if ch != null && ch->kind == ast::NodeKind::IntLit && ch->text2.length == 0 { untyped = true; };
         };
         if untyped { mt = sv("int64_t"); };
@@ -1901,9 +1901,9 @@ u32 struct_init_base_sym(Generator* g, Env* e, libAether::v0::str::StrView text)
     if has_generic && endg < t.length && endg > angle {
         gen_args = libAether::v0::str::slice(t, angle + 1, endg);
         text::TextBuf tb = new_tb();
-        text::tb_view_add(*g->arena, tb, libAether::v0::str::slice(t, 0, angle));
-        text::tb_view_add(*g->arena, tb, libAether::v0::str::slice(t, endg + 1, t.length));
-        t = trimv(text::tb_view(tb));
+        tb.view_add(*g->arena, libAether::v0::str::slice(t, 0, angle));
+        tb.view_add(*g->arena, libAether::v0::str::slice(t, endg + 1, t.length));
+        t = trimv(tb.view());
     };
     // Maybe `Type::Variant`
     i32 last = last_sep(t);
@@ -1955,8 +1955,13 @@ u32 free_call_fn_sym(Generator* g, Env* e, ast::AstNode* callee) {
 
 // Type symbol of an expression value (struct/enum/enum struct), 0 if unknown.
 u32 expr_value_type_sym(Generator* g, Env* e, u32 id) {
-    ast::AstNode* n = ast::ast_get(*g->unit, id);
+    ast::AstNode* n = g->unit->get(id);
     if n == null { return 0; };
+    if n->kind == ast::NodeKind::Unary {
+        if eqc(trimv(n->text), "*") || eqc(trimv(n->text), "&") {
+            return expr_value_type_sym(g, e, n->first_child);
+        };
+    };
     if n->kind == ast::NodeKind::Ident {
         i32 li = find_local(e, n->text);
         if li >= 0 { return e->locals[usize(li)].type_sym; };
@@ -2006,7 +2011,7 @@ u32 expr_value_type_sym(Generator* g, Env* e, u32 id) {
         return 0;
     };
     if n->kind == ast::NodeKind::Call {
-        ast::AstNode* callee = ast::ast_get(*g->unit, n->first_child);
+        ast::AstNode* callee = g->unit->get(n->first_child);
         if callee == null { return 0; };
         if callee->kind == ast::NodeKind::Ident || callee->kind == ast::NodeKind::Path {
             u32 fi = free_call_fn_sym(g, e, callee);
@@ -2022,7 +2027,7 @@ u32 expr_value_type_sym(Generator* g, Env* e, u32 id) {
                     usize nt = 0;
                     u32 tc = callee->next_sibling;
                     while tc != 0 {
-                        ast::AstNode* tan = ast::ast_get(*g->unit, tc);
+                        ast::AstNode* tan = g->unit->get(tc);
                         if tan == null || tan->kind != ast::NodeKind::TypeArg { break; };
                         if nt < 64 { gtargs[nt] = tan->text; };
                         nt = nt + 1;
@@ -2031,10 +2036,10 @@ u32 expr_value_type_sym(Generator* g, Env* e, u32 id) {
                     if nt == 0 { return 0; };
                     text::TextBuf gb = new_tb();
                     for (usize gi = 0; gi < nt; gi = gi + 1) {
-                        if gi > 0 { text::tb_str(*g->arena, gb, ", "); };
-                        text::tb_view_add(*g->arena, gb, gtargs[gi]);
+                        if gi > 0 { gb.str(*g->arena, ", "); };
+                        gb.view_add(*g->arena, gtargs[gi]);
                     };
-                    u32 gi_inst = instantiate_generic_fn(g, fi, 0, text::tb_view(gb), id, e->scope);
+                    u32 gi_inst = instantiate_generic_fn(g, fi, 0, gb.view(), id, e->scope);
                     if gi_inst != 0 { return type_sym_of_text(g, sym_at(g, gi_inst)->ty, fs->scope); };
                     return 0;
                 };
@@ -2069,7 +2074,7 @@ u32 expr_value_type_sym(Generator* g, Env* e, u32 id) {
                     libAether::v0::str::StrView targ = emptyv();
                     u32 tc = callee->next_sibling;
                     while tc != 0 {
-                        ast::AstNode* tan = ast::ast_get(*g->unit, tc);
+                        ast::AstNode* tan = g->unit->get(tc);
                         if tan == null { break; };
                         if tan->kind == ast::NodeKind::TypeArg { targ = tan->text; break; };
                         tc = tan->next_sibling;
@@ -2111,7 +2116,7 @@ u32 expr_value_type_sym(Generator* g, Env* e, u32 id) {
         return 0;
     };
     if n->kind == ast::NodeKind::Cast {
-        ast::AstNode* ty = ast::ast_get(*g->unit, n->first_child);
+        ast::AstNode* ty = g->unit->get(n->first_child);
         if ty == null { return 0; };
         return type_sym_of_text(g, ty->text, e->scope);
     };
@@ -2142,7 +2147,7 @@ libAether::v0::str::StrView fnptr_ret_type_text(Generator* g, libAether::v0::str
 };
 
 libAether::v0::str::StrView infer_ctype(Generator* g, Env* e, u32 id) {
-    ast::AstNode* n = ast::ast_get(*g->unit, id);
+    ast::AstNode* n = g->unit->get(id);
     if n == null { return sv("int"); };
     if n->kind == ast::NodeKind::IntLit {
         if n->text2.length > 0 {
@@ -2160,7 +2165,7 @@ libAether::v0::str::StrView infer_ctype(Generator* g, Env* e, u32 id) {
     if n->kind == ast::NodeKind::BoolLit { return sv("bool"); };
     if n->kind == ast::NodeKind::NullLit { return sv("void*"); };
     if n->kind == ast::NodeKind::Cast {
-        ast::AstNode* ty = ast::ast_get(*g->unit, n->first_child);
+        ast::AstNode* ty = g->unit->get(n->first_child);
         if ty != null { return ctype_of(g, ty->text, e->scope, id); };
         return sv("int");
     };
@@ -2186,7 +2191,7 @@ libAether::v0::str::StrView infer_ctype(Generator* g, Env* e, u32 id) {
         return lambda_value_ctype(g, li);
     };
     if n->kind == ast::NodeKind::Call {
-        ast::AstNode* callee = ast::ast_get(*g->unit, n->first_child);
+        ast::AstNode* callee = g->unit->get(n->first_child);
         if callee != null && callee->kind == ast::NodeKind::Ident {
             i32 li0 = find_local(e, callee->text);
             if li0 >= 0 {
@@ -2219,7 +2224,7 @@ libAether::v0::str::StrView infer_ctype(Generator* g, Env* e, u32 id) {
                 if eqc(lseg, "copy") {
                     u32 ac = callee->next_sibling;
                     while ac != 0 {
-                        ast::AstNode* an = ast::ast_get(*g->unit, ac);
+                        ast::AstNode* an = g->unit->get(ac);
                         if an == null { break; };
                         if an->kind != ast::NodeKind::TypeArg {
                             if expr_is_var(g, e, ac) {
@@ -2249,7 +2254,7 @@ libAether::v0::str::StrView infer_ctype(Generator* g, Env* e, u32 id) {
                         usize nt = 0;
                         u32 tc = callee->next_sibling;
                         while tc != 0 {
-                            ast::AstNode* tan = ast::ast_get(*g->unit, tc);
+                            ast::AstNode* tan = g->unit->get(tc);
                             if tan == null || tan->kind != ast::NodeKind::TypeArg { break; };
                             if nt < 64 { gtargs[nt] = tan->text; };
                             nt = nt + 1;
@@ -2258,10 +2263,10 @@ libAether::v0::str::StrView infer_ctype(Generator* g, Env* e, u32 id) {
                         if nt > 0 {
                             text::TextBuf gb = new_tb();
                             for (usize gi = 0; gi < nt; gi = gi + 1) {
-                                if gi > 0 { text::tb_str(*g->arena, gb, ", "); };
-                                text::tb_view_add(*g->arena, gb, gtargs[gi]);
+                                if gi > 0 { gb.str(*g->arena, ", "); };
+                                gb.view_add(*g->arena, gtargs[gi]);
                             };
-                            u32 gi_inst = instantiate_generic_fn(g, fi, 0, text::tb_view(gb), id, e->scope);
+                            u32 gi_inst = instantiate_generic_fn(g, fi, 0, gb.view(), id, e->scope);
                             if gi_inst != 0 { return ctype_of(g, sym_at(g, gi_inst)->ty, fs->scope, id); };
                             libAether::v0::str::StrView rty = subst_generic_text(g, fs->ty, gnames, gisvals, gisarr, np, gtargs, nt);
                             return ctype_of(g, rty, fs->scope, id);
@@ -2280,7 +2285,7 @@ libAether::v0::str::StrView infer_ctype(Generator* g, Env* e, u32 id) {
                 libAether::v0::str::StrView targ = emptyv();
                 u32 tc = callee->next_sibling;
                 while tc != 0 {
-                    ast::AstNode* tan = ast::ast_get(*g->unit, tc);
+                    ast::AstNode* tan = g->unit->get(tc);
                     if tan == null { break; };
                     if tan->kind == ast::NodeKind::TypeArg && tan->text.length > 0 { targ = trimv(tan->text); break; };
                     tc = tan->next_sibling;
@@ -2366,14 +2371,14 @@ libAether::v0::str::StrView infer_ctype(Generator* g, Env* e, u32 id) {
     };
     if n->kind == ast::NodeKind::Unary {
         if eqc(n->text, "!") { return sv("bool"); };
-        ast::AstNode* op0 = ast::ast_get(*g->unit, n->first_child);
+        ast::AstNode* op0 = g->unit->get(n->first_child);
         if op0 == null { return sv("int"); };
         libAether::v0::str::StrView it = trimv(infer_ctype(g, e, n->first_child));
         if eqc(n->text, "&") {
             text::TextBuf b = new_tb();
-            text::tb_view_add(*g->arena, b, it);
-            text::tb_putc(*g->arena, b, '*');
-            return text::tb_view(b);
+            b.view_add(*g->arena, it);
+            b.putc(*g->arena, '*');
+            return b.view();
         };
         if eqc(n->text, "*") {
             if it.length > 0 && u8(it.data[it.length - 1]) == 42 { it.length = it.length - 1; };
@@ -2389,7 +2394,7 @@ libAether::v0::str::StrView infer_ctype(Generator* g, Env* e, u32 id) {
             if is_cmp { return sv("bool"); };
         };
         if n->first_child != 0 {
-            ast::AstNode* left = ast::ast_get(*g->unit, n->first_child);
+            ast::AstNode* left = g->unit->get(n->first_child);
             if left != null {
                 u32 r = left->next_sibling;
                 if r != 0 {
@@ -2429,17 +2434,17 @@ libAether::v0::str::StrView infer_ctype(Generator* g, Env* e, u32 id) {
         u32 ch = n->first_child;
         u32 k = 0;
         while ch != 0 {
-            ast::AstNode* c = ast::ast_get(*g->unit, ch);
+            ast::AstNode* c = g->unit->get(ch);
             if c == null { break; };
-            if k > 0 { text::tb_str(*g->arena, fb, " "); };
-            text::tb_view_add(*g->arena, fb, infer_ctype(g, e, ch));
-            text::tb_str(*g->arena, fb, " f");
-            text::tb_u32(*g->arena, fb, k);
-            text::tb_str(*g->arena, fb, ";");
+            if k > 0 { fb.str(*g->arena, " "); };
+            fb.view_add(*g->arena, infer_ctype(g, e, ch));
+            fb.str(*g->arena, " f");
+            fb.add_u32(*g->arena, k);
+            fb.str(*g->arena, ";");
             k = k + 1;
             ch = c->next_sibling;
         };
-        return tup_typedef(g, text::tb_view(fb));
+        return tup_typedef(g, fb.view());
     };
     aerr(g, id, "cannot infer the type of `let` initializer");
     return sv("int");
@@ -2449,7 +2454,7 @@ libAether::v0::str::StrView infer_ctype(Generator* g, Env* e, u32 id) {
 
 // Enum-struct type symbol of an operand expression, or 0.
 u32 es_operand_sym(Generator* g, Env* e, u32 id) {
-    ast::AstNode* n = ast::ast_get(*g->unit, id);
+    ast::AstNode* n = g->unit->get(id);
     if n == null { return 0; };
     if n->kind == ast::NodeKind::Path {
         libAether::v0::str::StrView t = trimv(n->text);
@@ -2462,7 +2467,7 @@ u32 es_operand_sym(Generator* g, Env* e, u32 id) {
         return 0;
     };
     if n->kind == ast::NodeKind::Call {
-        ast::AstNode* callee = ast::ast_get(*g->unit, n->first_child);
+        ast::AstNode* callee = g->unit->get(n->first_child);
         if callee != null && callee->kind == ast::NodeKind::Path {
             libAether::v0::str::StrView t = trimv(callee->text);
             i32 sep = last_sep(t);
@@ -2493,24 +2498,24 @@ u32 es_operand_sym(Generator* g, Env* e, u32 id) {
 };
 
 void emit_string_literal(Generator* g, libAether::v0::str::StrView decoded) {
-    text::tb_putc(*g->arena, g->out, '"');
+    g->out.putc(*g->arena, '"');
     for (usize i = 0; i < decoded.length; i = i + 1) {
         u8 c = u8(decoded.data[i]);
-        if c == 34 { text::tb_str(*g->arena, g->out, "\\\""); }
-        else if c == 92 { text::tb_str(*g->arena, g->out, "\\\\"); }
-        else if c == 10 { text::tb_str(*g->arena, g->out, "\\n"); }
-        else if c == 13 { text::tb_str(*g->arena, g->out, "\\r"); }
-        else if c == 9 { text::tb_str(*g->arena, g->out, "\\t"); }
-        else if c >= 32 && c < 127 { text::tb_putc(*g->arena, g->out, c8(c)); }
+        if c == 34 { g->out.str(*g->arena, "\\\""); }
+        else if c == 92 { g->out.str(*g->arena, "\\\\"); }
+        else if c == 10 { g->out.str(*g->arena, "\\n"); }
+        else if c == 13 { g->out.str(*g->arena, "\\r"); }
+        else if c == 9 { g->out.str(*g->arena, "\\t"); }
+        else if c >= 32 && c < 127 { g->out.putc(*g->arena, c8(c)); }
         else {
             // 3-digit octal escape keeps the string one token.
-            text::tb_putc(*g->arena, g->out, '\\');
-            text::tb_putc(*g->arena, g->out, c8(48 + (c / 64)));
-            text::tb_putc(*g->arena, g->out, c8(48 + ((c / 8) % 8)));
-            text::tb_putc(*g->arena, g->out, c8(48 + (c % 8)));
+            g->out.putc(*g->arena, '\\');
+            g->out.putc(*g->arena, c8(48 + (c / 64)));
+            g->out.putc(*g->arena, c8(48 + ((c / 8) % 8)));
+            g->out.putc(*g->arena, c8(48 + (c % 8)));
         };
     };
-    text::tb_putc(*g->arena, g->out, '"');
+    g->out.putc(*g->arena, '"');
 };
 
 // True when the expression evaluates to a reference (a lowered pointer that
@@ -2635,7 +2640,7 @@ void emit_path_expr(Generator* g, Env* e, ast::AstNode* n) {
 };
 
 void emit_receiver(Generator* g, Env* e, u32 base_id, bool arrow) {
-    ast::AstNode* b = ast::ast_get(*g->unit, base_id);
+    ast::AstNode* b = g->unit->get(base_id);
     if b == null { oc(g, "NULL"); return; };
     if b->kind == ast::NodeKind::This { oc(g, "self"); return; };
     if b->kind == ast::NodeKind::Ident {
@@ -2665,7 +2670,7 @@ void emit_receiver(Generator* g, Env* e, u32 base_id, bool arrow) {
         return;
     };
     // Pointer-typed expression receivers: emit as is, otherwise take address.
-    ast::AstNode* n = ast::ast_get(*g->unit, base_id);
+    ast::AstNode* n = g->unit->get(base_id);
     let is_ptr = false;
     if n != null {
         if n->kind == ast::NodeKind::Call || n->kind == ast::NodeKind::Member || n->kind == ast::NodeKind::Index {
@@ -2678,7 +2683,7 @@ void emit_receiver(Generator* g, Env* e, u32 base_id, bool arrow) {
         emit_expr(g, e, base_id);
         oc(g, ")");
     } else {
-        ast::AstNode* bn = ast::ast_get(*g->unit, base_id);
+        ast::AstNode* bn = g->unit->get(base_id);
         if bn != null && g->errors == 0 && (bn->kind == ast::NodeKind::StructInit || bn->kind == ast::NodeKind::TupleInit || bn->kind == ast::NodeKind::ArrayInit) {
             // The expression is already a C compound literal with block lifetime.
             oc(g, "&");
@@ -2729,7 +2734,7 @@ u32 fn_param_node(Generator* g, u32 fn_node, u32 k) {
 // addressed directly. Values (call results, literals, struct literals, ...)
 // are copied into a temporary for a reference parameter instead.
 bool arg_is_lvalue(Generator* g, Env* e, u32 id) {
-    ast::AstNode* a = ast::ast_get(*g->unit, id);
+    ast::AstNode* a = g->unit->get(id);
     if a == null { return false; };
     if a->kind == ast::NodeKind::Ident {
         if find_local(e, a->text) >= 0 { return true; };
@@ -2744,7 +2749,7 @@ bool arg_is_lvalue(Generator* g, Env* e, u32 id) {
 };
 
 void emit_ref_arg(Generator* g, Env* e, u32 arg_id) {
-    ast::AstNode* a = ast::ast_get(*g->unit, arg_id);
+    ast::AstNode* a = g->unit->get(arg_id);
     if a != null && a->kind == ast::NodeKind::Ident {
         i32 li = find_local(e, a->text);
         if li >= 0 {
@@ -2765,7 +2770,7 @@ void emit_ref_arg(Generator* g, Env* e, u32 arg_id) {
         emit_expr_raw(g, e, arg_id);
         return;
     };
-    ast::AstNode* an = ast::ast_get(*g->unit, arg_id);
+    ast::AstNode* an = g->unit->get(arg_id);
     if an != null && g->errors == 0 && (an->kind == ast::NodeKind::StructInit || an->kind == ast::NodeKind::TupleInit || an->kind == ast::NodeKind::ArrayInit) {
         // The expression is already a C compound literal with block lifetime.
         oc(g, "&");
@@ -2795,7 +2800,7 @@ void emit_args_flags(Generator* g, Env* e, u32 ref_flags, u32 first_after_callee
     u32 bit = 1;
     u32 ch = first_after_callee;
     while ch != 0 {
-        ast::AstNode* a = ast::ast_get(*g->unit, ch);
+        ast::AstNode* a = g->unit->get(ch);
         if a == null { break; };
         if a->kind == ast::NodeKind::TypeArg {
             // skipped here: type arguments are consumed by the callee lookup
@@ -2824,22 +2829,22 @@ u32 fnptr_ref_flags_for_ctype(Generator* g, libAether::v0::str::StrView cty) {
 libAether::v0::str::StrView fnptr_of_sym(Generator* g, u32 fni) {
     Sym* fs = sym_at(g, fni);
     if fs == null { return emptyv(); };
-    ast::AstNode* fn = ast::ast_get(*g->unit, fs->node);
+    ast::AstNode* fn = g->unit->get(fs->node);
     if fn == null { return emptyv(); };
     text::TextBuf ab = new_tb();
     u32 n = 0;
     u32 ch = fn->first_child;
     while ch != 0 {
-        ast::AstNode* c = ast::ast_get(*g->unit, ch);
+        ast::AstNode* c = g->unit->get(ch);
         if c == null { break; };
         if c->kind == ast::NodeKind::Param && !is_param_ellipsis(c->text2) && c->text.length > 0 {
-            if n > 0 { text::tb_str(*g->arena, ab, ", "); };
-            text::tb_view_add(*g->arena, ab, ctype_of(g, c->text2, fs->scope, ch));
+            if n > 0 { ab.str(*g->arena, ", "); };
+            ab.view_add(*g->arena, ctype_of(g, c->text2, fs->scope, ch));
             n = n + 1;
         };
         ch = c->next_sibling;
     };
-    libAether::v0::str::StrView args_c = text::tb_view(ab);
+    libAether::v0::str::StrView args_c = ab.view();
     if n == 0 { args_c = sv("void"); };
     libAether::v0::str::StrView ret_c = ctype_of(g, fs->ty, fs->scope, fs->node);
     return fnptr_typedef(g, ret_c, args_c, 0);
@@ -2852,7 +2857,7 @@ void emit_args(Generator* g, Env* e, u32 fn_node, u32 first_after_callee, bool c
     u32 k = 0;
     u32 ch = first_after_callee;
     while ch != 0 {
-        ast::AstNode* a = ast::ast_get(*g->unit, ch);
+        ast::AstNode* a = g->unit->get(ch);
         if a == null { break; };
         if a->kind == ast::NodeKind::TypeArg {
             // skipped here: type arguments are consumed by the callee lookup
@@ -2862,12 +2867,12 @@ void emit_args(Generator* g, Env* e, u32 fn_node, u32 first_after_callee, bool c
             u32 pnode = fn_param_node(g, fn_node, k);
             let need_ref = false;
             if pnode != 0 {
-                ast::AstNode* pn = ast::ast_get(*g->unit, pnode);
+                ast::AstNode* pn = g->unit->get(pnode);
                 if pn != null { need_ref = type_is_ref(g, pn->text2); };
             };
             if !need_ref && pnode != 0 {
-                ast::AstNode* an = ast::ast_get(*g->unit, ch);
-                ast::AstNode* pn2 = ast::ast_get(*g->unit, pnode);
+                ast::AstNode* an = g->unit->get(ch);
+                ast::AstNode* pn2 = g->unit->get(pnode);
                 if an != null && pn2 != null {
                     if lambda_sv_has(pn2->text2, 40) {
                         if an->kind == ast::NodeKind::Lambda {
@@ -2900,7 +2905,7 @@ void emit_args(Generator* g, Env* e, u32 fn_node, u32 first_after_callee, bool c
 
 text::TextBuf new_tb() {
     text::TextBuf b;
-    text::tb_init(b);
+    b.init();
     return b;
 };
 
@@ -2935,7 +2940,7 @@ gen_c_helpers();
 bool has_type_args(Generator* g, u32 first_after_callee) {
     u32 ch = first_after_callee;
     while ch != 0 {
-        ast::AstNode* a = ast::ast_get(*g->unit, ch);
+        ast::AstNode* a = g->unit->get(ch);
         if a == null { break; };
         if a->kind == ast::NodeKind::TypeArg { return true; };
         ch = a->next_sibling;

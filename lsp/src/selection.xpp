@@ -1,0 +1,264 @@
+// Selection ranges built from tokens, brace/paren pairs and symbol ranges:
+// identifier -> expression -> statement -> block -> function -> namespace.
+pub module lsp_selection {
+    workspace::JsonWriter jw;
+    @static_root: true;
+
+bool span_contains(u32 os, u32 oe, u32 s, u32 e) {
+    return os <= s && e <= oe;
+};
+
+void add_span(u32* ss, u32* ee, u32& n, u32 s, u32 e) {
+    if n >= 16 { return; };
+    if e <= s { return; };
+    if n > 0 {
+        if !span_contains(s, e, ss[n - 1], ee[n - 1]) { return; };
+        if ss[n - 1] == s && ee[n - 1] == e { return; };
+    };
+    ss[n] = s;
+    ee[n] = e;
+    n = n + 1;
+};
+
+void emit_chain(libAether::v0::alloc::Arena& a, text::TextBuf& b, query::Doc& d, u32* ss, u32* ee, u32 n, u32 idx) {
+    jw.str(a, b, "{\"range\":");
+    b.view_add(a, workspace::range_json(a, d, ss[idx], ee[idx]));
+    if idx + 1 < n {
+        jw.str(a, b, ",\"parent\":");
+        emit_chain(a, b, d, ss, ee, n, idx + 1);
+    };
+    jw.str(a, b, "}");
+};
+
+u32 word_span_at(query::Doc& d, u32 off, u32& out_end) {
+    u8* data = (u8*)d.text.data;
+    let s = off;
+    if s > d.text.length { s = u32(d.text.length); };
+    while s > 0 && lsp_common::is_ident_continue(u8(data[s - 1])) { s = s - 1; };
+    let e = off;
+    if e > d.text.length { e = u32(d.text.length); };
+    while e < d.text.length && lsp_common::is_ident_continue(u8(data[e])) { e = e + 1; };
+    out_end = e;
+    return s;
+};
+
+u32 matching_close(query::Doc& d, usize open_i) {
+    if d.paren_close != null {
+        usize ci = usize(d.paren_close[open_i]);
+        if ci != 0 && ci < d.tokens.len { return u32(ci); };
+    };
+    let depth = 0;
+    for (usize i = open_i; i + 1 < d.tokens.len; i = i + 1) {
+        token::TokenKind k = d.tokens.items[i].kind;
+        if k == token::TokenKind::LParen || k == token::TokenKind::LBracket { depth = depth + 1; }
+        else if k == token::TokenKind::RParen || k == token::TokenKind::RBracket {
+            depth = depth - 1;
+            if depth == 0 { return u32(i); };
+        };
+    };
+    return u32(open_i);
+};
+
+bool is_expr_stop_word(libAether::v0::str::StrView s) {
+    return workspace::seqc(s, "return") || workspace::seqc(s, "let") || workspace::seqc(s, "if") || workspace::seqc(s, "else") || workspace::seqc(s, "while") || workspace::seqc(s, "for") || workspace::seqc(s, "switch") || workspace::seqc(s, "case") || workspace::seqc(s, "default") || workspace::seqc(s, "emit") || workspace::seqc(s, "break") || workspace::seqc(s, "continue");
+};
+
+bool token_is_expr_stop_before(query::Doc& d, usize ti) {
+    token::Token t = d.tokens.items[ti];
+    if t.kind == token::TokenKind::Semi || t.kind == token::TokenKind::LBrace || t.kind == token::TokenKind::RBrace || t.kind == token::TokenKind::Comma || t.kind == token::TokenKind::Assign { return true; };
+    if t.kind == token::TokenKind::Ident && is_expr_stop_word(t.text) { return true; };
+    return false;
+};
+
+pub libAether::v0::str::StrView selection_range_json(Workspace& s, libAether::v0::alloc::Arena& a, json::JVal params) {
+    libAether::v0::str::StrView uri = lsp_common::td_uri(params);
+    query::Doc* dp = workspace::doc_at(s, a, uri);
+    query::Doc& d = *dp;
+    json::JVal positions = json::jget(params, "positions");
+    text::TextBuf b;
+    b.init();
+    jw.str(a, b, "[");
+    if positions.kind == json::JKind::Arr {
+        for (usize pi = 0; pi < positions.len; pi = pi + 1) {
+            if pi != 0 { b.putc(a, ','); };
+            json::JVal pj = positions.items[pi];
+            u32 off = query::pos_offset(d.text, u32(json::jint(json::jget(pj, "line"), 0)), u32(json::jint(json::jget(pj, "character"), 0)));
+            u32* ss = libAether::v0::alloc::arena_alloc_type<u32>(a, 16);
+            u32* ee = libAether::v0::alloc::arena_alloc_type<u32>(a, 16);
+            u32 n = 0;
+            if ss == null || ee == null { jw.str(a, b, "null"); continue; };
+            token::Token tok = query::token_at(d, off);
+            let have_tok = tok.span.end > tok.span.start && d.tokens.len >= 3;
+            u32 is_s = 0;
+            u32 is_e = 0;
+            usize ti = 0;
+            if have_tok {
+                ti = query::token_lower_bound(d, tok.span.start);
+                is_s = tok.span.start;
+                is_e = tok.span.end;
+            } else {
+                let we = u32(off);
+                is_s = word_span_at(d, off, we);
+                is_e = we;
+                if is_e == is_s || is_e > d.text.length { is_s = off; is_e = off + 1; if is_e > d.text.length { is_e = u32(d.text.length); }; };
+            };
+            // 1. Identifier or token.
+            add_span(ss, ee, n, is_s, is_e);
+            u32 ex_s = is_s;
+            u32 ex_e = is_e;
+            u32 st_s = is_s;
+            u32 st_e = is_e;
+            if have_tok {
+                usize es_i = ti;
+                usize ee_i = ti;
+                // 2. Expression: expand over an enclosing call/index group, then
+                // over adjacent member access and binary operators.
+                if tok.kind == token::TokenKind::Ident && ti + 1 < d.tokens.len && d.tokens.items[ti + 1].kind == token::TokenKind::LParen {
+                    usize close_i = usize(matching_close(d, ti + 1));
+                    if close_i != 0 { ee_i = close_i; };
+                } else {
+                    let depth = i32(0);
+                    let j = i64(ti);
+                    while j >= 1 {
+                        token::Token tj = d.tokens.items[usize(j)];
+                        if tj.kind == token::TokenKind::RParen || tj.kind == token::TokenKind::RBracket { depth = depth + 1; }
+                        else if tj.kind == token::TokenKind::LParen || tj.kind == token::TokenKind::LBracket {
+                            if depth == 0 {
+                                usize open_i = usize(j);
+                                usize close_i = usize(matching_close(d, open_i));
+                                if close_i >= ti && close_i < d.tokens.len {
+                                    es_i = open_i;
+                                    ee_i = close_i;
+                                    // Include a callee immediately before the group.
+                                    if open_i > 1 {
+                                        token::TokenKind kbefore = d.tokens.items[open_i - 1].kind;
+                                        if kbefore == token::TokenKind::Ident || kbefore == token::TokenKind::RParen || kbefore == token::TokenKind::RBracket {
+                                            es_i = open_i - 1;
+                                            if es_i > 1 && d.tokens.items[es_i - 1].kind == token::TokenKind::Dot { es_i = es_i - 2; };
+                                        };
+                                    };
+                                };
+                                break;
+                            } else { depth = depth - 1; };
+                        };
+                        if j == 1 { break; };
+                        j = j - 1;
+                    };
+                };
+                // Expand over member chains and operators on the same level.
+                while es_i > 1 && !token_is_expr_stop_before(d, es_i - 1) { es_i = es_i - 1; };
+                while ee_i + 1 < d.tokens.len {
+                    token::Token nt = d.tokens.items[ee_i + 1];
+                    if nt.kind == token::TokenKind::Semi || nt.kind == token::TokenKind::RBrace || nt.kind == token::TokenKind::LBrace || nt.kind == token::TokenKind::Comma || nt.kind == token::TokenKind::Assign { break; };
+                    if nt.kind == token::TokenKind::RParen || nt.kind == token::TokenKind::RBracket { break; };
+                    ee_i = ee_i + 1;
+                };
+                ex_s = d.tokens.items[es_i].span.start;
+                ex_e = d.tokens.items[ee_i].span.end;
+                if ex_s != is_s || ex_e != is_e { add_span(ss, ee, n, ex_s, ex_e); } else { ex_s = is_s; ex_e = is_e; };
+                // 3. Statement: from the previous statement boundary to the next.
+                let sb = es_i;
+                while sb > 1 {
+                    token::TokenKind pk = d.tokens.items[sb - 1].kind;
+                    if pk == token::TokenKind::Semi || pk == token::TokenKind::LBrace || pk == token::TokenKind::RBrace { break; };
+                    sb = sb - 1;
+                };
+                let se = ee_i;
+                while se + 1 < d.tokens.len {
+                    token::TokenKind nk = d.tokens.items[se + 1].kind;
+                    if nk == token::TokenKind::Semi { se = se + 1; break; };
+                    if nk == token::TokenKind::RBrace || nk == token::TokenKind::LBrace { break; };
+                    if nk == token::TokenKind::Eof { break; };
+                    se = se + 1;
+                };
+                st_s = d.tokens.items[sb].span.start;
+                st_e = d.tokens.items[se].span.end;
+                if st_s != ex_s || st_e != ex_e { add_span(ss, ee, n, st_s, st_e); } else { st_s = ex_s; st_e = ex_e; };
+            } else {
+                // Comment/whitespace fallback: use the trimmed line as a statement.
+                u8* data = (u8*)d.text.data;
+                let lstart = off;
+                while lstart > 0 && data[lstart - 1] != 10 { lstart = lstart - 1; };
+                let lend = off;
+                while lend < d.text.length && data[lend] != 10 && data[lend] != 13 { lend = lend + 1; };
+                while lstart < lend && (data[lstart] == 32 || data[lstart] == 9) { lstart = lstart + 1; };
+                while lend > lstart && (data[lend - 1] == 32 || data[lend - 1] == 9) { lend = lend - 1; };
+                st_s = u32(lstart); st_e = u32(lend);
+                if st_e > st_s && (st_s != is_s || st_e != is_e) { add_span(ss, ee, n, st_s, st_e); };
+            };
+            // 4. Innermost brace block containing the statement.
+            u32 cur_s = ss[n - 1];
+            u32 cur_e = ee[n - 1];
+            if d.brace_close != null {
+                let best_len = u32(4294967295);
+                u32 bs = 0;
+                u32 be = 0;
+                let found = false;
+                for (usize bi = 1; bi + 1 < d.tokens.len; bi = bi + 1) {
+                    if d.tokens.items[bi].kind != token::TokenKind::LBrace { continue; };
+                    usize ci = usize(d.brace_close[bi]);
+                    if ci == 0 || ci >= d.tokens.len { continue; };
+                    u32 os = d.tokens.items[bi].span.start;
+                    u32 oe = d.tokens.items[ci].span.end;
+                    if !span_contains(os, oe, cur_s, cur_e) { continue; };
+                    if os == cur_s && oe == cur_e { continue; };
+                    let len = oe - os;
+                    if len < best_len { best_len = len; bs = os; be = oe; found = true; };
+                };
+                if found {
+                    add_span(ss, ee, n, bs, be);
+                    cur_s = bs; cur_e = be;
+                };
+            };
+            // 5. Enclosing function/trait (macro) symbol.
+            {
+                let best_len = u32(4294967295);
+                u32 fs = 0;
+                u32 fe = 0;
+                let found = false;
+                for (usize si = 0; si < d.sym_count; si = si + 1) {
+                    query::Symbol& sy = d.syms[si];
+                    if sy.kind != query::SK_FUNCTION && sy.kind != query::SK_TRAIT { continue; };
+                    if sy.full_start > cur_s || sy.full_end < cur_e { continue; };
+                    if sy.full_start == cur_s && sy.full_end == cur_e { continue; };
+                    let len = sy.full_end - sy.full_start;
+                    if len < best_len { best_len = len; fs = sy.full_start; fe = sy.full_end; found = true; };
+                };
+                if found {
+                    add_span(ss, ee, n, fs, fe);
+                    cur_s = fs; cur_e = fe;
+                };
+            };
+            // 6. All enclosing namespaces/modules, smallest first.
+            let more = true;
+            while more && n < 15 {
+                more = false;
+                let best_len = u32(4294967295);
+                u32 ns = 0;
+                u32 ne = 0;
+                for (usize si = 0; si < d.sym_count; si = si + 1) {
+                    query::Symbol& sy = d.syms[si];
+                    if sy.kind != query::SK_NAMESPACE && sy.kind != query::SK_MODULE { continue; };
+                    if sy.full_start > cur_s || sy.full_end < cur_e { continue; };
+                    if sy.full_start == cur_s && sy.full_end == cur_e { continue; };
+                    let len = sy.full_end - sy.full_start;
+                    if len < best_len && len > cur_e - cur_s { best_len = len; ns = sy.full_start; ne = sy.full_end; more = true; };
+                };
+                if more {
+                    add_span(ss, ee, n, ns, ne);
+                    cur_s = ns; cur_e = ne;
+                };
+            };
+            // File root as the outermost range.
+            if n > 0 && (ss[n - 1] != 0 || ee[n - 1] != u32(d.text.length)) {
+                add_span(ss, ee, n, 0, u32(d.text.length));
+            };
+            if n == 0 { jw.str(a, b, "{\"range\":"); b.view_add(a, workspace::range_json(a, d, off, off)); jw.str(a, b, "}"); }
+            else { emit_chain(a, b, d, ss, ee, n, 0); };
+        };
+    };
+    jw.str(a, b, "]");
+    return b.view();
+};
+
+};

@@ -1,0 +1,305 @@
+// Command line front end for the X++ analysis engine and formatter.
+pub module cli {
+    workspace::JsonWriter jw;
+    @static_root: true;
+
+pub libAether::v0::str::StrView stats_json(libAether::v0::alloc::Arena& a, model::Index& idx, indexer::BuildStats& st) {
+    text::TextBuf b;
+    b.init();
+    util::jw.str(a, b, "{\"files\":");
+    util::jw.num(a, b, i64(st.files));
+    util::jw.str(a, b, ",\"reused\":");
+    util::jw.num(a, b, i64(st.reused));
+    util::jw.str(a, b, ",\"parsed\":");
+    util::jw.num(a, b, i64(st.parsed));
+    util::jw.str(a, b, ",\"symbols\":");
+    util::jw.num(a, b, i64(st.symbols));
+    util::jw.str(a, b, ",\"references\":");
+    util::jw.num(a, b, i64(st.references));
+    util::jw.str(a, b, ",\"unresolved\":");
+    util::jw.num(a, b, i64(st.unresolved));
+    util::jw.str(a, b, ",\"syntax_errors\":");
+    util::jw.num(a, b, i64(st.syntax_errors));
+    util::jw.str(a, b, ",\"reparsed_files\":[");
+    for (usize i = 0; i < st.reparsed_count; i = i + 1) {
+        if i != 0 { b.putc(a, ','); };
+        util::jw.sv(a, b, st.reparsed_paths[i]);
+    };
+    util::jw.str(a, b, "],\"timings_ms\":{\"scan\":");
+    util::write_ms(a, b, st.scan_us);
+    util::jw.str(a, b, ",\"load\":");
+    util::write_ms(a, b, st.load_us);
+    util::jw.str(a, b, ",\"parse\":");
+    util::write_ms(a, b, st.parse_us);
+    util::jw.str(a, b, ",\"resolve\":");
+    util::write_ms(a, b, st.resolve_us);
+    util::jw.str(a, b, ",\"save\":");
+    util::write_ms(a, b, st.save_us);
+    util::jw.str(a, b, ",\"total\":");
+    util::write_ms(a, b, st.scan_us + st.load_us + st.parse_us + st.resolve_us + st.save_us);
+    util::jw.str(a, b, "}}");
+    return util::dup_sv(a, b.view());
+};
+
+void help_line(c8* s) { util::out_text(util::csv(s)); util::out_text(util::csv("\n")); };
+void print_help() {
+    help_line("xpp-analysis - X++ analysis engine and formatter");
+    help_line("");
+    help_line("Usage: xpp-analysis [options] <command> [args]");
+    help_line("");
+    help_line("Options:");
+    help_line("  --root <dir>       Project root to index (default: .)");
+    help_line("  -I <dir>           Extra include directory (repeatable)");
+    help_line("  --cache <file>     Index cache path (default: build/analysis-cache/cache-<hash>.json)");
+    help_line("  --reindex          Ignore the cache and reparse all files");
+    help_line("  --json             JSON output for index/stats (queries are always JSON)");
+    help_line("  --timing           Print query time in ms to stderr");
+    help_line("  --kind <kind>      Filter workspace symbols by kind");
+    help_line("  --limit <n>        Limit workspace symbol results (default 100)");
+    help_line("  --in-place, -i     Write formatted output back to the file");
+    help_line("  --version          Print version");
+    help_line("  --help, -h         Print this help");
+    help_line("");
+    help_line("Commands:");
+    help_line("  index                                  Build/update the index and print stats");
+    help_line("  decl <file> <line> <col>               Declaration at 1-based line/col");
+    help_line("  refs <file> <line> <col>               References of the symbol at line/col");
+    help_line("  symbols <file>                         Document symbols of a file");
+    help_line("  ws <query>                             Workspace symbols (fuzzy name/namespace)");
+    help_line("  callers <file> <line> <col>            Callers of the function at line/col");
+    help_line("  callees <file> <line> <col>            Callees of the function at line/col");
+    help_line("  members <type>                         Members and extensions of a type");
+    help_line("  members <file> <line> <col>            Members and extensions of the type at line/col");
+    help_line("  includers <file>                       Files that include a given file");
+    help_line("  format [--in-place] <file>             Format a file (stdout, or rewrite with --in-place)");
+    help_line("  rpc                                    JSON-RPC over stdin/stdout (one object per line)");
+};
+
+i64 cli_offset(model::Index& idx, libAether::v0::str::StrView file, i64 line1, i64 col1, u32& off) {
+    let di = indexer::find_doc(idx, file);
+    if di < 0 { return -1; };
+    let l = line1 - 1;
+    let c = col1 - 1;
+    if l < 0 { l = 0; };
+    if c < 0 { c = 0; };
+    model::DocIndex& d = idx.docs[usize(di)];
+    off = util::offset_at(d.lm, d.text, u32(l), u32(c));
+    return di;
+};
+
+i64 parse_int(libAether::v0::str::StrView s, i64 fb) {
+    let v = i64(0);
+    let any = false;
+    for (usize i = 0; i < s.length; i = i + 1) {
+        let ch = u8(s.data[i]);
+        if ch >= 48 && ch <= 57 { v = v * 10 + i64(ch - 48); any = true; }
+        else { return fb; };
+    };
+    if !any { return fb; };
+    return v;
+};
+
+void print_result(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView r, libAether::v0::str::StrView cmd, bool timing, i64 us) {
+    util::out_text(r);
+    util::out_text(util::csv("\n"));
+    if timing {
+        text::TextBuf b;
+        b.init();
+        b.str(a, "[timing] ");
+        b.view_add(a, cmd);
+        b.putc(a, ' ');
+        util::write_ms(a, b, us);
+        b.str(a, " ms\n");
+        util::err_text(util::dup_sv(a, b.view()));
+    };
+};
+
+void print_usage_error(libAether::v0::str::StrView msg) {
+    util::err_text(util::csv("error: "));
+    util::err_text(msg);
+    util::err_text(util::csv("\nRun with --help for usage.\n"));
+};
+
+pub i32 run(i32 argc, c8** argv) {
+    util::analysis_binary_stdio();
+    libAether::v0::alloc::Arena a = libAether::v0::alloc::arena_new();
+    let root = util::dup_sv(a, util::csv("."));
+    libAether::v0::vec::Vec<libAether::v0::str::StrView> incs;
+    incs.init();
+    let cache = util::esv();
+    let have_cache_opt = false;
+    let reindex = false;
+    let timing = false;
+    let json_out = false;
+    let in_place = false;
+    let kind = util::esv();
+    let limit = usize(100);
+    libAether::v0::vec::Vec<libAether::v0::str::StrView> pos;
+    pos.init();
+    let want_help = false;
+    let want_version = false;
+
+    let i = 1;
+    while i < argc {
+        libAether::v0::str::StrView arg = util::csv(argv[usize(i)]);
+        if util::seqc(arg, "--help") || util::seqc(arg, "-h") { want_help = true; }
+        else if util::seqc(arg, "--version") { want_version = true; }
+        else if util::seqc(arg, "--root") && i + 1 < argc { i = i + 1; root = util::dup_sv(a, util::csv(argv[usize(i)])); }
+        else if util::seqc(arg, "-I") || util::seqc(arg, "--include") {
+            if i + 1 < argc { i = i + 1; incs.push(a, util::dup_sv(a, util::csv(argv[usize(i)]))); };
+        }
+        else if util::seqc(arg, "--cache") && i + 1 < argc { i = i + 1; cache = util::dup_sv(a, util::csv(argv[usize(i)])); have_cache_opt = true; }
+        else if util::seqc(arg, "--reindex") { reindex = true; }
+        else if util::seqc(arg, "--timing") { timing = true; }
+        else if util::seqc(arg, "--json") { json_out = true; }
+        else if util::seqc(arg, "--in-place") || util::seqc(arg, "-i") { in_place = true; }
+        else if util::seqc(arg, "--kind") && i + 1 < argc { i = i + 1; kind = util::dup_sv(a, util::csv(argv[usize(i)])); }
+        else if util::seqc(arg, "--limit") && i + 1 < argc { i = i + 1; limit = usize(parse_int(util::csv(argv[usize(i)]), 100)); if limit == 0 { limit = 100; }; }
+        else { pos.push(a, arg); };
+        i = i + 1;
+    };
+    let ignore_json = json_out;
+    if want_help || (pos.len == 0 && !want_version) { print_help(); return 0; };
+    if want_version { util::out_text(util::csv("xpp-analysis 0.1.0\n")); return 0; };
+    libAether::v0::str::StrView cmd = pos.data[0];
+    let npos = pos.len - 1;
+
+    // Formatter does not need an index.
+    if util::seqc(cmd, "format") {
+        if npos < 1 { print_usage_error(util::csv("format needs a file")); return 2; };
+        libAether::v0::str::StrView file = pos.data[1];
+        libAether::v0::str::StrView text = util::esv();
+        c8* fp = util::cstr_dup(a, file);
+        if !util::read_text(fp, text) { print_usage_error(util::csv("cannot read file")); return 1; };
+        let t0 = util::now_us();
+        libAether::v0::str::StrView out = formatter::format_text(a, text, file);
+        let t1 = util::now_us();
+        if in_place {
+            if !util::write_text(fp, out) { print_usage_error(util::csv("cannot write file")); return 1; };
+        } else {
+            util::out_text(out);
+        };
+        if timing {
+            text::TextBuf tb;
+            tb.init();
+            tb.str(a, "[timing] format ");
+            util::write_ms(a, tb, t1 - t0);
+            tb.str(a, " ms\n");
+            util::err_text(util::dup_sv(a, tb.view()));
+        };
+        return 0;
+    };
+
+    // Build the index for all other commands.
+    root = util::normalize_path(a, root);
+    if !have_cache_opt {
+        let h = util::hash_hex(a, util::hash_bytes(root));
+        cache = util::concat3(a, util::csv("build/analysis-cache/cache-"), h, util::csv(".json"));
+    };
+    model::Index idx;
+    idx.arena = &a;
+    idx.root = util::dup_sv(a, root);
+    idx.include_count = incs.len;
+    idx.include_paths = incs.data;
+    idx.doc_count = usize(0);
+    idx.sym_count = usize(0);
+    idx.ref_count = usize(0);
+    idx.unresolved = usize(0);
+    let t0 = util::now_us();
+    indexer::BuildStats st;
+    indexer::build_index(a, idx, cache, reindex, st);
+    let t1 = util::now_us();
+
+    if util::seqc(cmd, "rpc") {
+        rpc::run(a, idx, root, cache);
+        return 0;
+    };
+    if util::seqc(cmd, "index") {
+        libAether::v0::str::StrView js = stats_json(a, idx, st);
+        if json_out || timing {
+            util::out_text(js);
+            util::out_text(util::csv("\n"));
+        } else {
+            text::TextBuf b;
+            b.init();
+            util::jw.str(a, b, "indexed ");
+            util::jw.num(a, b, i64(st.files));
+            util::jw.str(a, b, " files, ");
+            util::jw.num(a, b, i64(st.symbols));
+            util::jw.str(a, b, " symbols, ");
+            util::jw.num(a, b, i64(st.references));
+            util::jw.str(a, b, " references (reparsed ");
+            util::jw.num(a, b, i64(st.reparsed_count));
+            util::jw.str(a, b, ")\n");
+            util::out_text(util::dup_sv(a, b.view()));
+        };
+        return 0;
+    };
+
+    if util::seqc(cmd, "ws") || util::seqc(cmd, "workspace") || util::seqc(cmd, "workspace-symbols") || util::seqc(cmd, "workspaceSymbols") {
+        libAether::v0::str::StrView q = util::esv();
+        if npos >= 1 { q = pos.data[1]; };
+        let q0 = util::now_us();
+        libAether::v0::str::StrView r = query::workspace_symbols(a, idx, q, kind, limit);
+        print_result(a, r, cmd, timing, util::now_us() - q0);
+        return 0;
+    };
+    if util::seqc(cmd, "symbols") || util::seqc(cmd, "document-symbols") || util::seqc(cmd, "documentSymbols") {
+        if npos < 1 { print_usage_error(util::csv("symbols needs a file")); return 2; };
+        let q0 = util::now_us();
+        libAether::v0::str::StrView r = query::doc_symbols(a, idx, pos.data[1]);
+        print_result(a, r, cmd, timing, util::now_us() - q0);
+        return 0;
+    };
+    if util::seqc(cmd, "includers") || util::seqc(cmd, "includes") || util::seqc(cmd, "includers-of") {
+        if npos < 1 { print_usage_error(util::csv("includers needs a file")); return 2; };
+        let q0 = util::now_us();
+        libAether::v0::str::StrView r = query::includers_of(a, idx, pos.data[1]);
+        print_result(a, r, cmd, timing, util::now_us() - q0);
+        return 0;
+    };
+    if util::seqc(cmd, "members") {
+        if npos < 1 { print_usage_error(util::csv("members needs a type name or file line col")); return 2; };
+        let q0 = util::now_us();
+        libAether::v0::str::StrView r = util::csv("null");
+        if npos >= 3 {
+            let line = parse_int(pos.data[2], 1);
+            let col = parse_int(pos.data[3], 1);
+            let off = u32(0);
+            let di = cli_offset(idx, pos.data[1], line, col, off);
+            if di < 0 { print_result(a, util::csv("{\"type\":null,\"members\":[],\"extensions\":[],\"error\":\"file not indexed\"}"), cmd, timing, util::now_us() - q0); return 1; };
+            r = query::members_of(a, idx, pos.data[1], off, util::esv());
+        } else {
+            r = query::members_of(a, idx, util::esv(), 0, pos.data[1]);
+        };
+        print_result(a, r, cmd, timing, util::now_us() - q0);
+        return 0;
+    };
+    if util::seqc(cmd, "decl") || util::seqc(cmd, "declaration") || util::seqc(cmd, "refs") || util::seqc(cmd, "references") || util::seqc(cmd, "callers") || util::seqc(cmd, "callees") {
+        if npos < 3 { print_usage_error(util::csv("command needs <file> <line> <col>")); return 2; };
+        let line = parse_int(pos.data[2], 0);
+        let col = parse_int(pos.data[3], 0);
+        if line < 1 || col < 1 { print_usage_error(util::csv("line and column are 1-based numbers")); return 2; };
+        let off = u32(0);
+        let di = cli_offset(idx, pos.data[1], line, col, off);
+        let q0 = util::now_us();
+        if di < 0 {
+            print_result(a, util::csv("{\"symbol\":null}"), cmd, timing, util::now_us() - q0);
+            return 1;
+        };
+        libAether::v0::str::StrView r = util::csv("null");
+        if util::seqc(cmd, "decl") || util::seqc(cmd, "declaration") { r = query::decl_at(a, idx, pos.data[1], off); }
+        else if util::seqc(cmd, "refs") || util::seqc(cmd, "references") { r = query::refs_at(a, idx, pos.data[1], off); }
+        else if util::seqc(cmd, "callers") { r = query::callers_of(a, idx, pos.data[1], off); }
+        else { r = query::callees_of(a, idx, pos.data[1], off); };
+        print_result(a, r, cmd, timing, util::now_us() - q0);
+        return 0;
+    };
+    // Unknown command.
+    let total_ignore = t1 - t0;
+    let unused = total_ignore;
+    print_usage_error(cmd);
+    return 2;
+};
+
+};

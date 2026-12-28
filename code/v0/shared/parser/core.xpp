@@ -220,12 +220,14 @@ pub class Parser {
         if e <= s { return libAether::v0::str::from_cstr(""); };
         u32 a = tokens->items[s].span.start;
         u32 b = tokens->items[e - 1].span.end;
-        return source::sm_slice(source::sm_text(*sm, file), a, b);
+        source::SourceManager& _r223 = *sm;
+        return source::sm_slice(_r223.text(file), a, b);
     };
 
     void err_here(u32 code, libAether::v0::str::StrView msg, libAether::v0::str::StrView help) {
             using this;
-        diag::diag_error(*diags, *arena, code, this.cur().span, msg, help);
+        diag::DiagList& _d228 = *diags;
+        _d228.error(*arena, code, this.cur().span, msg, help);
     };
 
     void err_msg(u32 code, c8* msg, c8* help) {
@@ -236,19 +238,19 @@ pub class Parser {
     void err_expected(u32 code, c8* expected, c8* help) {
             using this;
         text::TextBuf b;
-        text::tb_init(b);
-        text::tb_str(*arena, b, "expected ");
+        b.init();
+        b.str(*arena, "expected ");
         // `expected` is either plain words ("a type") or already quoted ("`;`").
         let has_bt = false;
         for (usize ei = 0; ei < libAether::v0::str::cstr_len(expected); ei = ei + 1) {
             if u8(expected[ei]) == 96 { has_bt = true; };
         };
-        if !has_bt { text::tb_putc(*arena, b, '`'); };
-        text::tb_str(*arena, b, expected);
-        if !has_bt { text::tb_putc(*arena, b, '`'); };
-        text::tb_str(*arena, b, ", found ");
+        if !has_bt { b.putc(*arena, '`'); };
+        b.str(*arena, expected);
+        if !has_bt { b.putc(*arena, '`'); };
+        b.str(*arena, ", found ");
         tb_found_desc(b, *arena, this.cur());
-        this.err_here(code, text::tb_view(b), libAether::v0::str::from_cstr(help));
+        this.err_here(code, b.view(), libAether::v0::str::from_cstr(help));
     };
 
     void skip_to_semi() {
@@ -309,30 +311,35 @@ pub class Parser {
 
     u32 mk_node(ast::NodeKind k, source::Span sp, libAether::v0::str::StrView text, libAether::v0::str::StrView text2) {
             using this;
-        return ast::ast_new(*unit, *arena, k, sp, text, text2);
+        ast::AstUnit& _r312 = *unit;
+        return _r312.new_node(*arena, k, sp, text, text2);
     };
 
     void set_span(u32 id, source::Span sp) {
             using this;
-        ast::AstNode* n = ast::ast_get(*unit, id);
+        ast::AstUnit& _r317 = *unit;
+        ast::AstNode* n = _r317.get(id);
         if n != null { n->span = sp; };
     };
 
     void add_child(u32 parent, u32 child) {
             using this;
-        ast::ast_append(*unit, parent, child);
+        ast::AstUnit& _r323 = *unit;
+        _r323.append(parent, child);
     };
 
     source::Span node_span(u32 id) {
             using this;
-        ast::AstNode* n = ast::ast_get(*unit, id);
+        ast::AstUnit& _r328 = *unit;
+        ast::AstNode* n = _r328.get(id);
         if n == null { return source::span_make(file, 0, 0); };
         return n->span;
     };
 
     void set_payload(u32 id, u64 v) {
             using this;
-        ast::AstNode* n = ast::ast_get(*unit, id);
+        ast::AstUnit& _r335 = *unit;
+        ast::AstNode* n = _r335.get(id);
         if n != null { n->payload = v; };
     };
 
@@ -418,6 +425,67 @@ pub class Parser {
         return false;
     };
 
+
+    void bind(source::SourceManager& sm_in, libAether::v0::alloc::Arena& a, token::TokenList& tl, diag::DiagList& d, u32 file_id) {
+        using this;
+        sm = &sm_in;
+        arena = &a;
+        tokens = &tl;
+        diags = &d;
+        file = file_id;
+        pos = 0;
+        pats = null;
+        trait_names = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(a, 64);
+        trait_len = 0;
+        use_at_contracts = false;
+        block_depth = 0;
+        expr_depth = 0;
+    };
+
+    ast::AstUnit parse_unit() {
+        using this;
+        ast::AstUnit unit;
+        unit.init();
+        usize ncap = tokens->len / 2 + 64;
+        unit.nodes = libAether::v0::alloc::arena_alloc_type<ast::AstNode>(*arena, ncap);
+        if unit.nodes != null { unit.cap = ncap; };
+        Parser p;
+        p.sm = this.sm;
+        p.arena = this.arena;
+        p.tokens = this.tokens;
+        p.diags = this.diags;
+        p.unit = &unit;
+        p.pos = 0;
+        p.file = this.file;
+        p.pats = null;
+        p.trait_names = this.trait_names;
+        p.trait_len = 0;
+        p.use_at_contracts = false;
+        p.block_depth = 0;
+        p.expr_depth = 0;
+        if p.kind() == token::TokenKind::Bof { p.adv(); };
+        source::SourceManager* smp = p.sm;
+        libAether::v0::str::StrView stem = file_stem_of(smp->path(p.file));
+        libAether::v0::str::StrView text = smp->text(p.file);
+        source::Span root_sp = source::span_make(p.file, 0, u32(text.length));
+        u32 root = p.mk_node(ast::NodeKind::Module, root_sp, stem, empty_sv());
+        parse_items(p, root);
+        u32 sr_count = 0;
+        u32 sr_marked = 0;
+        check_static_root_walk(p, root, 0, sr_count, sr_marked);
+        if sr_marked != 0 { p.set_payload(sr_marked, 2); };
+        if !p.is_eof() {
+            p.err_msg(2001, "unexpected token at top level", "remove the extra token or brace");
+            while !p.is_eof() {
+                let before = p.pos;
+                u32 it = parse_item(p);
+                if it != 0 { p.add_child(root, it); };
+                if p.pos == before { p.adv(); };
+            };
+        };
+        return unit;
+    };
+
 };
 
 // ---------------------------------------------------------------- token helpers
@@ -431,15 +499,15 @@ pub class Parser {
 // ---------------------------------------------------------------- diagnostics
 
 void tb_found_desc(text::TextBuf& b, libAether::v0::alloc::Arena& a, token::Token t) {
-    if t.kind == token::TokenKind::Eof { text::tb_str(a, b, "end of file"); return; };
-    if t.kind == token::TokenKind::String { text::tb_str(a, b, "string literal"); return; };
-    if t.kind == token::TokenKind::Char { text::tb_str(a, b, "char literal"); return; };
-    if t.kind == token::TokenKind::Int { text::tb_str(a, b, "integer"); return; };
-    if t.kind == token::TokenKind::Float { text::tb_str(a, b, "float"); return; };
-    if t.kind == token::TokenKind::Error { text::tb_str(a, b, "invalid token"); return; };
-    text::tb_putc(a, b, '`');
-    text::tb_view_add(a, b, t.text);
-    text::tb_putc(a, b, '`');
+    if t.kind == token::TokenKind::Eof { b.str(a, "end of file"); return; };
+    if t.kind == token::TokenKind::String { b.str(a, "string literal"); return; };
+    if t.kind == token::TokenKind::Char { b.str(a, "char literal"); return; };
+    if t.kind == token::TokenKind::Int { b.str(a, "integer"); return; };
+    if t.kind == token::TokenKind::Float { b.str(a, "float"); return; };
+    if t.kind == token::TokenKind::Error { b.str(a, "invalid token"); return; };
+    b.putc(a, '`');
+    b.view_add(a, t.text);
+    b.putc(a, '`');
 };
 
 // "expected `X`, found Y"

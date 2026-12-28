@@ -42,7 +42,7 @@ libAether::v0::str::StrView map_builtin(libAether::v0::str::StrView b) {
 // True when the expression is an integer literal without a type suffix
 // (including unary `+`/`-`/`~` over one). It takes the other operand's type.
 bool ae_untyped_int_expr(Generator* g, u32 id) {
-    ast::AstNode* n = ast::ast_get(*g->unit, id);
+    ast::AstNode* n = g->unit->get(id);
     if n == null { return false; };
     if n->kind == ast::NodeKind::IntLit { return n->text2.length == 0; };
     if n->kind == ast::NodeKind::Unary {
@@ -66,7 +66,7 @@ i32 ae_ctype_rank(libAether::v0::str::StrView c) {
 
 // Integer value of an untyped literal expression (`1`, `-1`, `+1`).
 bool ae_lit_value(Generator* g, u32 id, i64& out) {
-    ast::AstNode* n = ast::ast_get(*g->unit, id);
+    ast::AstNode* n = g->unit->get(id);
     if n == null { return false; };
     if n->kind == ast::NodeKind::IntLit {
         if n->payload > 9223372036854775807 { return false; };
@@ -235,13 +235,13 @@ libAether::v0::str::StrView path_normalise(Generator* g, libAether::v0::str::Str
         };
     };
     text::TextBuf b = new_tb();
-    if is_abs { text::tb_putc(*g->arena, b, '/'); };
+    if is_abs { b.putc(*g->arena, '/'); };
     for (usize k = 0; k < n; k = k + 1) {
-        if k > 0 { text::tb_putc(*g->arena, b, '/'); };
-        text::tb_view_add(*g->arena, b, segs[k]);
+        if k > 0 { b.putc(*g->arena, '/'); };
+        b.view_add(*g->arena, segs[k]);
     };
     if n == 0 && !is_abs { return sv("."); };
-    return text::tb_view(b);
+    return b.view();
 };
 
 // Absolute, normalised form of `p` (relative paths are taken from the cwd).
@@ -255,32 +255,83 @@ libAether::v0::str::StrView abs_path(Generator* g, libAether::v0::str::StrView p
     c8* cwd = getcwd(cwdbuf, 1024);
     if cwd == null { return p; };
     text::TextBuf b = new_tb();
-    text::tb_str(*g->arena, b, cwd);
-    text::tb_putc(*g->arena, b, '/');
-    text::tb_view_add(*g->arena, b, p);
-    return path_normalise(g, text::tb_view(b));
+    b.str(*g->arena, cwd);
+    b.putc(*g->arena, '/');
+    b.view_add(*g->arena, p);
+    return path_normalise(g, b.view());
 };
 
 libAether::v0::str::StrView resolve_include(Generator* g, libAether::v0::str::StrView src_path, libAether::v0::str::StrView inc) {
     libAether::v0::str::StrView dir = path_dir(src_path);
     text::TextBuf b = new_tb();
     if dir.length > 0 {
-        text::tb_view_add(*g->arena, b, dir);
-        text::tb_putc(*g->arena, b, '/');
+        b.view_add(*g->arena, dir);
+        b.putc(*g->arena, '/');
     };
-    text::tb_view_add(*g->arena, b, inc);
-    return path_normalise(g, text::tb_view(b));
+    b.view_add(*g->arena, inc);
+    return path_normalise(g, b.view());
+};
+
+// Splits a normalised path into segments. Returns the count.
+usize path_segments(Generator* g, libAether::v0::str::StrView p, libAether::v0::str::StrView* segs) {
+    usize n = 0;
+    usize i = 0;
+    while i < p.length {
+        while i < p.length && (u8(p.data[i]) == 47 || u8(p.data[i]) == 92) { i = i + 1; };
+        usize st = i;
+        while i < p.length && u8(p.data[i]) != 47 && u8(p.data[i]) != 92 { i = i + 1; };
+        if i > st {
+            segs[n] = libAether::v0::str::slice(p, st, i);
+            n = n + 1;
+        };
+    };
+    return n;
+};
+
+// Relative path from directory `from_dir` to `to_path`, both resolved from
+// the current directory. Emits a path that compiles from the directory of
+// the generated C file, with no build-machine absolute path.
+libAether::v0::str::StrView path_relative(Generator* g, libAether::v0::str::StrView from_dir, libAether::v0::str::StrView to_path) {
+    libAether::v0::str::StrView a = path_normalise(g, abs_path(g, from_dir));
+    libAether::v0::str::StrView b = path_normalise(g, abs_path(g, to_path));
+    libAether::v0::str::StrView* sa = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(*g->arena, a.length + 2);
+    libAether::v0::str::StrView* sb = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(*g->arena, b.length + 2);
+    if sa == null || sb == null { return b; };
+    usize na = path_segments(g, a, sa);
+    usize nb = path_segments(g, b, sb);
+    usize common = 0;
+    while common < na && common < nb && libAether::v0::str::eq(sa[common], sb[common]) { common = common + 1; };
+    if common == 0 && na > 0 && nb > 0 { return b; };
+    text::TextBuf out = new_tb();
+    let wrote = false;
+    usize up = na - common;
+    usize k = 0;
+    while k < up {
+        if wrote { out.putc(*g->arena, '/'); };
+        out.str(*g->arena, "..");
+        wrote = true;
+        k = k + 1;
+    };
+    k = common;
+    while k < nb {
+        if wrote { out.putc(*g->arena, '/'); };
+        out.view_add(*g->arena, sb[k]);
+        wrote = true;
+        k = k + 1;
+    };
+    if !wrote { return sv("."); };
+    return out.view();
 };
 
 // ---------------------------------------------------------------- typedef registry
 
 libAether::v0::str::StrView fnptr_typedef(Generator* g, libAether::v0::str::StrView ret_c, libAether::v0::str::StrView args_c, u32 ref_flags) {
     text::TextBuf key = new_tb();
-    text::tb_str(*g->arena, key, "RT");
-    text::tb_view_add(*g->arena, key, ret_c);
-    text::tb_str(*g->arena, key, "AR");
-    text::tb_view_add(*g->arena, key, args_c);
-    libAether::v0::str::StrView ks = text::tb_view(key);
+    key.str(*g->arena, "RT");
+    key.view_add(*g->arena, ret_c);
+    key.str(*g->arena, "AR");
+    key.view_add(*g->arena, args_c);
+    libAether::v0::str::StrView ks = key.view();
     for (usize i = 0; i < g->fnptr_len; i = i + 1) {
         if libAether::v0::str::eq(g->fnptrs[i].sig, ks) {
             if ref_flags != 0 { g->fnptrs[i].ref_flags = ref_flags; };
@@ -288,18 +339,18 @@ libAether::v0::str::StrView fnptr_typedef(Generator* g, libAether::v0::str::StrV
         };
     };
     text::TextBuf cn = new_tb();
-    text::tb_str(*g->arena, cn, "__catpp_fn_");
-    text::tb_u32(*g->arena, cn, u32(g->fnptr_len));
-    libAether::v0::str::StrView cname = text::tb_view(cn);
+    cn.str(*g->arena, "__catpp_fn_");
+    cn.add_u32(*g->arena, u32(g->fnptr_len));
+    libAether::v0::str::StrView cname = cn.view();
     FnPtr rec = FnPtr { .sig = ks, .cname = cname, .ref_flags = ref_flags, .ret_c = ret_c };
     if !g->push_fnptr(*g->arena, rec) { return sv("void*"); };
-    text::tb_str(*g->arena, g->head, "typedef ");
-    text::tb_view_add(*g->arena, g->head, ret_c);
-    text::tb_str(*g->arena, g->head, " ");
-    text::tb_view_add(*g->arena, g->head, cname);
-    text::tb_str(*g->arena, g->head, "(");
-    text::tb_view_add(*g->arena, g->head, args_c);
-    text::tb_str(*g->arena, g->head, ");\n");
+    g->head.str(*g->arena, "typedef ");
+    g->head.view_add(*g->arena, ret_c);
+    g->head.str(*g->arena, " ");
+    g->head.view_add(*g->arena, cname);
+    g->head.str(*g->arena, "(");
+    g->head.view_add(*g->arena, args_c);
+    g->head.str(*g->arena, ");\n");
     return cname;
 };
 
@@ -312,12 +363,12 @@ bool starts_word_method(libAether::v0::str::StrView t) {
 
 libAether::v0::str::StrView mptr_type(Generator* g, bool bound, libAether::v0::str::StrView target_c, libAether::v0::str::StrView ret_c, libAether::v0::str::StrView args_c, u32 ref_flags) {
     text::TextBuf sk = new_tb();
-    if bound { text::tb_str(*g->arena, sk, "BM|"); }
-    else { text::tb_str(*g->arena, sk, "UM|"); text::tb_view_add(*g->arena, sk, target_c); text::tb_str(*g->arena, sk, "|"); };
-    text::tb_view_add(*g->arena, sk, ret_c);
-    text::tb_str(*g->arena, sk, "|");
-    text::tb_view_add(*g->arena, sk, args_c);
-    libAether::v0::str::StrView sig = text::tb_view(sk);
+    if bound { sk.str(*g->arena, "BM|"); }
+    else { sk.str(*g->arena, "UM|"); sk.view_add(*g->arena, target_c); sk.str(*g->arena, "|"); };
+    sk.view_add(*g->arena, ret_c);
+    sk.str(*g->arena, "|");
+    sk.view_add(*g->arena, args_c);
+    libAether::v0::str::StrView sig = sk.view();
     for (usize i = 0; i < g->mptr_len; i = i + 1) {
         if libAether::v0::str::eq(g->mptrs[i].sig, sig) {
             if ref_flags != 0 { g->mptrs[i].ref_flags = ref_flags; };
@@ -327,34 +378,34 @@ libAether::v0::str::StrView mptr_type(Generator* g, bool bound, libAether::v0::s
     u32 n = u32(g->mptr_len);
     libAether::v0::str::StrView ctype = emptyv();
     libAether::v0::str::StrView mfn = emptyv();
-    if g->mptr_len == 0 { text::tb_str(*g->arena, g->head, "static void __catpp_null_function_call(void) { abort(); }\n"); };
+    if g->mptr_len == 0 { g->head.str(*g->arena, "static void __catpp_null_function_call(void) { abort(); }\n"); };
     if bound {
         text::TextBuf nb = new_tb();
-        text::tb_str(*g->arena, nb, "__catpp_mfn_");
-        text::tb_u32(*g->arena, nb, n);
-        mfn = text::tb_view(nb);
+        nb.str(*g->arena, "__catpp_mfn_");
+        nb.add_u32(*g->arena, n);
+        mfn = nb.view();
         text::TextBuf bb = new_tb();
-        text::tb_str(*g->arena, bb, "__catpp_bm_");
-        text::tb_u32(*g->arena, bb, n);
-        ctype = text::tb_view(bb);
-        text::tb_str(*g->arena, g->head, "typedef ");
-        text::tb_view_add(*g->arena, g->head, ret_c);
-        text::tb_str(*g->arena, g->head, " (*");
-        text::tb_view_add(*g->arena, g->head, mfn);
-        text::tb_str(*g->arena, g->head, ")(void*");
-        if args_c.length > 0 && !eqc(args_c, "void") { text::tb_str(*g->arena, g->head, ", "); text::tb_view_add(*g->arena, g->head, args_c); };
-        text::tb_str(*g->arena, g->head, ");\n");
-        text::tb_str(*g->arena, g->head, "typedef struct { ");
-        text::tb_view_add(*g->arena, g->head, mfn);
-        text::tb_str(*g->arena, g->head, " fn; void* obj; } ");
-        text::tb_view_add(*g->arena, g->head, ctype);
-        text::tb_str(*g->arena, g->head, ";\n");
+        bb.str(*g->arena, "__catpp_bm_");
+        bb.add_u32(*g->arena, n);
+        ctype = bb.view();
+        g->head.str(*g->arena, "typedef ");
+        g->head.view_add(*g->arena, ret_c);
+        g->head.str(*g->arena, " (*");
+        g->head.view_add(*g->arena, mfn);
+        g->head.str(*g->arena, ")(void*");
+        if args_c.length > 0 && !eqc(args_c, "void") { g->head.str(*g->arena, ", "); g->head.view_add(*g->arena, args_c); };
+        g->head.str(*g->arena, ");\n");
+        g->head.str(*g->arena, "typedef struct { ");
+        g->head.view_add(*g->arena, mfn);
+        g->head.str(*g->arena, " fn; void* obj; } ");
+        g->head.view_add(*g->arena, ctype);
+        g->head.str(*g->arena, ";\n");
     } else {
         text::TextBuf ab = new_tb();
-        text::tb_view_add(*g->arena, ab, target_c);
-        text::tb_str(*g->arena, ab, "*");
-        if args_c.length > 0 && !eqc(args_c, "void") { text::tb_str(*g->arena, ab, ", "); text::tb_view_add(*g->arena, ab, args_c); };
-        libAether::v0::str::StrView fn = fnptr_typedef(g, ret_c, text::tb_view(ab), 0);
+        ab.view_add(*g->arena, target_c);
+        ab.str(*g->arena, "*");
+        if args_c.length > 0 && !eqc(args_c, "void") { ab.str(*g->arena, ", "); ab.view_add(*g->arena, args_c); };
+        libAether::v0::str::StrView fn = fnptr_typedef(g, ret_c, ab.view(), 0);
         ctype = cat_c(g, fn, "*", emptyv());
         mfn = fn;
     };
@@ -381,15 +432,15 @@ libAether::v0::str::StrView mptr_ctype_of(Generator* g, libAether::v0::str::StrV
     while pi < tt.call_params.len {
         libAether::v0::str::StrView pt = tt.call_params.items[pi];
         if pt.length > 0 {
-            if nargs > 0 { text::tb_str(*g->arena, ab, ", "); };
-            text::tb_view_add(*g->arena, ab, ctype_of(g, pt, scope, span_node));
+            if nargs > 0 { ab.str(*g->arena, ", "); };
+            ab.view_add(*g->arena, ctype_of(g, pt, scope, span_node));
             if type_is_ref(g, pt) { refflags = refflags + refbit; };
             nargs = nargs + 1;
             refbit = refbit * 2;
         };
         pi = pi + 1;
     };
-    libAether::v0::str::StrView args_c = text::tb_view(ab);
+    libAether::v0::str::StrView args_c = ab.view();
     if nargs == 0 { args_c = sv("void"); };
     return mptr_type(g, bound, target_c, ret_c, args_c, refflags);
 };
@@ -417,16 +468,16 @@ libAether::v0::str::StrView arr_typedef(Generator* g, libAether::v0::str::StrVie
         if libAether::v0::str::eq(g->arrts[i].elem, elem_c) { return g->arrts[i].cname; };
     };
     text::TextBuf cn = new_tb();
-    text::tb_str(*g->arena, cn, "__catpp_arr_");
-    text::tb_u32(*g->arena, cn, u32(g->arrt_len));
-    libAether::v0::str::StrView cname = text::tb_view(cn);
+    cn.str(*g->arena, "__catpp_arr_");
+    cn.add_u32(*g->arena, u32(g->arrt_len));
+    libAether::v0::str::StrView cname = cn.view();
     ArrT rec = ArrT { .elem = elem_c, .length = emptyv(), .cname = cname };
     if !g->push_arrt(*g->arena, rec) { return sv("void*"); };
-    text::tb_str(*g->arena, g->head, "typedef struct { ");
-    text::tb_view_add(*g->arena, g->head, elem_c);
-    text::tb_str(*g->arena, g->head, "* data; size_t length; } ");
-    text::tb_view_add(*g->arena, g->head, cname);
-    text::tb_str(*g->arena, g->head, ";\n");
+    g->head.str(*g->arena, "typedef struct { ");
+    g->head.view_add(*g->arena, elem_c);
+    g->head.str(*g->arena, "* data; size_t length; } ");
+    g->head.view_add(*g->arena, cname);
+    g->head.str(*g->arena, ";\n");
     return cname;
 };
 
@@ -435,16 +486,16 @@ libAether::v0::str::StrView tup_typedef(Generator* g, libAether::v0::str::StrVie
         if libAether::v0::str::eq(g->tupts[i].fields, fields_c) { return g->tupts[i].cname; };
     };
     text::TextBuf cn = new_tb();
-    text::tb_str(*g->arena, cn, "__catpp_tup_");
-    text::tb_u32(*g->arena, cn, u32(g->tupt_len));
-    libAether::v0::str::StrView cname = text::tb_view(cn);
+    cn.str(*g->arena, "__catpp_tup_");
+    cn.add_u32(*g->arena, u32(g->tupt_len));
+    libAether::v0::str::StrView cname = cn.view();
     TupT rec = TupT { .fields = fields_c, .cname = cname };
     if !g->push_tupt(*g->arena, rec) { return sv("void*"); };
-    text::tb_str(*g->arena, g->head, "typedef struct { ");
-    text::tb_view_add(*g->arena, g->head, fields_c);
-    text::tb_str(*g->arena, g->head, " } ");
-    text::tb_view_add(*g->arena, g->head, cname);
-    text::tb_str(*g->arena, g->head, ";\n");
+    g->head.str(*g->arena, "typedef struct { ");
+    g->head.view_add(*g->arena, fields_c);
+    g->head.str(*g->arena, " } ");
+    g->head.view_add(*g->arena, cname);
+    g->head.str(*g->arena, ";\n");
     return cname;
 };
 
@@ -526,12 +577,12 @@ usize parse_gen_params(Generator* g, libAether::v0::str::StrView t2, libAether::
 // value parameters (`N: u32`); `isarr` marks variadic type-array parameters
 // (`Ts: type[]` / `Ts: types[]`) that consume all remaining type arguments.
 usize collect_fn_params(Generator* g, u32 fn_node, libAether::v0::str::StrView* names, bool* isvals, bool* isarr, usize cap) {
-    ast::AstNode* fn = ast::ast_get(*g->unit, fn_node);
+    ast::AstNode* fn = g->unit->get(fn_node);
     if fn == null { return 0; };
     usize n = 0;
     u32 ch = fn->first_child;
     while ch != 0 {
-        ast::AstNode* c = ast::ast_get(*g->unit, ch);
+        ast::AstNode* c = g->unit->get(ch);
         if c == null { break; };
         if c->kind == ast::NodeKind::TypeParam {
             if n < cap {

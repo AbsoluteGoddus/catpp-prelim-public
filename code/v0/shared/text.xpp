@@ -32,54 +32,177 @@ pub struct TextBuf {
             cap = c;
         };
     };
-};
 
-pub void tb_init(TextBuf& b) {
-    b.data = null;
-    b.len = 0;
-    b.cap = 0;
-};
-
-pub void tb_clear(TextBuf& b) {
-    b.len = 0;
-    if b.data != null { b.data[0] = 0; };
-};
-
-pub void tb_putc(libAether::v0::alloc::Arena& a, TextBuf& b, c8 ch) {
-    if b.data != null && b.len + 2 <= b.cap {
-        b.data[b.len] = ch;
-        b.len = b.len + 1;
-        b.data[b.len] = 0;
-        return;
+    void init() {
+        using this;
+        data = null;
+        len = 0;
+        cap = 0;
     };
-    b.reserve(a, b.len + 2);
-    if b.data == null { return; };
-    b.data[b.len] = ch;
-    b.len = b.len + 1;
-    b.data[b.len] = 0;
-};
 
-pub void tb_append(libAether::v0::alloc::Arena& a, TextBuf& b, c8* s, usize n) {
-    if n == 0 || s == null { return; };
-    if b.data != null && b.len + n + 2 <= b.cap {
-        if n <= 16 {
-            usize i = 0;
-            while i < n { b.data[b.len + i] = s[i]; i = i + 1; };
-        } else {
-            memcpy((void*)(b.data + b.len), (void*)s, n);
+    void clear() {
+        using this;
+        len = 0;
+        if data != null { data[0] = 0; };
+    };
+
+    void putc(libAether::v0::alloc::Arena& a, c8 ch) {
+        using this;
+        if data != null && len + 2 <= cap {
+            data[len] = ch;
+            len = len + 1;
+            data[len] = 0;
+            return;
         };
-        b.len = b.len + n;
-        b.data[b.len] = 0;
-        return;
+        this.reserve(a, len + 2);
+        if data == null { return; };
+        data[len] = ch;
+        len = len + 1;
+        data[len] = 0;
     };
-    b.reserve(a, b.len + n + 2);
-    if b.data == null { return; };
-    memcpy((void*)(b.data + b.len), (void*)s, n);
-    b.len = b.len + n;
-    b.data[b.len] = 0;
+
+    void append(libAether::v0::alloc::Arena& a, c8* s, usize n) {
+        using this;
+        if n == 0 || s == null { return; };
+        if data != null && len + n + 2 <= cap {
+            if n <= 16 {
+                usize i = 0;
+                while i < n { data[len + i] = s[i]; i = i + 1; };
+            } else {
+                memcpy((void*)(data + len), (void*)s, n);
+            };
+            len = len + n;
+            data[len] = 0;
+            return;
+        };
+        this.reserve(a, len + n + 2);
+        if data == null { return; };
+        memcpy((void*)(data + len), (void*)s, n);
+        len = len + n;
+        data[len] = 0;
+    };
+
+    void str(libAether::v0::alloc::Arena& a, c8* s) {
+        if s == null { return; };
+        this.append(a, s, libAether::v0::str::cstr_len(s));
+    };
+
+    void view_add(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView v) {
+        this.append(a, v.data, v.length);
+    };
+
+    libAether::v0::str::StrView view() {
+        using this;
+        return libAether::v0::str::StrView { .data = data, .length = len };
+    };
+
+    void add_u64(libAether::v0::alloc::Arena& a, u64 v) {
+        if v == 0 {
+            this.putc(a, '0');
+            return;
+        };
+        u64 div = 1;
+        while div <= v / 10 {
+            div = div * 10;
+        };
+        while div > 0 {
+            u64 d = v / div;
+            this.putc(a, c8(48 + d));
+            v = v % div;
+            div = div / 10;
+        };
+    };
+
+    void add_u32(libAether::v0::alloc::Arena& a, u32 v) {
+        this.add_u64(a, u64(v));
+    };
+
+    void add_i64(libAether::v0::alloc::Arena& a, i64 v) {
+        if v < 0 {
+            this.putc(a, '-');
+            u64 mag = u64(0) - u64(v);
+            this.add_u64(a, mag);
+            return;
+        };
+        this.add_u64(a, u64(v));
+    };
+
+    void add_bool(libAether::v0::alloc::Arena& a, bool v) {
+        if v { this.str(a, "true"); return; };
+        this.str(a, "false");
+    };
+
+    void escape_human(libAether::v0::alloc::Arena& a, c8* s, usize n) {
+        for (usize i = 0; i < n; i = i + 1) {
+            u8 c = u8(s[i]);
+            if c == 92 { this.str(a, "\\\\"); }
+            else if c == 9 { this.str(a, "\\t"); }
+            else if c == 13 { this.str(a, "\\r"); }
+            else if c == 10 { this.str(a, "\\n"); }
+            else { this.putc(a, c8(c)); };
+        };
+    };
+
+    void json_string(libAether::v0::alloc::Arena& a, c8* s, usize n) {
+        this.putc(a, '"');
+        for (usize i = 0; i < n; i = i + 1) {
+            u8 c = u8(s[i]);
+            if c == 34 { this.str(a, "\\\""); }
+            else if c == 92 { this.str(a, "\\\\"); }
+            else if c == 10 { this.str(a, "\\n"); }
+            else if c == 13 { this.str(a, "\\r"); }
+            else if c == 9 { this.str(a, "\\t"); }
+            else if c == 8 { this.str(a, "\\b"); }
+            else if c == 12 { this.str(a, "\\f"); }
+            else if c < 32 {
+                this.str(a, "\\u00");
+                this.putc(a, c8(tb_digit(u64(c / 16))));
+                this.putc(a, c8(tb_digit(u64(c % 16))));
+            }
+            else { this.putc(a, c8(c)); };
+        };
+        this.putc(a, '"');
+    };
+
+    void json_escape(libAether::v0::alloc::Arena& a, c8* s, usize n) {
+        for (usize i = 0; i < n; i = i + 1) {
+            u8 c = u8(s[i]);
+            if c == 34 { this.str(a, "\\\""); }
+            else if c == 92 { this.str(a, "\\\\"); }
+            else if c == 10 { this.str(a, "\\n"); }
+            else if c == 13 { this.str(a, "\\r"); }
+            else if c == 9 { this.str(a, "\\t"); }
+            else if c == 8 { this.str(a, "\\b"); }
+            else if c == 12 { this.str(a, "\\f"); }
+            else if c < 32 {
+                this.str(a, "\\u00");
+                this.putc(a, c8(tb_digit(u64(c / 16))));
+                this.putc(a, c8(tb_digit(u64(c % 16))));
+            }
+            else { this.putc(a, c8(c)); };
+        };
+    };
+
+    void add_f64(libAether::v0::alloc::Arena& a, f64 v) {
+        let neg = false;
+        if v < 0.0 { neg = true; v = 0.0 - v; };
+        if neg { this.putc(a, '-'); };
+        u64 ip = u64(v);
+        this.add_u64(a, ip);
+        this.putc(a, '.');
+        f64 frac = v - f64(ip);
+        for (i32 k = 0; k < 9; k = k + 1) {
+            frac = frac * 10.0;
+            i32 d = i32(frac);
+            if d < 0 { d = 0; };
+            if d > 9 { d = 9; };
+            this.putc(a, c8(48 + d));
+            frac = frac - f64(d);
+        };
+    };
 };
 
-// True when `v` equals the C string `s`. Reads at most `v.length` bytes of `s`.
+// Free forwarding wrappers kept for call sites outside this file.
 pub bool sv_eq_cstr(libAether::v0::str::StrView v, c8* s) {
     for (usize i = 0; i < v.length; i = i + 1) {
         if s[i] == 0 || v.data[i] != s[i] { return false; };
@@ -87,7 +210,6 @@ pub bool sv_eq_cstr(libAether::v0::str::StrView v, c8* s) {
     return s[v.length] == 0;
 };
 
-// True when `v` starts with the C string `s`.
 pub bool sv_starts_with_cstr(libAether::v0::str::StrView v, c8* s) {
     for (usize i = 0; i < v.length; i = i + 1) {
         if s[i] == 0 { return true; };
@@ -96,134 +218,9 @@ pub bool sv_starts_with_cstr(libAether::v0::str::StrView v, c8* s) {
     return s[v.length] == 0;
 };
 
-pub void tb_str(libAether::v0::alloc::Arena& a, TextBuf& b, c8* s) {
-    if s == null { return; };
-    tb_append(a, b, s, libAether::v0::str::cstr_len(s));
-};
-
-pub void tb_view_add(libAether::v0::alloc::Arena& a, TextBuf& b, libAether::v0::str::StrView v) {
-    tb_append(a, b, v.data, v.length);
-};
-
-pub libAether::v0::str::StrView tb_view(TextBuf& b) {
-    return libAether::v0::str::StrView { .data = b.data, .length = b.len };
-};
-
 pub u8 tb_digit(u64 v) {
     if v < 10 { return u8(48 + v); };
     return u8(97 + (v - 10));
 };
 
-// Appends `v` in decimal.
-pub void tb_u64(libAether::v0::alloc::Arena& a, TextBuf& b, u64 v) {
-    if v == 0 {
-        tb_putc(a, b, '0');
-        return;
-    };
-    u64 div = 1;
-    while div <= v / 10 {
-        div = div * 10;
-    };
-    while div > 0 {
-        u64 d = v / div;
-        tb_putc(a, b, c8(48 + d));
-        v = v % div;
-        div = div / 10;
-    };
-};
-
-pub void tb_u32(libAether::v0::alloc::Arena& a, TextBuf& b, u32 v) {
-    tb_u64(a, b, u64(v));
-};
-
-pub void tb_i64(libAether::v0::alloc::Arena& a, TextBuf& b, i64 v) {
-    if v < 0 {
-        tb_putc(a, b, '-');
-        u64 mag = u64(0) - u64(v);
-        tb_u64(a, b, mag);
-        return;
-    };
-    tb_u64(a, b, u64(v));
-};
-
-pub void tb_bool(libAether::v0::alloc::Arena& a, TextBuf& b, bool v) {
-    if v { tb_str(a, b, "true"); return; };
-    tb_str(a, b, "false");
-};
-
-// Appends raw text with control characters escaped for the human token dump:
-// backslash, tab, CR, LF. Other bytes pass through.
-pub void tb_escape_human(libAether::v0::alloc::Arena& a, TextBuf& b, c8* s, usize n) {
-    for (usize i = 0; i < n; i = i + 1) {
-        u8 c = u8(s[i]);
-        if c == 92 { tb_str(a, b, "\\\\"); }
-        else if c == 9 { tb_str(a, b, "\\t"); }
-        else if c == 13 { tb_str(a, b, "\\r"); }
-        else if c == 10 { tb_str(a, b, "\\n"); }
-        else { tb_putc(a, b, c8(c)); };
-    };
-};
-
-// Appends a JSON string literal (with the surrounding quotes) for `s`.
-// UTF-8 bytes above 0x1F pass through unchanged.
-pub void tb_json_string(libAether::v0::alloc::Arena& a, TextBuf& b, c8* s, usize n) {
-    tb_putc(a, b, '"');
-    for (usize i = 0; i < n; i = i + 1) {
-        u8 c = u8(s[i]);
-        if c == 34 { tb_str(a, b, "\\\""); }
-        else if c == 92 { tb_str(a, b, "\\\\"); }
-        else if c == 10 { tb_str(a, b, "\\n"); }
-        else if c == 13 { tb_str(a, b, "\\r"); }
-        else if c == 9 { tb_str(a, b, "\\t"); }
-        else if c == 8 { tb_str(a, b, "\\b"); }
-        else if c == 12 { tb_str(a, b, "\\f"); }
-        else if c < 32 {
-            tb_str(a, b, "\\u00");
-            tb_putc(a, b, c8(tb_digit(u64(c / 16))));
-            tb_putc(a, b, c8(tb_digit(u64(c % 16))));
-        }
-        else { tb_putc(a, b, c8(c)); };
-    };
-    tb_putc(a, b, '"');
-};
-
-// Appends `s` with JSON escaping, without the surrounding quotes.
-pub void tb_json_escape(libAether::v0::alloc::Arena& a, TextBuf& b, c8* s, usize n) {
-    for (usize i = 0; i < n; i = i + 1) {
-        u8 c = u8(s[i]);
-        if c == 34 { tb_str(a, b, "\\\""); }
-        else if c == 92 { tb_str(a, b, "\\\\"); }
-        else if c == 10 { tb_str(a, b, "\\n"); }
-        else if c == 13 { tb_str(a, b, "\\r"); }
-        else if c == 9 { tb_str(a, b, "\\t"); }
-        else if c == 8 { tb_str(a, b, "\\b"); }
-        else if c == 12 { tb_str(a, b, "\\f"); }
-        else if c < 32 {
-            tb_str(a, b, "\\u00");
-            tb_putc(a, b, c8(tb_digit(u64(c / 16))));
-            tb_putc(a, b, c8(tb_digit(u64(c % 16))));
-        }
-        else { tb_putc(a, b, c8(c)); };
-    };
-};
-
-// Appends a float as a C double literal text. Uses 9 fraction digits so the
-// output is stable and valid in C (for example `3.500000000`).
-pub void tb_f64(libAether::v0::alloc::Arena& a, TextBuf& b, f64 v) {
-    let neg = false;
-    if v < 0.0 { neg = true; v = 0.0 - v; };
-    if neg { tb_putc(a, b, '-'); };
-    u64 ip = u64(v);
-    tb_u64(a, b, ip);
-    tb_putc(a, b, '.');
-    f64 frac = v - f64(ip);
-    for (i32 k = 0; k < 9; k = k + 1) {
-        frac = frac * 10.0;
-        i32 d = i32(frac);
-        if d < 0 { d = 0; };
-        if d > 9 { d = 9; };
-        tb_putc(a, b, c8(48 + d));
-        frac = frac - f64(d);
-    };
-};
 };

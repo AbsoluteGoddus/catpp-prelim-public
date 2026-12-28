@@ -69,7 +69,7 @@ static void catpp_free(void* p) {
 
 /* Reads a whole file into malloc memory with a trailing NUL. Returns NULL on
  * failure. *out_len is the byte count without the NUL. */
-static char* catpp_read_file(const char* path, unsigned long long* out_len) {
+static char* catpp_read_file(const char* path, uint64_t* out_len) {
     FILE* f;
     long sz;
     char* buf;
@@ -103,7 +103,7 @@ static char* catpp_read_file(const char* path, unsigned long long* out_len) {
     fclose(f);
     buf[got] = '\0';
     if (out_len != NULL) {
-        *out_len = (unsigned long long)got;
+        *out_len = (uint64_t)got;
     }
     return buf;
 }
@@ -213,7 +213,7 @@ __declspec(dllimport) int __stdcall MoveFileExA();
 
 /* File size and modification stamp for the parsed-include cache. Returns 1 on
  * success. mtime uses 100 ns ticks on Windows and nanoseconds elsewhere. */
-static int catpp_file_stamp(const char* path, unsigned long long* out_size, unsigned long long* out_mtime) {
+static int catpp_file_stamp(const char* path, uint64_t* out_size, uint64_t* out_mtime) {
     if (path == NULL || out_size == NULL || out_mtime == NULL) {
         return 0;
     }
@@ -223,19 +223,19 @@ static int catpp_file_stamp(const char* path, unsigned long long* out_size, unsi
     if (!GetFileAttributesExA(path, 0, &d)) {
         return 0;
     }
-    *out_size = ((unsigned long long)d.size_hi << 32) | (unsigned long long)d.size_lo;
-    *out_mtime = ((unsigned long long)d.wtime.hi << 32) | (unsigned long long)d.wtime.lo;
+    *out_size = ((uint64_t)d.size_hi << 32) | (uint64_t)d.size_lo;
+    *out_mtime = ((uint64_t)d.wtime.hi << 32) | (uint64_t)d.wtime.lo;
     return 1;
 #else
     struct stat st;
     if (stat(path, &st) != 0) {
         return 0;
     }
-    *out_size = (unsigned long long)st.st_size;
+    *out_size = (uint64_t)st.st_size;
 #if defined(__APPLE__)
-    *out_mtime = (unsigned long long)st.st_mtimespec.tv_sec * 1000000000ULL + (unsigned long long)st.st_mtimespec.tv_nsec;
+    *out_mtime = (uint64_t)st.st_mtimespec.tv_sec * 1000000000ULL + (uint64_t)st.st_mtimespec.tv_nsec;
 #else
-    *out_mtime = (unsigned long long)st.st_mtim.tv_sec * 1000000000ULL + (unsigned long long)st.st_mtim.tv_nsec;
+    *out_mtime = (uint64_t)st.st_mtim.tv_sec * 1000000000ULL + (uint64_t)st.st_mtim.tv_nsec;
 #endif
     return 1;
 #endif
@@ -308,7 +308,7 @@ static char* catpp_cache_path(const char* dir, const char* name) {
 }
 
 /* Reads one cache entry. Returns malloc bytes and length, or NULL. */
-static char* catpp_cache_read_file(const char* dir, const char* name, unsigned long long* out_len) {
+static char* catpp_cache_read_file(const char* dir, const char* name, uint64_t* out_len) {
     char* path = catpp_cache_path(dir, name);
     char* data;
     if (path == NULL) {
@@ -354,17 +354,17 @@ static int catpp_cache_write_file(const char* dir, const char* name, const unsig
     return rc;
 }
 
-static int catpp_view_offset(const char* p, unsigned long long len, const char* base, unsigned long long base_len, unsigned long long* out_off) {
+static int catpp_view_offset(const char* p, uint64_t len, const char* base, uint64_t base_len, uint64_t* out_off) {
     if (p == NULL || base == NULL || out_off == NULL) {
         return 0;
     }
     if (p < base || p > base + base_len) {
         return 0;
     }
-    if (len > (unsigned long long)(base + base_len - p)) {
+    if (len > (uint64_t)(base + base_len - p)) {
         return 0;
     }
-    *out_off = (unsigned long long)(p - base);
+    *out_off = (uint64_t)(p - base);
     return 1;
 }
 
@@ -549,7 +549,7 @@ static char* catpp_path_join_ext(const char* dir, const char* name, const char* 
 /* Reads the first line of a file into new malloc memory, trimmed of \r and \n.
  * Returns NULL when the file cannot be read. */
 static char* catpp_read_trimmed(const char* path) {
-    unsigned long long len = 0;
+    uint64_t len = 0;
     char* buf = catpp_read_file(path, &len);
     if (buf == NULL) {
         return NULL;
@@ -1562,7 +1562,7 @@ static unsigned long long catpp_now_ms(void) {
 }
 
 static int catpp_copy_file(const char* src, const char* dst) {
-    unsigned long long len = 0;
+    uint64_t len = 0;
     char* data;
     int rc;
     if (src == NULL || dst == NULL) { return -1; }
@@ -1576,8 +1576,8 @@ static int catpp_copy_file(const char* src, const char* dst) {
 static int catpp_link_valid(const char* stamp_path, const char* exe, const char* key) {
     FILE* f;
     char buf[256];
-    unsigned long long size = 0;
-    unsigned long long mtime = 0;
+    uint64_t size = 0;
+    uint64_t mtime = 0;
     unsigned long long ssize = 0;
     unsigned long long smtime = 0;
     char kbuf[160];
@@ -1592,13 +1592,13 @@ static int catpp_link_valid(const char* stamp_path, const char* exe, const char*
 }
 
 static int catpp_link_record(const char* stamp_path, const char* exe, const char* key) {
-    unsigned long long size = 0;
-    unsigned long long mtime = 0;
+    uint64_t size = 0;
+    uint64_t mtime = 0;
     char buf[512];
     int n;
     if (stamp_path == NULL || exe == NULL || key == NULL) { return -1; }
     if (catpp_file_stamp(exe, &size, &mtime) != 1) { return -1; }
-    n = snprintf(buf, sizeof(buf), "%s %llu %llu\n", key, size, mtime);
+    n = snprintf(buf, sizeof(buf), "%s %llu %llu\n", key, (unsigned long long)size, (unsigned long long)mtime);
     if (n <= 0 || n >= (int)sizeof(buf)) { return -1; }
     return catpp_write_file(stamp_path, buf, (unsigned long long)n);
 }

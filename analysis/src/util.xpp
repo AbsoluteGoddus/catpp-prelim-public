@@ -1,0 +1,328 @@
+// Shared helpers for the X++ analysis engine: strings, paths, positions, JSON
+// output and timing.
+pub module util {
+    workspace::JsonWriter jw;
+    @static_root: true;
+
+pub extern("C") {
+    i32 analysis_binary_stdio();
+    i64 analysis_read_stdin_line(c8* buf, u64 cap);
+    i32 analysis_write_stdout(c8* buf, u64 len);
+    i64 analysis_now_us();
+    c8** analysis_scan_xpp(c8* root, u64* count);
+    void analysis_free_scan(c8** items, u64 count);
+    i32 analysis_path_exists(c8* path);
+    i32 analysis_make_dir(c8* path);
+};
+
+pub libAether::v0::str::StrView esv() {
+    return libAether::v0::str::StrView { .data = "", .length = 0 };
+};
+pub libAether::v0::str::StrView csv(c8* s) {
+    return libAether::v0::str::from_cstr(s);
+};
+pub bool sv_eq(libAether::v0::str::StrView a, libAether::v0::str::StrView b) {
+    return libAether::v0::str::eq(a, b);
+};
+pub bool seqc(libAether::v0::str::StrView a, c8* b) {
+    return text::sv_eq_cstr(a, b);
+};
+pub bool sv_starts(libAether::v0::str::StrView a, libAether::v0::str::StrView pre) {
+    return libAether::v0::str::starts_with(a, pre);
+};
+pub bool sv_starts_c(libAether::v0::str::StrView a, c8* pre) {
+    return text::sv_starts_with_cstr(a, pre);
+};
+pub bool sv_contains_c(libAether::v0::str::StrView a, c8* needle) {
+    let nlen = libAether::v0::str::cstr_len(needle);
+    if usize(nlen) == 0 { return true; };
+    if usize(nlen) > a.length { return false; };
+    for (usize i = 0; i + usize(nlen) <= a.length; i = i + 1) {
+        let ok = true;
+        for (usize k = 0; k < usize(nlen); k = k + 1) {
+            if a.data[i + k] != needle[k] { ok = false; break; };
+        };
+        if ok { return true; };
+    };
+    return false;
+};
+pub libAether::v0::str::StrView sv_trim(libAether::v0::str::StrView s) {
+    let a = usize(0);
+    let b = s.length;
+    while a < b && (s.data[a] == 32 || s.data[a] == 9 || s.data[a] == 13 || s.data[a] == 10) { a = a + 1; };
+    while b > a && (s.data[b - 1] == 32 || s.data[b - 1] == 9 || s.data[b - 1] == 13 || s.data[b - 1] == 10) { b = b - 1; };
+    return libAether::v0::str::slice(s, a, b);
+};
+pub c8* cstr_dup(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView v) {
+    u8* raw = libAether::v0::alloc::arena_alloc_bytes(a, v.length + 1, 1);
+    if raw == null { return ""; };
+    for (usize i = 0; i < v.length; i = i + 1) { raw[i] = u8(v.data[i]); };
+    raw[v.length] = 0;
+    return (c8*)raw;
+};
+pub libAether::v0::str::StrView dup_sv(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView v) {
+    if v.length == 0 { return esv(); };
+    c8* p = cstr_dup(a, v);
+    return libAether::v0::str::StrView { .data = p, .length = v.length };
+};
+pub libAether::v0::str::StrView concat2(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView x, libAether::v0::str::StrView y) {
+    text::TextBuf b;
+    b.init();
+    b.view_add(a, x);
+    b.view_add(a, y);
+    return dup_sv(a, b.view());
+};
+pub libAether::v0::str::StrView concat3(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView x, libAether::v0::str::StrView y, libAether::v0::str::StrView z) {
+    text::TextBuf b;
+    b.init();
+    b.view_add(a, x);
+    b.view_add(a, y);
+    b.view_add(a, z);
+    return dup_sv(a, b.view());
+};
+
+// ---------------------------------------------------------------- output / json
+
+pub void o_str(libAether::v0::alloc::Arena& a, text::TextBuf& b, c8* s) {
+    b.str(a, s);
+};
+pub void o_sv(libAether::v0::alloc::Arena& a, text::TextBuf& b, libAether::v0::str::StrView s) {
+    b.json_string(a, s.data, s.length);
+};
+pub void o_num(libAether::v0::alloc::Arena& a, text::TextBuf& b, i64 v) {
+    b.add_i64(a, v);
+};
+pub void o_bool(libAether::v0::alloc::Arena& a, text::TextBuf& b, bool v) {
+    if v { b.str(a, "true"); } else { b.str(a, "false"); };
+};
+pub void o_key(libAether::v0::alloc::Arena& a, text::TextBuf& b, c8* key) {
+    b.json_string(a, key, libAether::v0::str::cstr_len(key));
+    b.putc(a, ':');
+};
+pub libAether::v0::str::StrView out_str(libAether::v0::alloc::Arena& a, text::TextBuf& b) {
+    return dup_sv(a, b.view());
+};
+
+// ---------------------------------------------------------------- files
+
+pub bool read_text(c8* path, libAether::v0::str::StrView& out) {
+    libAether::v0::io::FileText ft = libAether::v0::io::read_file(path);
+    if !ft.ok { out = esv(); return false; };
+    out = libAether::v0::str::StrView { .data = (c8*)ft.data, .length = ft.len };
+    return true;
+};
+pub bool write_text(c8* path, libAether::v0::str::StrView data) {
+    return libAether::v0::io::write_file(path, (u8*)data.data, data.length);
+};
+pub void out_text(libAether::v0::str::StrView v) {
+    libAether::v0::io::out_n(v.data, v.length);
+};
+pub void err_text(libAether::v0::str::StrView v) {
+    libAether::v0::io::err_n(v.data, v.length);
+};
+pub void write_stdout(libAether::v0::str::StrView v) {
+    analysis_write_stdout(v.data, u64(v.length));
+};
+
+// ---------------------------------------------------------------- paths
+
+pub bool is_sep(u8 c) {
+    return c == 47 || c == 92;
+};
+pub libAether::v0::str::StrView path_dir(c8* path) {
+    libAether::v0::str::StrView p = csv(path);
+    let last = i64(-1);
+    for (usize i = 0; i < p.length; i = i + 1) {
+        if is_sep(u8(p.data[i])) { last = i64(i); };
+    };
+    if last < 0 { return esv(); };
+    return libAether::v0::str::slice(p, 0, usize(last) + 1);
+};
+pub libAether::v0::str::StrView path_base(libAether::v0::str::StrView p) {
+    let start = usize(0);
+    for (usize i = 0; i < p.length; i = i + 1) {
+        if is_sep(u8(p.data[i])) { start = i + 1; };
+    };
+    return libAether::v0::str::slice(p, start, p.length);
+};
+pub libAether::v0::str::StrView path_stem(libAether::v0::str::StrView p) {
+    libAether::v0::str::StrView base = path_base(p);
+    let dot = base.length;
+    for (usize i = 0; i < base.length; i = i + 1) {
+        if base.data[i] == 46 { dot = i; };
+    };
+    return libAether::v0::str::slice(base, 0, dot);
+};
+// Normalises slashes to '/', removes `.` segments and resolves `..`.
+pub libAether::v0::str::StrView normalize_path(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView p) {
+    text::TextBuf out;
+    out.init();
+    usize i = usize(0);
+    let abs = false;
+    if p.length > 0 && is_sep(u8(p.data[0])) { abs = true; i = 1; };
+    if p.length >= 2 && p.data[1] == 58 {
+        out.putc(a, p.data[0]);
+        out.putc(a, ':');
+        i = 2;
+        if i < p.length && is_sep(u8(p.data[i])) { abs = true; i = i + 1; } else { abs = false; };
+    };
+    if abs { out.putc(a, '/'); };
+    let prefix_len = out.len;
+    u32 cap = 256;
+    u32* stack = libAether::v0::alloc::arena_alloc_type<u32>(a, usize(cap));
+    let top = u32(0);
+    while i < p.length {
+        while i < p.length && is_sep(u8(p.data[i])) { i = i + 1; };
+        let start = i;
+        while i < p.length && !is_sep(u8(p.data[i])) { i = i + 1; };
+        let seg = i - start;
+        if seg == 0 { continue; };
+        if seg == 1 && p.data[start] == 46 { continue; };
+        if seg == 2 && p.data[start] == 46 && p.data[start + 1] == 46 {
+            if top > 0 {
+                top = top - 1;
+                out.len = usize(stack[usize(top)]);
+                if out.len > 0 && out.data[out.len - 1] == 47 { out.len = out.len - 1; };
+            } else if !abs {
+                if out.len > prefix_len { out.putc(a, '/'); };
+                if top < cap { stack[usize(top)] = u32(out.len); };
+                top = top + 1;
+                out.str(a, "..");
+            };
+            continue;
+        };
+        if out.len > prefix_len { out.putc(a, '/'); };
+        if top < cap { stack[usize(top)] = u32(out.len); };
+        top = top + 1;
+        for (usize k = start; k < i; k = k + 1) { out.putc(a, p.data[k]); };
+    };
+    return dup_sv(a, out.view());
+};
+pub bool path_is_abs(libAether::v0::str::StrView p) {
+    if p.length == 0 { return false; };
+    if is_sep(u8(p.data[0])) { return true; };
+    if p.length >= 2 && p.data[1] == 58 { return true; };
+    return false;
+};
+pub libAether::v0::str::StrView join_path(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView base, libAether::v0::str::StrView rel) {
+    if path_is_abs(rel) { return normalize_path(a, rel); };
+    text::TextBuf b;
+    b.init();
+    if base.length > 0 {
+        b.view_add(a, base);
+        if !is_sep(u8(base.data[base.length - 1])) { b.putc(a, '/'); };
+    };
+    b.view_add(a, rel);
+    return normalize_path(a, b.view());
+};
+pub bool path_eq(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView x, libAether::v0::str::StrView y) {
+    libAether::v0::str::StrView nx = normalize_path(a, x);
+    libAether::v0::str::StrView ny = normalize_path(a, y);
+    return sv_eq(nx, ny);
+};
+// True when `path` is inside `root` (normalised prefix compare).
+pub bool path_under(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView root, libAether::v0::str::StrView path) {
+    if root.length == 0 { return true; };
+    libAether::v0::str::StrView nr = normalize_path(a, root);
+    libAether::v0::str::StrView np = normalize_path(a, path);
+    if np.length < nr.length { return false; };
+    if !sv_eq(libAether::v0::str::slice(np, 0, nr.length), nr) { return false; };
+    if np.length == nr.length { return true; };
+    return np.data[nr.length] == '/';
+};
+
+// ---------------------------------------------------------------- positions
+
+pub struct LineMap {
+        public:
+    u32* starts;
+    u32 count;
+};
+pub LineMap line_map_build(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView text) {
+    u32 n = 1;
+    for (usize i = 0; i < text.length; i = i + 1) {
+        if text.data[i] == 10 { n = n + 1; };
+    };
+    u32* arr = libAether::v0::alloc::arena_alloc_type<u32>(a, usize(n) + 1);
+    if arr == null { return LineMap { .starts = null, .count = 0 }; };
+    arr[0] = 0;
+    let k = u32(1);
+    for (usize i = 0; i < text.length; i = i + 1) {
+        if text.data[i] == 10 {
+            if k < n { arr[usize(k)] = u32(i) + 1; };
+            k = k + 1;
+        };
+    };
+    arr[usize(n)] = u32(text.length);
+    return LineMap { .starts = arr, .count = n };
+};
+// 1-based line and 1-based byte column for a byte offset.
+pub void line_col_at(LineMap& lm, libAether::v0::str::StrView text, u32 off, u32& line, u32& col) {
+    line = 1;
+    col = 1;
+    if lm.starts == null || lm.count == 0 { return; };
+    let o = off;
+    if usize(o) > text.length { o = u32(text.length); };
+    let lo = u32(0);
+    let hi = lm.count;
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        if lm.starts[usize(mid)] <= o { lo = mid; } else { hi = mid; };
+    };
+    line = lo + 1;
+    col = o - lm.starts[usize(lo)] + 1;
+};
+// Byte offset for a 0-based line and 0-based byte column (clamped).
+pub u32 offset_at(LineMap& lm, libAether::v0::str::StrView text, u32 line0, u32 char0) {
+    if lm.starts == null || lm.count == 0 { return 0u32; };
+    let l = line0;
+    if l >= lm.count { l = lm.count - 1; };
+    let start = lm.starts[usize(l)];
+    let end = start;
+    if usize(l) + 1 < usize(lm.count) { end = lm.starts[usize(l) + 1]; } else { end = u32(text.length); };
+    // Strip the newline at the end of the line from the column clamp range.
+    let le = end;
+    while le > start && (text.data[le - 1] == 10 || text.data[le - 1] == 13) { le = le - 1; };
+    let off = start + char0;
+    if off > le { off = le; };
+    return off;
+};
+
+// ---------------------------------------------------------------- timing
+
+pub i64 now_us() {
+    return analysis_now_us();
+};
+pub void write_ms(libAether::v0::alloc::Arena& a, text::TextBuf& b, i64 us) {
+    if us < 0 { us = 0; };
+    i64 whole = us / 1000;
+    i64 frac = us % 1000;
+    b.add_i64(a, whole);
+    b.putc(a, '.');
+    let d1 = frac / 100;
+    let d2 = (frac / 10) % 10;
+    let d3 = frac % 10;
+    b.putc(a, c8(48 + d1));
+    b.putc(a, c8(48 + d2));
+    b.putc(a, c8(48 + d3));
+};
+pub u64 hash_bytes(libAether::v0::str::StrView s) {
+    let h = u64(14695981039346656037);
+    for (usize i = 0; i < s.length; i = i + 1) {
+        h = h ^ u64(u8(s.data[i]));
+        h = h * u64(1099511628211);
+    };
+    return h;
+};
+pub libAether::v0::str::StrView hash_hex(libAether::v0::alloc::Arena& a, u64 h) {
+    c8* digits = "0123456789abcdef";
+    c8* buf = cstr_dup(a, csv("0000000000000000"));
+    let x = h;
+    for (i32 i = 15; i >= 0; i = i - 1) {
+        u64 nib = x % u64(16);
+        buf[usize(i)] = digits[usize(u32(nib))];
+        x = x / u64(16);
+    };
+    return csv(buf);
+};
+};

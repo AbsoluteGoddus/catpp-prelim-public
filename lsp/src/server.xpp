@@ -1,0 +1,378 @@
+// X++ language server: JSON-RPC transport and request dispatch.
+pub module server {
+    workspace::JsonWriter jw;
+    @static_root: true;
+
+pub extern("C") {
+    i32 lsp_binary_stdio();
+    i64 lsp_read_stdin(c8* buf, u64 max);
+    i32 lsp_write_stdout(c8* buf, u64 len);
+};
+
+libAether::v0::str::StrView esv() { return libAether::v0::str::StrView { .data = "", .length = 0 }; };
+libAether::v0::str::StrView csv(c8* s) { return libAether::v0::str::from_cstr(s); };
+bool seqc(libAether::v0::str::StrView a, c8* b) { return text::sv_eq_cstr(a, b); };
+void o_str(libAether::v0::alloc::Arena& a, text::TextBuf& b, c8* s) { b.str(a, s); };
+void o_sv(libAether::v0::alloc::Arena& a, text::TextBuf& b, libAether::v0::str::StrView s) { b.json_string(a, s.data, s.length); };
+void o_num(libAether::v0::alloc::Arena& a, text::TextBuf& b, i64 v) { b.add_i64(a, v); };
+
+// ------------------------------------------------------------------ output
+
+void send_parts(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView p1, libAether::v0::str::StrView p2, libAether::v0::str::StrView p3) {
+    text::TextBuf b;
+    b.init();
+    jw.str(a, b, "Content-Length: ");
+    jw.num(a, b, i64(p1.length + p2.length + p3.length));
+    jw.str(a, b, "\r\n\r\n");
+    lsp_write_stdout(b.data, u64(b.len));
+    lsp_write_stdout(p1.data, u64(p1.length));
+    lsp_write_stdout(p2.data, u64(p2.length));
+    lsp_write_stdout(p3.data, u64(p3.length));
+};
+
+void append_id(libAether::v0::alloc::Arena& a, text::TextBuf& b, json::JVal id) {
+    if id.kind == json::JKind::Num { jw.num(a, b, id.num); }
+    else if id.kind == json::JKind::Str { jw.sv(a, b, id.str); }
+    else { jw.str(a, b, "null"); };
+};
+
+void send_result(libAether::v0::alloc::Arena& a, json::JVal id, libAether::v0::str::StrView result) {
+    text::TextBuf b; b.init(); jw.str(a, b, "{\"jsonrpc\":\"2.0\",\"id\":"); append_id(a, b, id);
+    jw.str(a, b, ",\"result\":"); send_parts(a, b.view(), result, csv("}"));
+};
+
+void send_error(libAether::v0::alloc::Arena& a, json::JVal id, i64 code, libAether::v0::str::StrView message) {
+    text::TextBuf b; b.init(); jw.str(a, b, "{\"jsonrpc\":\"2.0\",\"id\":"); append_id(a, b, id);
+    jw.str(a, b, ",\"error\":{\"code\":"); jw.num(a, b, code); jw.str(a, b, ",\"message\":"); jw.sv(a, b, message); jw.str(a, b, "}}");
+    send_parts(a, esv(), b.view(), esv());
+};
+
+void send_notification(libAether::v0::alloc::Arena& a, c8* method, libAether::v0::str::StrView params) {
+    text::TextBuf b; b.init(); jw.str(a, b, "{\"jsonrpc\":\"2.0\",\"method\":"); jw.sv(a, b, csv(method));
+    jw.str(a, b, ",\"params\":"); send_parts(a, b.view(), params, csv("}"));
+};
+
+void send_request(libAether::v0::alloc::Arena& a, i64 id, libAether::v0::str::StrView method, libAether::v0::str::StrView params) {
+    text::TextBuf b; b.init(); jw.str(a, b, "{\"jsonrpc\":\"2.0\",\"id\":"); jw.num(a, b, id);
+    jw.str(a, b, ",\"method\":"); jw.sv(a, b, method); jw.str(a, b, ",\"params\":"); send_parts(a, b.view(), params, csv("}"));
+};
+
+// ------------------------------------------------------------------ request dispatch
+
+void publish_diagnostics(libAether::v0::alloc::Arena& a, query::Doc& d) {
+    send_notification(a, "textDocument/publishDiagnostics", workspace::diagnostics_json(a, d));
+};
+
+void handle_open(workspace::Workspace& s, libAether::v0::alloc::Arena& a, json::JVal params) {
+    json::JVal td = json::jget(params, "textDocument");
+    libAether::v0::str::StrView uri = json::jstr(json::jget(td, "uri"));
+    libAether::v0::str::StrView text = json::jstr(json::jget(td, "text"));
+    c8* p = workspace::uri_to_path(a, uri);
+    query::Doc d; query::analyze_into(d, uri, p, text);
+    d.open = true;
+    workspace::put_doc(s, a, d);
+    publish_diagnostics(a, s.docs.data[usize(workspace::find_doc(s, uri))]);
+};
+
+void handle_change(workspace::Workspace& s, libAether::v0::alloc::Arena& a, json::JVal params) {
+    json::JVal td = json::jget(params, "textDocument");
+    libAether::v0::str::StrView uri = json::jstr(json::jget(td, "uri"));
+    i64 idx = workspace::find_doc(s, uri);
+    if idx < 0 { return; };
+    query::Doc& old = s.docs.data[usize(idx)];
+    json::JVal changes = json::jget(params, "contentChanges");
+    if changes.kind != json::JKind::Arr || changes.len == 0 { return; };
+    libAether::v0::str::StrView newtext = old.text;
+    for (usize ci = 0; ci < changes.len; ci = ci + 1) {
+        json::JVal ch = changes.items[ci];
+        libAether::v0::str::StrView ct = json::jstr(json::jget(ch, "text"));
+        json::JVal range = json::jget(ch, "range");
+        if range.kind == json::JKind::Obj {
+            json::JVal st = json::jget(range, "start");
+            json::JVal en = json::jget(range, "end");
+            u32 aoff = query::pos_offset(newtext, u32(json::jint(json::jget(st, "line"), 0)), u32(json::jint(json::jget(st, "character"), 0)));
+            u32 boff = query::pos_offset(newtext, u32(json::jint(json::jget(en, "line"), 0)), u32(json::jint(json::jget(en, "character"), 0)));
+            if boff < aoff { boff = aoff; };
+            text::TextBuf nb;
+            nb.init();
+            nb.view_add(a, libAether::v0::str::slice(newtext, 0, aoff));
+            nb.view_add(a, ct);
+            nb.view_add(a, libAether::v0::str::slice(newtext, boff, newtext.length));
+            ct = nb.view();
+        };
+        newtext = ct;
+    };
+    c8* p = workspace::uri_to_path(a, uri);
+    query::Doc d; query::analyze_into(d, uri, p, newtext);
+    d.open = true;
+    workspace::put_doc(s, a, d);
+    publish_diagnostics(a, s.docs.data[usize(workspace::find_doc(s, uri))]);
+};
+
+void handle_close(workspace::Workspace& s, libAether::v0::alloc::Arena& a, json::JVal params) {
+    libAether::v0::str::StrView uri = json::jstr(json::jget(json::jget(params, "textDocument"), "uri"));
+    workspace::close_doc(s, a, uri);
+    text::TextBuf b;
+    b.init();
+    jw.str(a, b, "{\"uri\":");
+    jw.sv(a, b, uri);
+    jw.str(a, b, ",\"diagnostics\":[]}");
+    send_notification(a, "textDocument/publishDiagnostics", b.view());
+};
+
+libAether::v0::str::StrView init_result(libAether::v0::alloc::Arena& a) {
+    return csv("{\"capabilities\":{\"textDocumentSync\":{\"openClose\":true,\"change\":2,\"save\":true},\"completionProvider\":{\"triggerCharacters\":[\":\",\".\",\">\"],\"resolveProvider\":true},\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"documentHighlightProvider\":true,\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"foldingRangeProvider\":true,\"selectionRangeProvider\":true,\"renameProvider\":{\"prepareProvider\":true},\"inlayHintProvider\":true,\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\"],\"resolveProvider\":true},\"declarationProvider\":true,\"typeDefinitionProvider\":true,\"callHierarchyProvider\":true,\"documentLinkProvider\":{\"resolveProvider\":false},\"diagnosticProvider\":{\"interFileDependencies\":false,\"workspaceDiagnostics\":true},\"documentFormattingProvider\":true,\"documentRangeFormattingProvider\":{\"rangesSupport\":true},\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"namespace\",\"type\",\"class\",\"struct\",\"enum\",\"enumMember\",\"typeParameter\",\"template\",\"trait\",\"function\",\"method\",\"property\",\"field\",\"parameter\",\"variable\",\"operator\",\"attribute\",\"macro\",\"builtinType\",\"this\",\"keyword\",\"string\",\"number\",\"comment\",\"decorator\",\"docTag\"],\"tokenModifiers\":[\"declaration\",\"definition\",\"readonly\",\"static\",\"deprecated\",\"defaultLibrary\",\"comptime\",\"modification\",\"documentation\",\"template\",\"escape\",\"delimiter\"]},\"full\":true,\"range\":true},\"workspace\":{\"workspaceFolders\":{\"supported\":true,\"changeNotifications\":true},\"fileOperations\":{\"didCreate\":{\"filters\":[{\"pattern\":{\"glob\":\"**/*.xpp\"}}]},\"didRename\":{\"filters\":[{\"pattern\":{\"glob\":\"**/*.xpp\"}}]},\"didDelete\":{\"filters\":[{\"pattern\":{\"glob\":\"**/*.xpp\"}}]},\"willCreate\":{\"filters\":[{\"pattern\":{\"glob\":\"**/*.xpp\"}}]},\"willRename\":{\"filters\":[{\"pattern\":{\"glob\":\"**/*.xpp\"}}]},\"willDelete\":{\"filters\":[{\"pattern\":{\"glob\":\"**/*.xpp\"}}]}}}},\"serverInfo\":{\"name\":\"X++ Language Server\",\"version\":\"0.7.0\"}}");
+};
+
+// Returns false on exit.
+bool handle_message(workspace::Workspace& s, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView raw) {
+    json::JVal msg = json::parse(a, raw);
+    let method = json::jstr(json::jget(msg, "method"));
+    json::JVal params = json::jget(msg, "params");
+    json::JVal id = json::jget(msg, "id");
+    let has_id = id.kind != json::JKind::Null;
+    if method.length == 0 { if has_id { return true; }; send_error(a, json::jnull(), -32600, csv("invalid request")); return true; };
+    if seqc(method, "exit") { return false; };
+    if !s.initialized {
+        if !seqc(method, "initialize") {
+            if has_id { send_error(a, id, -32002, csv("server not initialized")); };
+            return true;
+        };
+    } else if s.shutdown_seen {
+        if has_id { send_error(a, id, -32600, csv("server is shutting down")); };
+        return true;
+    };
+    if seqc(method, "initialize") {
+        if s.initialized { if has_id { send_error(a, id, -32600, csv("already initialized")); }; return true; };
+        s.initialized = true;
+        s.dyn_watched = workspace::wants_dynamic_watched(params);
+        json::JVal folders = json::jget(params, "workspaceFolders");
+        if folders.kind == json::JKind::Arr {
+            for (usize fi = 0; fi < folders.len; fi = fi + 1) {
+                libAether::v0::str::StrView fu = json::jstr(json::jget(folders.items[fi], "uri"));
+                if fu.length == 0 { continue; };
+                c8* fp = workspace::uri_to_path(a, fu);
+                if s.ws_paths.len == 0 { s.root = query::dup_sv(s.meta, fu); s.root_path = workspace::ws_copy_path(s, fp); };
+                workspace::ws_add_path(s, fp);
+            };
+            s.root_path = null;
+        } else {
+            libAether::v0::str::StrView root_uri = json::jstr(json::jget(params, "rootUri"));
+            if root_uri.length == 0 { root_uri = json::jstr(json::jget(params, "rootPath")); };
+            s.root = query::dup_sv(s.meta, root_uri);
+            if root_uri.length > 0 {
+                s.root_path = workspace::ws_copy_path(s, workspace::uri_to_path(a, root_uri));
+                workspace::ws_add_path(s, s.root_path);
+            };
+        };
+        if has_id { send_result(a, id, init_result(a)); };
+        return true;
+    };
+    if seqc(method, "initialized") {
+        if s.dyn_watched { send_request(a, i64(9001), csv("client/registerCapability"), workspace::register_watched_params()); s.dyn_watched = false; };
+        return true;
+    };
+    if seqc(method, "$/setTrace") { return true; };
+    if seqc(method, "$/cancelRequest") { return true; };
+    if seqc(method, "shutdown") {
+        s.shutdown_seen = true;
+        if has_id { send_result(a, id, csv("null")); };
+        return true;
+    };
+    if seqc(method, "textDocument/didOpen") { handle_open(s, a, params); return true; };
+    if seqc(method, "textDocument/didChange") { handle_change(s, a, params); return true; };
+    if seqc(method, "textDocument/didClose") { handle_close(s, a, params); return true; };
+    if seqc(method, "textDocument/didSave") { return true; };
+    if seqc(method, "workspace/didChangeWatchedFiles") { workspace::drop_watched_deleted(s, a, params); s.scanned = false; return true; };
+    if seqc(method, "workspace/didChangeConfiguration") { return true; };
+    if seqc(method, "workspace/didCreateFiles") { s.scanned = false; return true; };
+    if seqc(method, "workspace/didRenameFiles") {
+        json::JVal fl = json::jget(params, "files");
+        if fl.kind == json::JKind::Arr {
+            for (usize fi = 0; fi < fl.len; fi = fi + 1) {
+                workspace::forget_uri(s, a, json::jstr(json::jget(fl.items[fi], "oldUri")));
+            };
+        };
+        s.scanned = false;
+        return true;
+    };
+    if seqc(method, "workspace/didDeleteFiles") {
+        json::JVal fl = json::jget(params, "files");
+        if fl.kind == json::JKind::Arr {
+            for (usize fi = 0; fi < fl.len; fi = fi + 1) {
+                workspace::forget_uri(s, a, json::jstr(json::jget(fl.items[fi], "uri")));
+            };
+        };
+        s.scanned = false;
+        return true;
+    };
+    if seqc(method, "workspace/willRenameFiles") { if has_id { send_result(a, id, workspace::will_rename_files_json(s, a, params)); }; return true; };
+    if seqc(method, "workspace/willCreateFiles") || seqc(method, "workspace/willDeleteFiles") {
+        if has_id { send_result(a, id, csv("null")); };
+        return true;
+    };
+    if seqc(method, "workspace/didChangeWorkspaceFolders") {
+        json::JVal ev = json::jget(params, "event");
+        json::JVal added = json::jget(ev, "added");
+        if added.kind == json::JKind::Arr {
+            for (usize fi = 0; fi < added.len; fi = fi + 1) {
+                libAether::v0::str::StrView fu = json::jstr(json::jget(added.items[fi], "uri"));
+                if fu.length == 0 { continue; };
+                c8* fp = workspace::uri_to_path(a, fu);
+                workspace::ws_add_path(s, fp);
+            };
+        };
+        json::JVal removed = json::jget(ev, "removed");
+        if removed.kind == json::JKind::Arr {
+            for (usize fi = 0; fi < removed.len; fi = fi + 1) {
+                libAether::v0::str::StrView fu = json::jstr(json::jget(removed.items[fi], "uri"));
+                if fu.length == 0 { continue; };
+                c8* fp = workspace::uri_to_path(a, fu);
+                workspace::ws_remove_path(s, fp);
+                workspace::forget_root(s, a, fp);
+            };
+        };
+        s.scanned = false;
+        return true;
+    };
+    let is_doc_req = seqc(method, "textDocument/completion") || seqc(method, "textDocument/hover") || seqc(method, "textDocument/signatureHelp") || seqc(method, "textDocument/definition") || seqc(method, "textDocument/references") || seqc(method, "textDocument/documentSymbol") || seqc(method, "textDocument/semanticTokens/full") || seqc(method, "textDocument/semanticTokens/range") || seqc(method, "textDocument/formatting") || seqc(method, "textDocument/rangeFormatting") || seqc(method, "textDocument/rangesFormatting") || seqc(method, "textDocument/documentHighlight") || seqc(method, "textDocument/foldingRange") || seqc(method, "textDocument/selectionRange") || seqc(method, "textDocument/prepareRename") || seqc(method, "textDocument/rename") || seqc(method, "textDocument/inlayHint") || seqc(method, "textDocument/codeAction") || seqc(method, "textDocument/diagnostic") || seqc(method, "textDocument/documentLink") || seqc(method, "textDocument/declaration") || seqc(method, "textDocument/typeDefinition") || seqc(method, "textDocument/prepareCallHierarchy") || seqc(method, "xpp/expandMacro");
+    if is_doc_req && json::jget(json::jget(params, "textDocument"), "uri").kind != json::JKind::Str {
+        if has_id { send_error(a, id, -32602, csv("invalid params: missing textDocument.uri")); };
+        return true;
+    };
+    let is_pos_req = seqc(method, "textDocument/completion") || seqc(method, "textDocument/hover") || seqc(method, "textDocument/signatureHelp") || seqc(method, "textDocument/definition") || seqc(method, "textDocument/references") || seqc(method, "textDocument/documentHighlight") || seqc(method, "textDocument/prepareRename") || seqc(method, "textDocument/rename") || seqc(method, "textDocument/declaration") || seqc(method, "textDocument/typeDefinition") || seqc(method, "textDocument/prepareCallHierarchy") || seqc(method, "xpp/expandMacro");
+    if is_pos_req && json::jget(params, "position").kind != json::JKind::Obj {
+        if has_id { send_error(a, id, -32602, csv("invalid params: missing position")); };
+        return true;
+    };
+    if seqc(method, "textDocument/completion") { if has_id { send_result(a, id, workspace::completion_json(s, a, params)); }; return true; };
+    if seqc(method, "textDocument/hover") { if has_id { send_result(a, id, lsp_hover_guard::hover_json(s, a, params)); }; return true; };
+    if seqc(method, "textDocument/signatureHelp") { if has_id { send_result(a, id, lsp_signature::signature_json(s, a, params)); }; return true; };
+    if seqc(method, "textDocument/definition") { if has_id { send_result(a, id, workspace::definition_json(s, a, params)); }; return true; };
+    if seqc(method, "textDocument/references") { if has_id { send_result(a, id, lsp_references::references_json(s, a, params)); }; return true; };
+    if seqc(method, "textDocument/documentSymbol") { if has_id { send_result(a, id, lsp_symbols::document_symbols_json(s, a, params)); }; return true; };
+    if seqc(method, "workspace/symbol") { if has_id { send_result(a, id, lsp_symbols::workspace_symbols_json(s, a, params)); }; return true; };
+    if seqc(method, "textDocument/semanticTokens/full") { if has_id { send_result(a, id, lsp_call_hierarchy::semantic_tokens_json(s, a, params)); }; return true; };
+    if seqc(method, "textDocument/semanticTokens/range") { if has_id { send_result(a, id, lsp_call_hierarchy::semantic_tokens_json(s, a, params)); }; return true; };
+    if seqc(method, "textDocument/formatting") { if has_id { send_result(a, id, lsp_format::formatting_json(s, a, params)); }; return true; };
+    if seqc(method, "textDocument/rangeFormatting") { if has_id { send_result(a, id, lsp_format::range_formatting_json(s, a, params)); }; return true; };
+    if seqc(method, "textDocument/rangesFormatting") { if has_id { send_result(a, id, lsp_format::range_formatting_json(s, a, params)); }; return true; };
+    if seqc(method, "textDocument/documentHighlight") { if has_id { send_result(a, id, lsp_references::document_highlight_json(s, a, params)); }; return true; };
+    if seqc(method, "textDocument/foldingRange") { if has_id { send_result(a, id, lsp_folding::folding_range_json(s, a, params)); }; return true; };
+    if seqc(method, "textDocument/selectionRange") { if has_id { send_result(a, id, lsp_selection::selection_range_json(s, a, params)); }; return true; };
+    if seqc(method, "textDocument/prepareRename") { if has_id { send_result(a, id, lsp_references::prepare_rename_json(s, a, params)); }; return true; };
+    if seqc(method, "textDocument/rename") { if has_id { send_result(a, id, lsp_references::rename_json(s, a, params)); }; return true; };
+    if seqc(method, "textDocument/inlayHint") { if has_id { send_result(a, id, workspace::inlay_hint_json(s, a, params)); }; return true; };
+    if seqc(method, "completionItem/resolve") { if has_id { send_result(a, id, workspace::resolve_completion_json(s, a, params)); }; return true; };
+    if seqc(method, "textDocument/diagnostic") { if has_id { send_result(a, id, workspace::diagnostic_report_json(s, a, params)); }; return true; };
+    if seqc(method, "workspace/diagnostic") { if has_id { send_result(a, id, workspace::workspace_diagnostic_json(s, a, params)); }; return true; };
+    if seqc(method, "textDocument/documentLink") { if has_id { send_result(a, id, lsp_links::document_link_json(s, a, params)); }; return true; };
+    if seqc(method, "textDocument/declaration") { if has_id { send_result(a, id, workspace::definition_json(s, a, params)); }; return true; };
+    if seqc(method, "textDocument/typeDefinition") { if has_id { send_result(a, id, workspace::type_definition_json(s, a, params)); }; return true; };
+    if seqc(method, "textDocument/prepareCallHierarchy") { if has_id { send_result(a, id, lsp_call_hierarchy::prepare_call_hierarchy_json(s, a, params)); }; return true; };
+    if seqc(method, "callHierarchy/incomingCalls") { if has_id { send_result(a, id, lsp_call_hierarchy::incoming_calls_json(s, a, params)); }; return true; };
+    if seqc(method, "callHierarchy/outgoingCalls") { if has_id { send_result(a, id, lsp_call_hierarchy::outgoing_calls_json(s, a, params)); }; return true; };
+    if seqc(method, "textDocument/incomingCalls") { if has_id { send_result(a, id, lsp_call_hierarchy::incoming_calls_json(s, a, params)); }; return true; };
+    if seqc(method, "textDocument/outgoingCalls") { if has_id { send_result(a, id, lsp_call_hierarchy::outgoing_calls_json(s, a, params)); }; return true; };
+    if seqc(method, "codeAction/resolve") { if has_id { send_result(a, id, workspace::resolve_code_action_json(s, a, params)); }; return true; };
+    if seqc(method, "textDocument/codeAction") { if has_id { send_result(a, id, lsp_code_actions::code_action_json(s, a, params)); }; return true; };
+    if seqc(method, "xpp/expandMacro") { if has_id { send_result(a, id, workspace::expand_macro_json(s, a, params)); }; return true; };
+    // Unknown notification: ignore. Unknown request: standard error.
+    if method.length > 0 {
+        if has_id { send_error(a, id, -32601, csv("method not found")); };
+        return true;
+    };
+    if has_id { send_error(a, id, -32600, csv("invalid request")); };
+    return true;
+};
+
+// Reads one framed message. Returns false on EOF or framing failure.
+bool read_message(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView& out) {
+    text::TextBuf hb;
+    hb.init();
+    let length = i64(-1);
+    let eof = false;
+    while true {
+        let c = c8(0);
+        let got = lsp_read_stdin(&c, 1);
+        if got <= 0 { eof = true; break; };
+        if c == 10 {
+            if hb.len == 0 { break; };
+            // Parse the header line for Content-Length.
+            let s = hb.view();
+            if s.length >= 15 {
+                let i = usize(0);
+                // case-insensitive prefix check
+                let ok = true;
+                let name = "content-length:";
+                for (usize k = 0; k < 15; k = k + 1) {
+                    u8 ch = s.data[k];
+                    if ch >= 65 && ch <= 90 { ch = c8(ch + 32); };
+                    if ch != name[k] { ok = false; break; };
+                };
+                if ok {
+                    i = 15;
+                    while i < s.length && (s.data[i] == 32 || s.data[i] == 9) { i = i + 1; };
+                    let v = i64(0);
+                    while i < s.length && s.data[i] >= 48 && s.data[i] <= 57 {
+                        v = v * 10 + i64(s.data[i] - 48);
+                        i = i + 1;
+                    };
+                    length = v;
+                };
+            };
+            hb.clear();
+        } else if c != 13 {
+            hb.putc(a, c);
+        };
+    };
+    if eof { return false; };
+    if length < 0 { return false; };
+    usize n = usize(length);
+    c8* buf = (c8*)libAether::v0::alloc::arena_alloc_bytes(a, n + 1, 1);
+    if buf == null { return false; };
+    usize got = 0;
+    while got < n {
+        let r = lsp_read_stdin(buf + got, u64(n - got));
+        if r <= 0 {
+            // Try again once for pipes that return short reads at EOF.
+            let r2 = lsp_read_stdin(buf + got, u64(n - got));
+            if r2 <= 0 { return false; };
+            got = got + usize(r2);
+        } else {
+            got = got + usize(r);
+        };
+    };
+    buf[n] = 0;
+    out = libAether::v0::str::StrView { .data = buf, .length = n };
+    return true;
+};
+
+pub i32 run() {
+    lsp_binary_stdio();
+    libAether::v0::alloc::Arena a = libAether::v0::alloc::arena_new();
+    workspace::Workspace s;
+    s.docs.init(); s.meta = libAether::v0::alloc::arena_new();
+    s.ws_paths.init();
+    s.root = esv();
+    s.root_path = null;
+    s.scanned = false;
+    s.shutdown_seen = false;
+    s.initialized = false;
+    s.dyn_watched = false;
+    while true {
+        libAether::v0::str::StrView raw = esv();
+        if !read_message(a, raw) { break; };
+        json::JVal probe = json::parse(a, raw);
+        if probe.kind != json::JKind::Obj {
+            // Malformed message: report a parse error when an id is present, then continue.
+            send_error(a, json::jnull(), -32700, csv("parse error"));
+            continue;
+        };
+        if !handle_message(s, a, raw) { break; };
+        a.reset();
+    };
+    return 0;
+};
+};
+

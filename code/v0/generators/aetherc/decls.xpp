@@ -20,11 +20,11 @@ bool text_has_angle(libAether::v0::str::StrView t) {
 };
 
 bool has_type_param_child(Generator* g, u32 node) {
-    ast::AstNode* n = ast::ast_get(*g->unit, node);
+    ast::AstNode* n = g->unit->get(node);
     if n == null { return false; };
     u32 ch = n->first_child;
     while ch != 0 {
-        ast::AstNode* c = ast::ast_get(*g->unit, ch);
+        ast::AstNode* c = g->unit->get(ch);
         if c == null { break; };
         if c->kind == ast::NodeKind::TypeParam { return true; };
         ch = c->next_sibling;
@@ -51,11 +51,11 @@ u32 prog_node(Generator* g, process::ProcSym ps) {
 // True when a function node has a body block. Bodyless predeclarations stay
 // unmangled like `extern("C")` declarations.
 bool fn_node_has_body(Generator* g, u32 node) {
-    ast::AstNode* fn = ast::ast_get(*g->unit, node);
+    ast::AstNode* fn = g->unit->get(node);
     if fn == null { return false; };
     u32 ch = fn->first_child;
     while ch != 0 {
-        ast::AstNode* c = ast::ast_get(*g->unit, ch);
+        ast::AstNode* c = g->unit->get(ch);
         if c == null { break; };
         if c->kind == ast::NodeKind::Block { return true; };
         ch = c->next_sibling;
@@ -105,7 +105,7 @@ void collect_from_program(Generator* g) {
             else { vcn = ink_enum_value_cname(g, os, ps.name); };
             u32 vi = sym_add(g, SymKind::Variant, ps.name, emptyv(), vcn, emptyv(), os->scope, og, node);
             Sym* vs = sym_at(g, vi);
-            ast::AstNode* vn = ast::ast_get(*g->unit, node);
+            ast::AstNode* vn = g->unit->get(node);
             if vs != null && vn != null && vn->payload > 0 {
                 vs->flags.has_explicit_value = true;
                 vs->val = vn->payload - 1;
@@ -195,7 +195,7 @@ void collect_from_program(Generator* g) {
             continue;
         };
         if ps.kind == process::ProcKind::PKExtend {
-            ast::AstNode* xn = ast::ast_get(*g->unit, node);
+            ast::AstNode* xn = g->unit->get(node);
             libAether::v0::str::StrView tgt = ps.name;
             if xn != null { tgt = xn->text; };
             sym_add(g, SymKind::ExtendB, tgt, emptyv(), emptyv(), emptyv(), process::extend_scope(ps.qname), 0, node);
@@ -241,9 +241,9 @@ u64 find_cache_hash(libAether::v0::str::StrView path, libAether::v0::str::StrVie
 
 libAether::v0::str::StrView find_cache_dup(Generator* g, libAether::v0::str::StrView v) {
     text::TextBuf b;
-    text::tb_init(b);
-    text::tb_view_add(*g->arena, b, v);
-    return text::tb_view(b);
+    b.init();
+    b.view_add(*g->arena, v);
+    return b.view();
 };
 
 bool find_cache_get(Generator* g, libAether::v0::str::StrView path, libAether::v0::str::StrView scope, u32 mask, u32& out) {
@@ -587,11 +587,11 @@ void process_extensions(Generator* g) {
         u32 enode = g->syms[i].node;
         u32 target = find_type(g, trimv(tname), escope);
         if target == 0 { aerr(g, enode, "extend target type is unknown in AetherC"); continue; };
-        ast::AstNode* en = ast::ast_get(*g->unit, enode);
+        ast::AstNode* en = g->unit->get(enode);
         if en == null { continue; };
         u32 ch = en->first_child;
         while ch != 0 {
-            ast::AstNode* c = ast::ast_get(*g->unit, ch);
+            ast::AstNode* c = g->unit->get(ch);
             if c == null { break; };
             u32 next = c->next_sibling;
             if c->kind == ast::NodeKind::Ident || c->kind == ast::NodeKind::Path {
@@ -627,28 +627,16 @@ void emit_includes(Generator* g, u32 id) {
                 let quote = false;
                 if name.length >= 2 && u8(name.data[0]) == 46 && (u8(name.data[1]) == 47 || u8(name.data[1]) == 46) { quote = true; };
                 if quote {
-                    c8* srcp = source::sm_path(*g->sm, n->span.file);
+                    c8* srcp = g->sm->path(n->span.file);
                     libAether::v0::str::StrView asrc = abs_path(g, sv(srcp));
                     libAether::v0::str::StrView rp = resolve_include(g, asrc, name);
-                    libAether::v0::str::StrView bn = path_base(name);
-                    libAether::v0::str::StrView rp2 = resolve_include(g, asrc, bn);
-                    // Prefer the path resolved next to the source file, then the
-                    // basename next to the source file, then the raw path (which
-                    // gcc resolves relative to the generated C file).
-                    oc(g, "#if defined(__has_include)\n");
-                    oc(g, "# if __has_include(\"");
-                    ov(g, rp);
-                    oc(g, "\")\n#  include \"");
-                    ov(g, rp);
-                    oc(g, "\"\n# elif __has_include(\"");
-                    ov(g, rp2);
-                    oc(g, "\")\n#  include \"");
-                    ov(g, rp2);
-                    oc(g, "\"\n# else\n#  include \"");
-                    ov(g, name);
-                    oc(g, "\"\n# endif\n#else\n# include \"");
-                    ov(g, name);
-                    oc(g, "\"\n#endif\n");
+                    libAether::v0::str::StrView rel = path_relative(g, g->out_dir, rp);
+                    // Emit the real header relative to the generated C file
+                    // directory. No build-machine absolute path and no raw
+                    // source-relative fallback.
+                    oc(g, "#include \"");
+                    ov(g, rel);
+                    oc(g, "\"\n");
                 } else {
                     oc(g, "#include <");
                     ov(g, name);
@@ -885,7 +873,7 @@ void emit_extern_protos(Generator* g) {
         // Only emit prototypes for the async module's OS declarations. Other
         // extern("C") declarations may match system headers already included.
         if !text::sv_starts_with_cstr(trimv(s->scope), "libAether::async") { continue; };
-        ast::AstNode* fn = ast::ast_get(*g->unit, s->node);
+        ast::AstNode* fn = g->unit->get(s->node);
         if fn == null { continue; };
         ov(g, ctype_of(g, s->ty, s->scope, s->node));
         oc(g, " ");
@@ -894,7 +882,7 @@ void emit_extern_protos(Generator* g) {
         let first = true;
         u32 ch = fn->first_child;
         while ch != 0 {
-            ast::AstNode* c = ast::ast_get(*g->unit, ch);
+            ast::AstNode* c = g->unit->get(ch);
             if c == null { break; };
             if c->kind == ast::NodeKind::Param {
                 if !first { oc(g, ", "); };
@@ -918,7 +906,7 @@ void emit_extern_protos(Generator* g) {
 // Function or method C signature. `with_names` adds parameter names (for
 // definitions). The method receiver is the first parameter.
 void emit_fn_signature(Generator* g, Sym* s, libAether::v0::str::StrView cname, bool with_names) {
-    ast::AstNode* fn = ast::ast_get(*g->unit, s->node);
+    ast::AstNode* fn = g->unit->get(s->node);
     if fn == null { return; };
     ov(g, ctype_of(g, s->ty, s->scope, s->node));
     oc(g, " ");
@@ -936,7 +924,7 @@ void emit_fn_signature(Generator* g, Sym* s, libAether::v0::str::StrView cname, 
     };
     u32 ch = fn->first_child;
     while ch != 0 {
-        ast::AstNode* c = ast::ast_get(*g->unit, ch);
+        ast::AstNode* c = g->unit->get(ch);
         if c == null { break; };
         if c->kind == ast::NodeKind::Param {
             libAether::v0::str::StrView pt = trimv(c->text2);
@@ -1005,10 +993,10 @@ bool fn_addr_taken(Generator* g, Sym* s) {
         return false;
     };
     for (usize i = 1; i <= g->unit->len; i = i + 1) {
-        ast::AstNode* n = ast::ast_get(*g->unit, u32(i));
+        ast::AstNode* n = g->unit->get(u32(i));
         if n == null || n->kind != ast::NodeKind::Unary { continue; };
         if !eqc(trimv(n->text), "&") { continue; };
-        ast::AstNode* c = ast::ast_get(*g->unit, n->first_child);
+        ast::AstNode* c = g->unit->get(n->first_child);
         if c == null { continue; };
         if c->kind != ast::NodeKind::Ident && c->kind != ast::NodeKind::Path { continue; };
         if last_seg_is(c->text, s->name) { return true; };
@@ -1032,7 +1020,7 @@ void emit_fn_protos(Generator* g) {
         Sym scopy = g->syms[i];
         if scopy.kind != SymKind::Fn && scopy.kind != SymKind::Method { continue; };
         if skip_template_member(g, &scopy) { continue; };
-        ast::AstNode* fn = ast::ast_get(*g->unit, scopy.node);
+        ast::AstNode* fn = g->unit->get(scopy.node);
         if fn == null { continue; };
         emit_fn_signature(g, &scopy, scopy.cname, false);
         oc(g, ";\n");
@@ -1051,7 +1039,7 @@ void emit_fn_protos(Generator* g) {
 };
 
 void emit_global_init_one(Generator* g, Env* e, Sym* s) {
-    ast::AstNode* gn = ast::ast_get(*g->unit, s->node);
+    ast::AstNode* gn = g->unit->get(s->node);
     if gn == null { return; };
     if ast::folded_has_value(gn->folded) {
         // Comptime global: the comptime pass stored the value in the node.
@@ -1113,12 +1101,12 @@ void emit_global_init_fn(Generator* g) {
 };
 
 void emit_fn_def(Generator* g, Sym* s, libAether::v0::str::StrView cname, bool is_method) {
-    ast::AstNode* fn = ast::ast_get(*g->unit, s->node);
+    ast::AstNode* fn = g->unit->get(s->node);
     if fn == null { return; };
     u32 body = 0;
     u32 ch = fn->first_child;
     while ch != 0 {
-        ast::AstNode* c = ast::ast_get(*g->unit, ch);
+        ast::AstNode* c = g->unit->get(ch);
         if c == null { break; };
         if c->kind == ast::NodeKind::Block { body = ch; };
         ch = c->next_sibling;
@@ -1137,7 +1125,7 @@ void emit_fn_def(Generator* g, Sym* s, libAether::v0::str::StrView cname, bool i
     // push parameter locals
     u32 pch = fn->first_child;
     while pch != 0 {
-        ast::AstNode* c = ast::ast_get(*g->unit, pch);
+        ast::AstNode* c = g->unit->get(pch);
         if c == null { break; };
         if c->kind == ast::NodeKind::Param {
             if !is_param_ellipsis(c->text2) && c->text.length > 0 {
@@ -1160,7 +1148,7 @@ void emit_fn_def(Generator* g, Sym* s, libAether::v0::str::StrView cname, bool i
     // Constructor member initializers `: field(value), ...`.
     u32 ich = fn->first_child;
     while ich != 0 {
-        ast::AstNode* c = ast::ast_get(*g->unit, ich);
+        ast::AstNode* c = g->unit->get(ich);
         if c == null { break; };
         if c->kind == ast::NodeKind::FieldInit && c->first_child != 0 {
             oi(g, 1);
@@ -1216,12 +1204,12 @@ void emit_main_wrapper(Generator* g) {
         return;
     };
     Sym* ms = sym_at(g, main_idx);
-    ast::AstNode* fn = ast::ast_get(*g->unit, ms->node);
+    ast::AstNode* fn = g->unit->get(ms->node);
     if fn == null { return; };
     u32 np = 0;
     u32 ch = fn->first_child;
     while ch != 0 {
-        ast::AstNode* c = ast::ast_get(*g->unit, ch);
+        ast::AstNode* c = g->unit->get(ch);
         if c == null { break; };
         if c->kind == ast::NodeKind::Param { np = np + 1; };
         ch = c->next_sibling;
@@ -1230,7 +1218,7 @@ void emit_main_wrapper(Generator* g) {
     ast::AstNode* first_param = null;
     ch = fn->first_child;
     while ch != 0 {
-        ast::AstNode* c = ast::ast_get(*g->unit, ch);
+        ast::AstNode* c = g->unit->get(ch);
         if c == null { break; };
         if c->kind == ast::NodeKind::Param { first_param = c; break; };
         ch = c->next_sibling;

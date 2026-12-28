@@ -94,6 +94,47 @@ u32 parse_lambda(Parser& p) {
     return p.finish_from(lam, start);
 };
 
+// Positional struct initializer `Type { a, b }`: the type name starts with an
+// uppercase letter and the brace group has no statement terminator or
+// statement keyword at top level.
+bool pos_struct_init_at(Parser& p, libAether::v0::str::StrView nm) {
+    if p.kind() != token::TokenKind::LBrace { return false; };
+    if p.kind_at(1) == token::TokenKind::RBrace { return false; };
+    if nm.length == 0 { return false; };
+    u8 c0 = u8(nm.data[0]);
+    if !(c0 >= 65 && c0 <= 90) { return false; };
+    usize i = p.pos + 1;
+    usize n = p.tokens->len;
+    i32 depth = 0;
+    while i < n {
+        token::Token tk = p.tokens->items[i];
+        if tk.kind == token::TokenKind::LBrace { depth = depth + 1; }
+        else if tk.kind == token::TokenKind::RBrace {
+            if depth == 0 { return true; };
+            depth = depth - 1;
+        } else if depth == 0 {
+            if tk.kind == token::TokenKind::Semi { return false; };
+            if tk.kind == token::TokenKind::Ident {
+                if libAether::v0::str::eq(tk.text, libAether::v0::str::from_cstr("return")) { return false; };
+                if libAether::v0::str::eq(tk.text, libAether::v0::str::from_cstr("if")) { return false; };
+                if libAether::v0::str::eq(tk.text, libAether::v0::str::from_cstr("while")) { return false; };
+                if libAether::v0::str::eq(tk.text, libAether::v0::str::from_cstr("for")) { return false; };
+                if libAether::v0::str::eq(tk.text, libAether::v0::str::from_cstr("switch")) { return false; };
+                if libAether::v0::str::eq(tk.text, libAether::v0::str::from_cstr("let")) { return false; };
+            };
+        };
+        i = i + 1;
+    };
+    return false;
+};
+
+bool struct_init_brace_at(Parser& p, libAether::v0::str::StrView nm) {
+    if p.kind() != token::TokenKind::LBrace { return false; };
+    if p.kind_at(1) == token::TokenKind::Dot { return true; };
+    if p.kind_at(1) == token::TokenKind::RBrace && empty_init_boundary(p, 2) { return true; };
+    return pos_struct_init_at(p, nm);
+};
+
 u32 parse_primary(Parser& p) {
     token::Token t = p.cur();
     if t.kind == token::TokenKind::HashIdent {
@@ -135,7 +176,7 @@ u32 parse_primary(Parser& p) {
         p.adv();
         u32 e = parse_expr(p);
         if e != 0 {
-            ast::AstNode* en = ast::ast_get(*p.unit, e);
+            ast::AstNode* en = p.unit->get(e);
             if en != null && en->kind == ast::NodeKind::Error { return e; };
         };
         if !p.eat(token::TokenKind::RParen) {
@@ -235,7 +276,7 @@ u32 parse_primary(Parser& p) {
             let after = scan_angles(p);
             if after != 0 {
                 p.pos = after;
-                if p.kind() == token::TokenKind::LBrace && (p.kind_at(1) == token::TokenKind::Dot || (p.kind_at(1) == token::TokenKind::RBrace && empty_init_boundary(p, 2))) {
+                if struct_init_brace_at(p, nm) {
                     gend = after;
                 } else if p.kind() == token::TokenKind::ColonColon && p.kind_at(1) == token::TokenKind::Ident {
                     // Generic type path: `Result<u8*, E>::Variant` or `Type<A>::Variant { .. }`.
@@ -251,10 +292,27 @@ u32 parse_primary(Parser& p) {
         };
         let type_text = nm;
         if gend != 0 { type_text = p.text_between(start, gend); };
-        // struct init: `Name { .field = value, ... }`
-        if p.kind() == token::TokenKind::LBrace && (p.kind_at(1) == token::TokenKind::Dot || (p.kind_at(1) == token::TokenKind::RBrace && empty_init_boundary(p, 2))) {
+        // struct init: `Name { .field = value, ... }` or positional `Name { v1, v2 }`
+        if struct_init_brace_at(p, type_text) {
             u32 si = p.mk_node(ast::NodeKind::StructInit, p.span_between(start, p.pos), type_text, empty_sv());
+            let named = p.kind_at(1) == token::TokenKind::Dot || (p.kind_at(1) == token::TokenKind::RBrace && empty_init_boundary(p, 2));
             p.adv(); // {
+            if !named {
+                while true {
+                    if p.kind() == token::TokenKind::RBrace { p.adv(); break; };
+                    if p.is_eof() { break; };
+                    usize before = p.pos;
+                    usize fs = p.pos;
+                    u32 val = parse_expr(p);
+                    let fi = p.mk_node(ast::NodeKind::FieldInit, p.span_between(fs, p.pos), empty_sv(), empty_sv());
+                    if val != 0 { p.add_child(fi, val); };
+                    p.add_child(si, fi);
+                    if p.kind() == token::TokenKind::Comma { p.adv(); continue; };
+                    if p.kind() == token::TokenKind::RBrace { p.adv(); break; };
+                    if p.pos == before { p.adv(); };
+                };
+                return p.finish_from(si, start);
+            };
             while true {
                 if p.kind() == token::TokenKind::RBrace { p.adv(); break; };
                 if p.is_eof() { break; };
@@ -591,7 +649,7 @@ u32 parse_postfix(Parser& p) {
                 usize te0 = scan_type(p);
                 if te0 > ts0 && p.kind() == token::TokenKind::Gt {
                     libAether::v0::str::StrView tgt = p.text_between(ts0, te0);
-                    ast::AstNode* unode = ast::ast_get(*p.unit, un);
+                    ast::AstNode* unode = p.unit->get(un);
                     if unode != null { unode->text2 = tgt; };
                     p.adv();
                 } else {
@@ -631,9 +689,9 @@ u32 parse_postfix(Parser& p) {
                 if p.kind() != token::TokenKind::RParen {
                     u32 rex = parse_expr(p);
                     if rex != 0 {
-                        ast::AstNode* rn = ast::ast_get(*p.unit, rex);
+                        ast::AstNode* rn = p.unit->get(rex);
                         if rn != null && rn->kind == ast::NodeKind::StringLit {
-                            ast::AstNode* unode = ast::ast_get(*p.unit, un);
+                            ast::AstNode* unode = p.unit->get(un);
                             if unode != null { unode->text2 = rn->text2; };
                         };
                     };
@@ -831,15 +889,15 @@ u32 parse_expr(Parser& p) {
 // ---------------------------------------------------------------- entry point
 
 void err_span(Parser& p, u32 code, source::Span sp, c8* msg, c8* help) {
-    diag::diag_error(*p.diags, *p.arena, code, sp, libAether::v0::str::from_cstr(msg), libAether::v0::str::from_cstr(help));
+    p.diags->error(*p.arena, code, sp, libAether::v0::str::from_cstr(msg), libAether::v0::str::from_cstr(help));
 };
 
 bool attr_is_static_root_true(Parser& p, u32 at_id) {
-    ast::AstNode* a = ast::ast_get(*p.unit, at_id);
+    ast::AstNode* a = p.unit->get(at_id);
     if a == null { return false; };
     u32 ch = a->first_child;
     while ch != 0 {
-        ast::AstNode* b = ast::ast_get(*p.unit, ch);
+        ast::AstNode* b = p.unit->get(ch);
         if b == null { break; };
         if b->kind == ast::NodeKind::BoolLit && b->payload != 0 { return true; };
         ch = b->next_sibling;
@@ -850,10 +908,10 @@ bool attr_is_static_root_true(Parser& p, u32 at_id) {
 // Validates every `@static_root` attribute and marks the top-level module it
 // applies to with value 2 (the file root module).
 void check_static_root_walk(Parser& p, u32 id, u32 parent_id, u32& count, u32& marked) {
-    ast::AstNode* n = ast::ast_get(*p.unit, id);
+    ast::AstNode* n = p.unit->get(id);
     if n == null { return; };
     if n->kind == ast::NodeKind::Attribute && text::sv_eq_cstr(n->text, "static_root") {
-        ast::AstNode* par = ast::ast_get(*p.unit, parent_id);
+        ast::AstNode* par = p.unit->get(parent_id);
         if par == null || par->kind != ast::NodeKind::Module || parent_id == 1 {
             err_span(p, 2008, n->span, "`@static_root` must be inside a top-level module body", "write it inside `module name { ... };`");
         } else if par->parent != 1 {
@@ -871,7 +929,7 @@ void check_static_root_walk(Parser& p, u32 id, u32 parent_id, u32& count, u32& m
     };
     u32 ch = n->first_child;
     while ch != 0 {
-        ast::AstNode* cn = ast::ast_get(*p.unit, ch);
+        ast::AstNode* cn = p.unit->get(ch);
         if cn == null { break; };
         check_static_root_walk(p, ch, id, count, marked);
         ch = cn->next_sibling;
@@ -901,48 +959,4 @@ libAether::v0::str::StrView file_stem_of(c8* path) {
 // Parses the token list of `file_id` into an AstUnit. Never fails: errors are
 // recorded in `diags` and as error nodes. The file's implicit root module is
 // node 1 (kind `module`, name = file stem); top-level items are its children.
-pub ast::AstUnit parse_unit(source::SourceManager& sm, libAether::v0::alloc::Arena& a, token::TokenList& tokens, diag::DiagList& diags, u32 file_id) {
-    ast::AstUnit unit;
-    ast::au_init(unit);
-    usize ncap = tokens.len / 2 + 64;
-    unit.nodes = libAether::v0::alloc::arena_alloc_type<ast::AstNode>(a, ncap);
-    if unit.nodes != null { unit.cap = ncap; };
-    Parser p;
-    p.sm = &sm;
-    p.arena = &a;
-    p.tokens = &tokens;
-    p.diags = &diags;
-    p.unit = &unit;
-    p.pos = 0;
-    p.file = file_id;
-    p.pats = null;
-    p.trait_names = libAether::v0::alloc::arena_alloc_type<libAether::v0::str::StrView>(a, 64);
-    p.trait_len = 0;
-    p.use_at_contracts = false;
-    p.block_depth = 0;
-    p.expr_depth = 0;
-    // Skip the Bof token.
-    if p.kind() == token::TokenKind::Bof { p.adv(); };
-    libAether::v0::str::StrView stem = file_stem_of(source::sm_path(sm, file_id));
-    libAether::v0::str::StrView text = source::sm_text(sm, file_id);
-    source::Span root_sp = source::span_make(file_id, 0, u32(text.length));
-    u32 root = p.mk_node(ast::NodeKind::Module, root_sp, stem, empty_sv());
-    parse_items(p, root);
-    // @static_root: true in a top-level module makes that module the file root.
-    u32 sr_count = 0;
-    u32 sr_marked = 0;
-    check_static_root_walk(p, root, 0, sr_count, sr_marked);
-    if sr_marked != 0 { p.set_payload(sr_marked, 2); };
-    if !p.is_eof() {
-        // Leftover tokens after a stray closing brace: report and skip to end.
-        p.err_msg(2001, "unexpected token at top level", "remove the extra token or brace");
-        while !p.is_eof() {
-            let before = p.pos;
-            u32 it = parse_item(p);
-            if it != 0 { p.add_child(root, it); };
-            if p.pos == before { p.adv(); };
-        };
-    };
-    return unit;
-};
 };
