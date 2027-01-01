@@ -30,6 +30,10 @@ struct PatCache {
 libAether::TL::String::View empty_sv() {
     return libAether::TL::String::View { .data = "", .length = 0 };
 };
+bool self_ident_byte(c8 c) {
+    u8 b = u8(c)!;
+    return (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95;
+};
 libAether::TL::String::View pat_pattern_source() {
     return libAether::v0::str::from_cstr("<$p_lb>: '[' (<$p_lb> | ~'[' && ~']')* ']';\n<$p_lp>: '(' (<$p_lp> | ~'(' && ~')')* ')';\n<$p_id>: <&is_identifier()>;\n<$p_path>: <$p_id> ('::' <$p_id>)*;\n<@arrow>: <$p_lb> <$p_lp> '=>';\n<@fat>: <$p_lp> '=>';\n<@scan>: <$p_path> <$p_lp> ';';");
 };
@@ -46,8 +50,11 @@ pub class Parser {
     libAether::TL::String::View* trait_names;
     usize trait_len;
     bool use_at_contracts;
+    bool no_brace_init;
     u32 block_depth;
     u32 expr_depth;
+    u32 ext_section;
+    libAether::TL::String::View self_type;
         public:
     u32 finish_from(u32 id, usize start) {
             using this;
@@ -244,7 +251,7 @@ pub class Parser {
         // `expected` is either plain words ("a type") or already quoted ("`;`").
         let has_bt = false;
         for (usize ei = 0; ei < libAether::v0::str::cstr_len(expected); ei = ei + 1) {
-            if u8(expected[ei]) == 96 { has_bt = true; };
+            if u8(expected[ei])! == 96 { has_bt = true; };
         };
         if !has_bt { b.putc(*arena, '`'); };
         b.str(*arena, expected);
@@ -310,10 +317,62 @@ pub class Parser {
         };
     };
 
+    libAether::TL::String::View subst_self(libAether::TL::String::View s) {
+            using this;
+        if this.self_type.length == 0 || s.length == 0 { return s; };
+        let hit = false;
+        usize i = 0;
+        while i + 4 <= s.length {
+            if s.data[i] == 'S' && s.data[i + 1] == 'e' && s.data[i + 2] == 'l' && s.data[i + 3] == 'f' {
+                let left_ok = true;
+                let right_ok = true;
+                if i > 0 && self_ident_byte(s.data[i - 1]) { left_ok = false; };
+                if i + 4 < s.length && self_ident_byte(s.data[i + 4]) { right_ok = false; };
+                if left_ok && right_ok { hit = true; break; };
+            };
+            i = i + 1;
+        };
+        if !hit { return s; };
+        text::TextBuf b;
+        b.init();
+        usize seg = 0;
+        i = 0;
+        while i + 4 <= s.length {
+            let is_hit = false;
+            if s.data[i] == 'S' && s.data[i + 1] == 'e' && s.data[i + 2] == 'l' && s.data[i + 3] == 'f' {
+                let left_ok = true;
+                let right_ok = true;
+                if i > 0 && self_ident_byte(s.data[i - 1]) { left_ok = false; };
+                if i + 4 < s.length && self_ident_byte(s.data[i + 4]) { right_ok = false; };
+                if left_ok && right_ok { is_hit = true; };
+            };
+            if is_hit {
+                b.view_add(*arena, libAether::v0::str::slice(s, seg, i));
+                b.view_add(*arena, this.self_type);
+                i = i + 4;
+                seg = i;
+            } else {
+                i = i + 1;
+            };
+        };
+        b.view_add(*arena, libAether::v0::str::slice(s, seg, s.length));
+        return b.view();
+    };
+
     u32 mk_node(ast::NodeKind k, source::Span sp, libAether::TL::String::View text, libAether::TL::String::View text2) {
             using this;
+        let out_text = text;
+        let out_text2 = text2;
+        if this.self_type.length > 0 {
+            if k != ast::NodeKind::StringLit && k != ast::NodeKind::CharLit {
+                let keep_name = false;
+                if k == ast::NodeKind::Function || k == ast::NodeKind::Field || k == ast::NodeKind::Param || k == ast::NodeKind::Global || k == ast::NodeKind::Let || k == ast::NodeKind::Struct || k == ast::NodeKind::EnumDecl || k == ast::NodeKind::EnumStruct || k == ast::NodeKind::Variant || k == ast::NodeKind::TypeAlias || k == ast::NodeKind::Module || k == ast::NodeKind::Namespace || k == ast::NodeKind::TypeParam || k == ast::NodeKind::Extension || k == ast::NodeKind::Attribute { keep_name = true; };
+                if !keep_name { out_text = this.subst_self(text); };
+                out_text2 = this.subst_self(text2);
+            };
+        };
         ast::AstUnit& _r312 = *unit;
-        return _r312.new_node(*arena, k, sp, text, text2);
+        return _r312.new_node(*arena, k, sp, out_text, out_text2);
     };
 
     void set_span(u32 id, source::Span sp) {
@@ -439,6 +498,8 @@ pub class Parser {
         trait_names = libAether::v0::alloc::arena_alloc_type<libAether::TL::String::View>(a, 64);
         trait_len = 0;
         use_at_contracts = false;
+        ext_section = 0;
+        self_type = empty_sv();
         block_depth = 0;
         expr_depth = 0;
     };
@@ -462,6 +523,9 @@ pub class Parser {
         p.trait_names = this.trait_names;
         p.trait_len = 0;
         p.use_at_contracts = false;
+        p.no_brace_init = false;
+        p.ext_section = 0;
+        p.self_type = empty_sv();
         p.block_depth = 0;
         p.expr_depth = 0;
         if p.kind() == token::TokenKind::Bof { p.adv(); };
@@ -475,7 +539,12 @@ pub class Parser {
         u32 sr_marked = 0;
         check_static_root_walk(p, root, 0, sr_count, sr_marked);
         check_force_parse_walk(p, root, 0, false);
-        if sr_marked != 0 { p.set_payload(sr_marked, 2); };
+        if sr_marked != 0 {
+            ast::AstNode* smn = p.unit->get(sr_marked);
+            u64 bits = u64(0);
+            if smn != null { bits = smn->payload & 4; };
+            p.set_payload(sr_marked, bits | 2);
+        };
         if !p.is_eof() {
             p.err_msg(2001, "unexpected token at top level", "remove the extra token or brace");
             while !p.is_eof() {

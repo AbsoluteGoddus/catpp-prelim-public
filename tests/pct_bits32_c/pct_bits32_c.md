@@ -1,1 +1,1 @@
-CATPP_PTR_BITS=32 makes AetherC print %p as 8 uppercase hex digits and mask to 32 bits.
+The IR C backend lowers literal %p to a plain C printf call and ignores CATPP_PTR_BITS.

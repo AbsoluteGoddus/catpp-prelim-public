@@ -32,10 +32,10 @@ for CASE in stress/cases/*; do
     [ -f "$src" ] || continue
     total=$((total + 1))
     mkdir -p "$TMPROOT/$name"
-    timeout 30 "$CATPP" "$src" --interp >"$TMPROOT/$name/i.out" 2>"$TMPROOT/$name/i.err"
+    timeout 30 "$CATPP" run "$src" >"$TMPROOT/$name/i.out" 2>"$TMPROOT/$name/i.err"
     irc=$?
     rm -f "$CASE/$name.c" "$CASE/$name.exe"
-    timeout 30 "$CATPP" "$src" -g AetherC --run >"$TMPROOT/$name/c.out" 2>"$TMPROOT/$name/c.err"
+    timeout 30 "$CATPP" run --backend c "$src" >"$TMPROOT/$name/c.out" 2>"$TMPROOT/$name/c.err"
     crc=$?
     rm -f "$CASE/$name.c" "$CASE/$name.exe"
     tr -d '\r' <"$TMPROOT/$name/i.out" >"$TMPROOT/$name/i.out.n"

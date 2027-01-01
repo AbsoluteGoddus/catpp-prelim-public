@@ -391,8 +391,8 @@ static const char* catpp_var_unwrap_str(unsigned long long id) {
     };
     return s;
 };
-static const char* catpp_var_str_data(unsigned long long id) {
-    return catpp_var_unwrap_str(id);
+static char* catpp_var_str_data(unsigned long long id) {
+    return (char*)catpp_var_unwrap_str(id);
 };
 static size_t catpp_var_str_len(unsigned long long id) {
     if (id == 0) { return 0; };

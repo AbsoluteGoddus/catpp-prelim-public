@@ -343,11 +343,11 @@ static int catpp_cc_link(const char* exe, const char* objects, int opt, const ch
     int rc;
     if (cc == NULL || cc[0] == '\0') { cc = "gcc"; }
     if (exe == NULL || objects == NULL) { return -1; }
-    need = strlen(cc) + strlen(level) + strlen(lflags) + strlen(objects) + strlen(exe) + strlen(extra) + 96;
+    need = strlen(cc) + strlen(level) + strlen(lflags) + strlen(objects) + strlen(exe) + strlen(extra) + 160;
     cmd = (char*)malloc(need);
     if (cmd == NULL) { return -1; }
 #ifdef _WIN32
-    snprintf(cmd, need, "\"\"%s\" %s %s %s%s -o \"%s\" -lws2_32\"", cc, level, objects, lflags, extra, exe);
+    snprintf(cmd, need, "\"\"%s\" %s %s %s%s -Wl,--stack,8388608 -o \"%s\" -lws2_32\"", cc, level, objects, lflags, extra, exe);
 #else
     snprintf(cmd, need, "\"%s\" %s %s%s -pthread %s -o \"%s\"", cc, level, objects, extra, lflags, exe);
 #endif

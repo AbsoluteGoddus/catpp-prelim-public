@@ -1,7 +1,7 @@
 # interp_usage_g
 
-Checks that `--interp` together with `-g` is a usage error.
+Checks that `--interp` together with `--backend c` is a usage error.
 
-Command: `--interp -g AetherC`.
+Command: `run --interp --backend c`.
 
 Expected: exit code 2.

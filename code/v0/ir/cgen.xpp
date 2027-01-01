@@ -9,773 +9,1383 @@ extern("C") {
     c8* catpp_getenv(c8* name);
 };
 
-libAether::TL::String::View sv_cstr(c8* s) {
-    return libAether::v0::str::from_cstr(s);
-};
-
-libAether::TL::String::View sv_of(text::TextBuf& tb) {
-    return tb.view();
-};
-
-bool is_prim_kind(ir::TypeKind k) {
-    if k == ir::TypeKind::TK_Bool || k == ir::TypeKind::TK_C8 || k == ir::TypeKind::TK_C32 { return true; }
-    if k == ir::TypeKind::TK_I8 || k == ir::TypeKind::TK_I16 || k == ir::TypeKind::TK_I32 || k == ir::TypeKind::TK_I64 { return true; }
-    if k == ir::TypeKind::TK_U8 || k == ir::TypeKind::TK_U16 || k == ir::TypeKind::TK_U32 || k == ir::TypeKind::TK_U64 { return true; }
-    if k == ir::TypeKind::TK_F32 || k == ir::TypeKind::TK_F64 || k == ir::TypeKind::TK_Unit || k == ir::TypeKind::TK_Never { return true; }
-    return false;
-};
-
-bool is_int_ty_kind(ir::TypeKind k) {
-    if k == ir::TypeKind::TK_I8 || k == ir::TypeKind::TK_I16 || k == ir::TypeKind::TK_I32 || k == ir::TypeKind::TK_I64 { return true; }
-    if k == ir::TypeKind::TK_U8 || k == ir::TypeKind::TK_U16 || k == ir::TypeKind::TK_U32 || k == ir::TypeKind::TK_U64 { return true; }
-    if k == ir::TypeKind::TK_C8 || k == ir::TypeKind::TK_C32 { return true; }
-    return false;
-};
-
-libAether::TL::String::View prim_name(ir::TypeKind k) {
-    if k == ir::TypeKind::TK_Bool { return sv_cstr("bool"); }
-    if k == ir::TypeKind::TK_C8 { return sv_cstr("char"); }
-    if k == ir::TypeKind::TK_C32 { return sv_cstr("uint32_t"); }
-    if k == ir::TypeKind::TK_I8 { return sv_cstr("int8_t"); }
-    if k == ir::TypeKind::TK_I16 { return sv_cstr("int16_t"); }
-    if k == ir::TypeKind::TK_I32 { return sv_cstr("int32_t"); }
-    if k == ir::TypeKind::TK_I64 { return sv_cstr("int64_t"); }
-    if k == ir::TypeKind::TK_U8 { return sv_cstr("uint8_t"); }
-    if k == ir::TypeKind::TK_U16 { return sv_cstr("uint16_t"); }
-    if k == ir::TypeKind::TK_U32 { return sv_cstr("uint32_t"); }
-    if k == ir::TypeKind::TK_U64 { return sv_cstr("uint64_t"); }
-    if k == ir::TypeKind::TK_F32 { return sv_cstr("float"); }
-    if k == ir::TypeKind::TK_F64 { return sv_cstr("double"); }
-    return sv_cstr("void");
-};
-
-void emit_tname(text::TextBuf& o, libAether::v0::alloc::Arena& a, ir::Module& m, u32 ty) {
-    if ir::is_none(ty) || ty >= m.types_len { o.str(a, "void"); return; }
-    ir::IrType t = m.types[usize(ty)];
-    if is_prim_kind(t.kind) { o.view_add(a, prim_name(t.kind)); return; }
-    o.str(a, "ir_t");
-    o.add_u32(a, ty);
-};
-
-void emit_typedef(text::TextBuf& o, libAether::v0::alloc::Arena& a, ir::Module& m, u32 ty) {
-    ir::IrType t = m.types[usize(ty)];
-    if t.kind == ir::TypeKind::TK_Ptr || t.kind == ir::TypeKind::TK_Ref {
-        o.str(a, "typedef "); emit_tname(o, a, m, t.data); o.str(a, " *ir_t"); o.add_u32(a, ty); o.str(a, ";\n");
-        return;
+// IR-to-C code generator. Helpers are methods on one generator instance.
+pub class CGen {
+    public:
+    libAether::TL::String::View sv_cstr(c8* s) {
+        using this;
+        return libAether::v0::str::from_cstr(s);
     };
-    if t.kind == ir::TypeKind::TK_FnPtr {
-        o.str(a, "typedef "); emit_tname(o, a, m, t.result); o.str(a, " (*ir_t"); o.add_u32(a, ty); o.str(a, ")(");
-        if t.refs.count == 0 { o.str(a, "void"); }
-        else {
-            u32 i = 0;
-            while i < t.refs.count {
-                if i != 0 { o.str(a, ", "); }
-                emit_tname(o, a, m, m.refs[usize(t.refs.off + i)]);
-                i = i + 1;
-            };
-        };
-        o.str(a, ");\n");
-        return;
-    };
-    if t.kind == ir::TypeKind::TK_Array {
-        o.str(a, "typedef struct { "); emit_tname(o, a, m, t.data); o.str(a, " f["); o.add_u32(a, t.length); o.str(a, "]; } ir_t"); o.add_u32(a, ty); o.str(a, ";\n");
-        return;
-    };
-    // Tuple, struct, enum: forward declared before, define here.
-    o.str(a, "struct ir_t"); o.add_u32(a, ty); o.str(a, " {\n");
-    if t.kind == ir::TypeKind::TK_Tuple {
-        u32 i = 0;
-        while i < t.refs.count {
-            o.str(a, "  "); emit_tname(o, a, m, m.refs[usize(t.refs.off + i)]); o.str(a, " f"); o.add_u32(a, i); o.str(a, ";\n");
-            i = i + 1;
-        };
-    } else if t.kind == ir::TypeKind::TK_Struct {
-        u32 i = 0;
-        while i < t.fields.count {
-            ir::IrField fd = m.fields[usize(t.fields.off + i)];
-            o.str(a, "  "); emit_tname(o, a, m, fd.type); o.str(a, " f"); o.add_u32(a, i); o.str(a, ";\n");
-            i = i + 1;
-        };
-    } else if t.kind == ir::TypeKind::TK_Enum {
-        o.str(a, "  int32_t tag;\n  union {\n");
-        u32 i = 0;
-        while i < t.variants.count {
-            ir::IrVariant v = m.variants[usize(t.variants.off + i)];
-            o.str(a, "    ");
-            if ir::is_none(v.payload_type) { o.str(a, "char"); } else { emit_tname(o, a, m, v.payload_type); };
-            o.str(a, " v"); o.add_u32(a, i); o.str(a, ";\n");
-            i = i + 1;
-        };
-        o.str(a, "  } u;\n");
-    };
-    o.str(a, "};\n");
-};
 
-void emit_place(text::TextBuf& o, libAether::v0::alloc::Arena& a, ir::Module& m, ir::IrPlace p) {
-    if p.base_kind == ir::PlaceBase::PB_Local { o.str(a, "v"); o.add_u32(a, p.base); }
-    else if p.base_kind == ir::PlaceBase::PB_Global { o.str(a, "g"); o.add_u32(a, p.base); }
-    else { o.str(a, "/*none*/"); }
-    u32 i = 0;
-    while i < p.projs.count {
-        ir::IrProjection pr = m.projections[usize(p.projs.off + i)];
-        if pr.kind == ir::ProjKind::PJ_Field { o.str(a, ".f"); o.add_u32(a, pr.index); }
-        else if pr.kind == ir::ProjKind::PJ_Deref { o.str(a, "(*"); o.str(a, ")"); }
-        else if pr.kind == ir::ProjKind::PJ_IndexLocal { o.str(a, "[v"); o.add_u32(a, pr.local); o.str(a, "]"); }
-        else if pr.kind == ir::ProjKind::PJ_AsVariant { o.str(a, ".u.v"); o.add_u32(a, pr.index); };
-        i = i + 1;
+    libAether::TL::String::View sv_of(text::TextBuf& tb) {
+        using this;
+        return tb.view();
     };
-};
 
-u32 gen_place_type(ir::Module& m, ir::IrFunction& f, ir::IrPlace p) {
-    u32 ty = ir::none();
-    if p.base_kind == ir::PlaceBase::PB_Local && p.base < f.locals.count {
-        ty = m.locals[usize(f.locals.off + p.base)].type;
-    } else if p.base_kind == ir::PlaceBase::PB_Global && p.base < m.globals_len {
-        ty = m.globals[usize(p.base)].type;
+    bool is_prim_kind(ir::TypeKind k) {
+        using this;
+        if k == ir::TypeKind::TK_Bool || k == ir::TypeKind::TK_C8 || k == ir::TypeKind::TK_C16 || k == ir::TypeKind::TK_C32 { return true; }
+        if k == ir::TypeKind::TK_I8 || k == ir::TypeKind::TK_I16 || k == ir::TypeKind::TK_I32 || k == ir::TypeKind::TK_I64 { return true; }
+        if k == ir::TypeKind::TK_U8 || k == ir::TypeKind::TK_U16 || k == ir::TypeKind::TK_U32 || k == ir::TypeKind::TK_U64 { return true; }
+        if k == ir::TypeKind::TK_F32 || k == ir::TypeKind::TK_F64 || k == ir::TypeKind::TK_Unit || k == ir::TypeKind::TK_Never { return true; }
+        return false;
     };
-    u32 i = 0;
-    while i < p.projs.count {
-        ir::IrProjection pr = m.projections[usize(p.projs.off + i)];
-        if ir::is_none(ty) || ty >= m.types_len { return ir::none(); };
+
+    bool is_int_ty_kind(ir::TypeKind k) {
+        using this;
+        if k == ir::TypeKind::TK_I8 || k == ir::TypeKind::TK_I16 || k == ir::TypeKind::TK_I32 || k == ir::TypeKind::TK_I64 { return true; }
+        if k == ir::TypeKind::TK_U8 || k == ir::TypeKind::TK_U16 || k == ir::TypeKind::TK_U32 || k == ir::TypeKind::TK_U64 { return true; }
+        if k == ir::TypeKind::TK_C8 || k == ir::TypeKind::TK_C16 || k == ir::TypeKind::TK_C32 { return true; }
+        return false;
+    };
+
+    libAether::TL::String::View prim_name(ir::TypeKind k) {
+        using this;
+        if k == ir::TypeKind::TK_Bool { return this.sv_cstr("bool"); }
+        if k == ir::TypeKind::TK_C8 { return this.sv_cstr("char"); }
+        if k == ir::TypeKind::TK_C16 { return this.sv_cstr("uint16_t"); }
+        if k == ir::TypeKind::TK_C32 { return this.sv_cstr("uint32_t"); }
+        if k == ir::TypeKind::TK_I8 { return this.sv_cstr("int8_t"); }
+        if k == ir::TypeKind::TK_I16 { return this.sv_cstr("int16_t"); }
+        if k == ir::TypeKind::TK_I32 { return this.sv_cstr("int32_t"); }
+        if k == ir::TypeKind::TK_I64 { return this.sv_cstr("int64_t"); }
+        if k == ir::TypeKind::TK_U8 { return this.sv_cstr("uint8_t"); }
+        if k == ir::TypeKind::TK_U16 { return this.sv_cstr("uint16_t"); }
+        if k == ir::TypeKind::TK_U32 { return this.sv_cstr("uint32_t"); }
+        if k == ir::TypeKind::TK_U64 { return this.sv_cstr("uint64_t"); }
+        if k == ir::TypeKind::TK_F32 { return this.sv_cstr("float"); }
+        if k == ir::TypeKind::TK_F64 { return this.sv_cstr("double"); }
+        return this.sv_cstr("void");
+    };
+
+    void emit_tname(text::TextBuf& o, libAether::v0::alloc::Arena& a, ir::Module& m, u32 ty) {
+        using this;
+        if ir::is_none(ty) || ty >= m.types_len { o.str(a, "void"); return; }
         ir::IrType t = m.types[usize(ty)];
-        if pr.kind == ir::ProjKind::PJ_Field {
-            if t.kind == ir::TypeKind::TK_Struct && pr.index < t.fields.count {
-                ty = m.fields[usize(t.fields.off + pr.index)].type;
-            } else if t.kind == ir::TypeKind::TK_Tuple && pr.index < t.refs.count {
-                ty = m.refs[usize(t.refs.off + pr.index)];
-            } else { return ir::none(); };
-        } else if pr.kind == ir::ProjKind::PJ_Deref || pr.kind == ir::ProjKind::PJ_IndexLocal {
-            ty = t.data;
-        } else if pr.kind == ir::ProjKind::PJ_AsVariant {
-            if pr.index < t.variants.count {
-                ty = m.variants[usize(t.variants.off + pr.index)].payload_type;
-            } else { return ir::none(); };
-        };
-        i = i + 1;
+        if this.is_prim_kind(t.kind) { o.view_add(a, this.prim_name(t.kind)); return; }
+        o.str(a, "ir_t");
+        o.add_u32(a, ty);
     };
-    return ty;
-};
 
-void emit_place_lv(text::TextBuf& o, libAether::v0::alloc::Arena& a, ir::Module& m, ir::IrPlace p) {
-    // Deref projection needs to wrap the previous expression.
-    if p.base_kind == ir::PlaceBase::PB_Local { o.str(a, "v"); o.add_u32(a, p.base); }
-    else if p.base_kind == ir::PlaceBase::PB_Global { o.str(a, "g"); o.add_u32(a, p.base); }
-    else { o.str(a, "/*none*/"); }
-    u32 i = 0;
-    while i < p.projs.count {
-        ir::IrProjection pr = m.projections[usize(p.projs.off + i)];
-        if pr.kind == ir::ProjKind::PJ_Field { o.str(a, ".f"); o.add_u32(a, pr.index); }
-        else if pr.kind == ir::ProjKind::PJ_Deref { /* deref represented by pointer field access semantics */ o.str(a, "[0]"); }
-        else if pr.kind == ir::ProjKind::PJ_IndexLocal { o.str(a, "[v"); o.add_u32(a, pr.local); o.str(a, "]"); }
-        else if pr.kind == ir::ProjKind::PJ_AsVariant { o.str(a, ".u.v"); o.add_u32(a, pr.index); };
-        i = i + 1;
-    };
-};
-
-void emit_c_str(text::TextBuf& o, libAether::v0::alloc::Arena& a, libAether::TL::String::View v) {
-    o.putc(a, '"');
-    usize i = 0;
-    while i < v.length {
-        u8 c = u8(v.data[i]);
-        if c == 34 { o.str(a, "\\\""); }
-        else if c == 92 { o.str(a, "\\\\"); }
-        else if c == 10 { o.str(a, "\\n"); }
-        else if c == 13 { o.str(a, "\\r"); }
-        else if c == 9 { o.str(a, "\\t"); }
-        else { o.putc(a, v.data[i]); };
-        i = i + 1;
-    };
-    o.putc(a, '"');
-};
-
-bool is_ptr_cast_kind(ir::TypeKind k) {
-    return k == ir::TypeKind::TK_Ptr || k == ir::TypeKind::TK_Ref || k == ir::TypeKind::TK_FnPtr;
-};
-
-libAether::TL::String::View base_fn_name(libAether::TL::String::View nm) {
-    usize last = 0;
-    let found = false;
-    usize i = 0;
-    while i + 1 < nm.length {
-        if u8(nm.data[i]) == 58 && u8(nm.data[i + 1]) == 58 { last = i + 2; found = true; };
-        i = i + 1;
-    };
-    if !found { return nm; };
-    libAether::TL::String::View out;
-    out.data = nm.data + last;
-    out.length = nm.length - last;
-    return out;
-};
-
-void emit_operand(text::TextBuf& o, libAether::v0::alloc::Arena& a, ir::Module& m, ir::IrOperand op, u32 hint_ty) {
-    if op.kind != ir::OperandKind::OK_Const {
-        emit_place_lv(o, a, m, op.place);
-        return;
-    };
-    if op.value >= m.values_len { o.str(a, "0"); return; }
-    ir::IrValue v = m.values[usize(op.value)];
-    if v.kind == ir::ValueKind::VK_Bool { if v.bool_val { o.str(a, "true"); } else { o.str(a, "false"); }; return; }
-    if v.kind == ir::ValueKind::VK_Float { o.str(a, "("); emit_tname(o, a, m, v.type); o.str(a, ")"); o.add_f64(a, v.float_val); return; }
-    if v.kind == ir::ValueKind::VK_String {
-        o.str(a, "("); emit_tname(o, a, m, v.type); o.str(a, ")");
-        emit_c_str(o, a, ir::str_view(m, v.str_val));
-        return;
-    };
-    if v.kind == ir::ValueKind::VK_Null { o.str(a, "NULL"); return; }
-    if v.type < m.types_len && m.types[usize(v.type)].kind == ir::TypeKind::TK_FnPtr {
-        if v.int_val >= 0 && u64(v.int_val) < u64(m.functions_len) {
-            o.str(a, "(("); emit_tname(o, a, m, v.type); o.str(a, ")&"); emit_cname(o, a, m, u32(v.int_val)); o.str(a, ")");
-        } else { o.str(a, "NULL"); }
-        return;
-    };
-    o.str(a, "("); emit_tname(o, a, m, v.type); o.str(a, ")(");
-    if v.int_val == -9223372036854775808 && v.type < m.types_len && is_int_ty_kind(m.types[usize(v.type)].kind) { o.str(a, "-9223372036854775807LL - 1"); }
-    else { o.add_i64(a, v.int_val); };
-    o.str(a, ")");
-};
-
-libAether::TL::String::View op_word(ir::RvalueKind k) {
-    if k == ir::RvalueKind::RK_Add { return sv_cstr("+"); }
-    if k == ir::RvalueKind::RK_Sub { return sv_cstr("-"); }
-    if k == ir::RvalueKind::RK_Mul { return sv_cstr("*"); }
-    if k == ir::RvalueKind::RK_Div { return sv_cstr("/"); }
-    if k == ir::RvalueKind::RK_Rem { return sv_cstr("%"); }
-    if k == ir::RvalueKind::RK_Shl { return sv_cstr("<<"); }
-    if k == ir::RvalueKind::RK_Shr { return sv_cstr(">>"); }
-    if k == ir::RvalueKind::RK_And { return sv_cstr("&"); }
-    if k == ir::RvalueKind::RK_Or { return sv_cstr("|"); }
-    if k == ir::RvalueKind::RK_Xor { return sv_cstr("^"); }
-    if k == ir::RvalueKind::RK_Eq { return sv_cstr("=="); }
-    if k == ir::RvalueKind::RK_Ne { return sv_cstr("!="); }
-    if k == ir::RvalueKind::RK_Lt { return sv_cstr("<"); }
-    if k == ir::RvalueKind::RK_Le { return sv_cstr("<="); }
-    if k == ir::RvalueKind::RK_Gt { return sv_cstr(">"); }
-    if k == ir::RvalueKind::RK_Ge { return sv_cstr(">="); }
-    return sv_cstr("+");
-};
-
-void emit_rvalue(text::TextBuf& o, libAether::v0::alloc::Arena& a, ir::Module& m, ir::IrRvalue r, u32 dest_ty) {
-    if r.kind == ir::RvalueKind::RK_Use { emit_operand(o, a, m, r.a, dest_ty); return; }
-    if r.kind == ir::RvalueKind::RK_Neg { o.str(a, "(-"); emit_operand(o, a, m, r.a, dest_ty); o.str(a, ")"); return; }
-    if r.kind == ir::RvalueKind::RK_Not { o.str(a, "(!("); emit_operand(o, a, m, r.a, dest_ty); o.str(a, "))"); return; }
-    if r.kind == ir::RvalueKind::RK_Tag {
-        o.str(a, "(("); emit_tname(o, a, m, dest_ty); o.str(a, ")("); emit_operand(o, a, m, r.a, dest_ty); o.str(a, ".tag))"); return;
-    };
-    if r.kind == ir::RvalueKind::RK_Add || r.kind == ir::RvalueKind::RK_Sub || r.kind == ir::RvalueKind::RK_Mul || r.kind == ir::RvalueKind::RK_Div || r.kind == ir::RvalueKind::RK_Rem || r.kind == ir::RvalueKind::RK_Shl || r.kind == ir::RvalueKind::RK_Shr || r.kind == ir::RvalueKind::RK_And || r.kind == ir::RvalueKind::RK_Or || r.kind == ir::RvalueKind::RK_Xor || r.kind == ir::RvalueKind::RK_Eq || r.kind == ir::RvalueKind::RK_Ne || r.kind == ir::RvalueKind::RK_Lt || r.kind == ir::RvalueKind::RK_Le || r.kind == ir::RvalueKind::RK_Gt || r.kind == ir::RvalueKind::RK_Ge {
-        if r.mode == ir::OpMode::OM_Checked && (r.kind == ir::RvalueKind::RK_Add || r.kind == ir::RvalueKind::RK_Sub) {
-            o.str(a, "ir_chk_");
-            if r.kind == ir::RvalueKind::RK_Add { o.str(a, "add_"); } else { o.str(a, "sub_"); };
-            o.add_u32(a, dest_ty); o.str(a, "(");
-            emit_operand(o, a, m, r.a, dest_ty); o.str(a, ", ");
-            emit_operand(o, a, m, r.b, dest_ty); o.str(a, ")");
+    void emit_typedef(text::TextBuf& o, libAether::v0::alloc::Arena& a, ir::Module& m, u32 ty) {
+        using this;
+        ir::IrType t = m.types[usize(ty)];
+        if t.kind == ir::TypeKind::TK_Ptr || t.kind == ir::TypeKind::TK_Ref {
+            o.str(a, "typedef "); this.emit_tname(o, a, m, t.data); o.str(a, " *ir_t"); o.add_u32(a, ty); o.str(a, ";\n");
             return;
         };
-        o.str(a, "(("); emit_tname(o, a, m, dest_ty); o.str(a, ")(");
-        emit_operand(o, a, m, r.a, dest_ty); o.str(a, " "); o.view_add(a, op_word(r.kind)); o.str(a, " ");
-        emit_operand(o, a, m, r.b, dest_ty); o.str(a, "))");
-        return;
-    };
-    if r.kind == ir::RvalueKind::RK_Cast {
-        if r.a.kind == ir::OperandKind::OK_Const && r.a.value < m.values_len {
-            ir::IrValue cv = m.values[usize(r.a.value)];
-            if cv.kind == ir::ValueKind::VK_Int && dest_ty < m.types_len {
-                ir::TypeKind dk = m.types[usize(dest_ty)].kind;
-                if is_int_ty_kind(dk) {
-                    o.str(a, "(("); emit_tname(o, a, m, dest_ty); o.str(a, ")(");
-                    if cv.int_val == -9223372036854775808 { o.str(a, "-9223372036854775807LL - 1"); }
-                    else { o.add_i64(a, cv.int_val); };
-                    o.str(a, "))");
-                    return;
-                };
-                if is_ptr_cast_kind(dk) {
-                    o.str(a, "(("); emit_tname(o, a, m, dest_ty); o.str(a, ")(uintptr_t)");
-                    o.add_u64(a, u64(cv.int_val));
-                    o.str(a, ")");
-                    return;
+        if t.kind == ir::TypeKind::TK_FnPtr {
+            o.str(a, "typedef "); this.emit_tname(o, a, m, t.result); o.str(a, " (*ir_t"); o.add_u32(a, ty); o.str(a, ")(");
+            if t.refs.count == 0 { o.str(a, "void"); }
+            else {
+                u32 i = 0;
+                while i < t.refs.count {
+                    if i != 0 { o.str(a, ", "); }
+                    this.emit_tname(o, a, m, m.refs[usize(t.refs.off + i)]);
+                    i = i + 1;
                 };
             };
+            o.str(a, ");\n");
+            return;
         };
-        o.str(a, "(("); emit_tname(o, a, m, dest_ty); o.str(a, ")(");
-        emit_operand(o, a, m, r.a, dest_ty); o.str(a, "))");
-        return;
+        if t.kind == ir::TypeKind::TK_Array {
+            if t.length == 0 {
+                o.str(a, "typedef struct { "); this.emit_tname(o, a, m, t.data); o.str(a, "* f0; uint64_t f1; } ir_t"); o.add_u32(a, ty); o.str(a, ";\n");
+            } else {
+                o.str(a, "typedef struct { "); this.emit_tname(o, a, m, t.data); o.str(a, " f0["); o.add_u32(a, t.length); o.str(a, "]; } ir_t"); o.add_u32(a, ty); o.str(a, ";\n");
+            };
+            return;
+        };
+        // Tuple, struct, enum: forward declared before, define here.
+        if t.kind == ir::TypeKind::TK_Struct && t.is_packed { o.str(a, "struct __attribute__((packed)) ir_t"); }
+        else { o.str(a, "struct ir_t"); };
+        o.add_u32(a, ty); o.str(a, " {\n");
+        if t.kind == ir::TypeKind::TK_Tuple {
+            u32 i = 0;
+            while i < t.refs.count {
+                o.str(a, "  "); this.emit_tname(o, a, m, m.refs[usize(t.refs.off + i)]); o.str(a, " f"); o.add_u32(a, i); o.str(a, ";\n");
+                i = i + 1;
+            };
+        } else if t.kind == ir::TypeKind::TK_Struct {
+            u32 i = 0;
+            while i < t.fields.count {
+                ir::IrField fd = m.fields[usize(t.fields.off + i)];
+                o.str(a, "  "); this.emit_tname(o, a, m, fd.type); o.str(a, " f"); o.add_u32(a, i); o.str(a, ";\n");
+                i = i + 1;
+            };
+        } else if t.kind == ir::TypeKind::TK_Enum {
+            o.str(a, "  int32_t tag;\n  union {\n");
+            u32 i = 0;
+            while i < t.variants.count {
+                ir::IrVariant v = m.variants[usize(t.variants.off + i)];
+                o.str(a, "    ");
+                if ir::is_none(v.payload_type) { o.str(a, "char"); } else { this.emit_tname(o, a, m, v.payload_type); };
+                o.str(a, " v"); o.add_u32(a, i); o.str(a, ";\n");
+                i = i + 1;
+            };
+            o.str(a, "  } u;\n");
+        };
+        o.str(a, "};\n");
     };
-    if r.kind == ir::RvalueKind::RK_Ref {
-        o.str(a, "&("); emit_place_lv(o, a, m, r.a.place); o.str(a, ")");
-        return;
+
+    void emit_place(text::TextBuf& o, libAether::v0::alloc::Arena& a, ir::Module& m, ir::IrPlace p) {
+        using this;
+        if p.base_kind == ir::PlaceBase::PB_Local { o.str(a, "v"); o.add_u32(a, p.base); }
+        else if p.base_kind == ir::PlaceBase::PB_Global { o.str(a, "g"); o.add_u32(a, p.base); }
+        else { o.str(a, "/*none*/"); }
+        u32 i = 0;
+        while i < p.projs.count {
+            ir::IrProjection pr = m.projections[usize(p.projs.off + i)];
+            if pr.kind == ir::ProjKind::PJ_Field { o.str(a, ".f"); o.add_u32(a, pr.index); }
+            else if pr.kind == ir::ProjKind::PJ_Deref { o.str(a, "(*"); o.str(a, ")"); }
+            else if pr.kind == ir::ProjKind::PJ_IndexLocal { o.str(a, "[v"); o.add_u32(a, pr.local); o.str(a, "]"); }
+            else if pr.kind == ir::ProjKind::PJ_AsVariant { o.str(a, ".u.v"); o.add_u32(a, pr.index); };
+            i = i + 1;
+        };
     };
-    if r.kind == ir::RvalueKind::RK_Aggregate {
-        if dest_ty < m.types_len && m.types[usize(dest_ty)].kind == ir::TypeKind::TK_Enum {
-            o.str(a, "(("); emit_tname(o, a, m, dest_ty); o.str(a, "){ .tag = "); o.add_i64(a, i64(r.agg_variant));
-            o.str(a, ", .u.v"); o.add_u32(a, r.agg_variant); o.str(a, " = ");
-            if r.args.count > 0 {
-                ir::IrOperand av = m.operands[usize(r.args.off)];
-                emit_operand(o, a, m, av, dest_ty);
-            } else { o.str(a, "0"); };
+
+    u32 gen_place_type(ir::Module& m, ir::IrFunction& f, ir::IrPlace p) {
+        using this;
+        u32 ty = ir::none();
+        if p.base_kind == ir::PlaceBase::PB_Local && p.base < f.locals.count {
+            ty = m.locals[usize(f.locals.off + p.base)].type;
+        } else if p.base_kind == ir::PlaceBase::PB_Global && p.base < m.globals_len {
+            ty = m.globals[usize(p.base)].type;
+        };
+        u32 i = 0;
+        while i < p.projs.count {
+            ir::IrProjection pr = m.projections[usize(p.projs.off + i)];
+            if ir::is_none(ty) || ty >= m.types_len { return ir::none(); };
+            ir::IrType t = m.types[usize(ty)];
+            if pr.kind == ir::ProjKind::PJ_Field {
+                if t.kind == ir::TypeKind::TK_Struct && pr.index < t.fields.count {
+                    ty = m.fields[usize(t.fields.off + pr.index)].type;
+                } else if t.kind == ir::TypeKind::TK_Tuple && pr.index < t.refs.count {
+                    ty = m.refs[usize(t.refs.off + pr.index)];
+                } else if t.kind == ir::TypeKind::TK_Array && t.length == 0 && pr.index == 0 {
+                    u32 pti = 0;
+                    let found_p = false;
+                    while pti < m.types_len {
+                        if m.types[usize(pti)].kind == ir::TypeKind::TK_Ptr && m.types[usize(pti)].data == t.data { ty = pti; found_p = true; break; };
+                        pti = pti + 1;
+                    };
+                    if !found_p { return ir::none(); };
+                } else if t.kind == ir::TypeKind::TK_Array && t.length == 0 && pr.index == 1 {
+                    u32 uti = 0;
+                    let found_u = false;
+                    while uti < m.types_len {
+                        if m.types[uti].kind == ir::TypeKind::TK_U64 { ty = uti; found_u = true; break; };
+                        uti = uti + 1;
+                    };
+                    if !found_u { return ir::none(); };
+                } else if t.kind == ir::TypeKind::TK_Array && t.length > 0 && pr.index == 0 {
+                    ty = ty;
+                } else { return ir::none(); };
+            } else if pr.kind == ir::ProjKind::PJ_Deref || pr.kind == ir::ProjKind::PJ_IndexLocal {
+                ty = t.data;
+            } else if pr.kind == ir::ProjKind::PJ_AsVariant {
+                if pr.index < t.variants.count {
+                    ty = m.variants[usize(t.variants.off + pr.index)].payload_type;
+                } else { return ir::none(); };
+            };
+            i = i + 1;
+        };
+        return ty;
+    };
+
+    void emit_place_lv(text::TextBuf& o, libAether::v0::alloc::Arena& a, ir::Module& m, ir::IrPlace p) {
+        using this;
+        // Deref projection needs to wrap the previous expression.
+        if p.base_kind == ir::PlaceBase::PB_Local { o.str(a, "v"); o.add_u32(a, p.base); }
+        else if p.base_kind == ir::PlaceBase::PB_Global { o.str(a, "g"); o.add_u32(a, p.base); }
+        else { o.str(a, "/*none*/"); }
+        u32 i = 0;
+        while i < p.projs.count {
+            ir::IrProjection pr = m.projections[usize(p.projs.off + i)];
+            if pr.kind == ir::ProjKind::PJ_Field { o.str(a, ".f"); o.add_u32(a, pr.index); }
+            else if pr.kind == ir::ProjKind::PJ_Deref { /* deref represented by pointer field access semantics */ o.str(a, "[0]"); }
+            else if pr.kind == ir::ProjKind::PJ_IndexLocal { o.str(a, "[v"); o.add_u32(a, pr.local); o.str(a, "]"); }
+            else if pr.kind == ir::ProjKind::PJ_AsVariant { o.str(a, ".u.v"); o.add_u32(a, pr.index); };
+            i = i + 1;
+        };
+    };
+
+    void emit_c_str(text::TextBuf& o, libAether::v0::alloc::Arena& a, libAether::TL::String::View v) {
+        using this;
+        o.putc(a, '"');
+        usize i = 0;
+        while i < v.length {
+            u8 c = u8(v.data[i])!;
+            if c == 34 { o.str(a, "\\\""); }
+            else if c == 92 { o.str(a, "\\\\"); }
+            else if c == 10 { o.str(a, "\\n"); }
+            else if c == 13 { o.str(a, "\\r"); }
+            else if c == 9 { o.str(a, "\\t"); }
+            else { o.putc(a, v.data[i]); };
+            i = i + 1;
+        };
+        o.putc(a, '"');
+    };
+
+    bool is_ptr_cast_kind(ir::TypeKind k) {
+        using this;
+        return k == ir::TypeKind::TK_Ptr || k == ir::TypeKind::TK_Ref || k == ir::TypeKind::TK_FnPtr;
+    };
+
+    libAether::TL::String::View base_fn_name(libAether::TL::String::View nm) {
+        using this;
+        usize last = 0;
+        let found = false;
+        usize i = 0;
+        while i + 1 < nm.length {
+            if u8(nm.data[i])! == 58 && u8(nm.data[i + 1])! == 58 { last = i + 2; found = true; };
+            i = i + 1;
+        };
+        if !found { return nm; };
+        libAether::TL::String::View out;
+        out.data = nm.data + last;
+        out.length = nm.length - last;
+        return out;
+    };
+
+    void emit_operand(text::TextBuf& o, libAether::v0::alloc::Arena& a, ir::Module& m, ir::IrOperand op, u32 hint_ty) {
+        using this;
+        if op.kind != ir::OperandKind::OK_Const {
+            this.emit_place_lv(o, a, m, op.place);
+            return;
+        };
+        if op.value >= m.values_len { o.str(a, "0"); return; }
+        ir::IrValue v = m.values[usize(op.value)];
+        if v.kind == ir::ValueKind::VK_Bool { if v.bool_val { o.str(a, "true"); } else { o.str(a, "false"); }; return; }
+        if v.kind == ir::ValueKind::VK_Float { o.str(a, "("); this.emit_tname(o, a, m, v.type); o.str(a, ")"); o.add_f64(a, v.float_val); return; }
+        if v.kind == ir::ValueKind::VK_String {
+            o.str(a, "("); this.emit_tname(o, a, m, v.type); o.str(a, ")");
+            this.emit_c_str(o, a, m.str_view(v.str_val));
+            return;
+        };
+        if v.kind == ir::ValueKind::VK_Null { o.str(a, "NULL"); return; }
+        if v.type < m.types_len && m.types[usize(v.type)].kind == ir::TypeKind::TK_FnPtr {
+            if v.int_val >= 0 && u64(v.int_val) < u64(m.functions_len) {
+                o.str(a, "(("); this.emit_tname(o, a, m, v.type); o.str(a, ")&"); this.emit_cname(o, a, m, u32(v.int_val)); o.str(a, ")");
+            } else { o.str(a, "NULL"); }
+            return;
+        };
+        o.str(a, "("); this.emit_tname(o, a, m, v.type); o.str(a, ")(");
+        if v.int_val == -9223372036854775808 && v.type < m.types_len && this.is_int_ty_kind(m.types[usize(v.type)].kind) { o.str(a, "-9223372036854775807LL - 1"); }
+        else { o.add_i64(a, v.int_val); };
+        o.str(a, ")");
+    };
+
+    libAether::TL::String::View op_word(ir::RvalueKind k) {
+        using this;
+        if k == ir::RvalueKind::RK_Add { return this.sv_cstr("+"); }
+        if k == ir::RvalueKind::RK_Sub { return this.sv_cstr("-"); }
+        if k == ir::RvalueKind::RK_Mul { return this.sv_cstr("*"); }
+        if k == ir::RvalueKind::RK_Div { return this.sv_cstr("/"); }
+        if k == ir::RvalueKind::RK_Rem { return this.sv_cstr("%"); }
+        if k == ir::RvalueKind::RK_Shl { return this.sv_cstr("<<"); }
+        if k == ir::RvalueKind::RK_Shr { return this.sv_cstr(">>"); }
+        if k == ir::RvalueKind::RK_And { return this.sv_cstr("&"); }
+        if k == ir::RvalueKind::RK_Or { return this.sv_cstr("|"); }
+        if k == ir::RvalueKind::RK_Xor { return this.sv_cstr("^"); }
+        if k == ir::RvalueKind::RK_Eq { return this.sv_cstr("=="); }
+        if k == ir::RvalueKind::RK_Ne { return this.sv_cstr("!="); }
+        if k == ir::RvalueKind::RK_Lt { return this.sv_cstr("<"); }
+        if k == ir::RvalueKind::RK_Le { return this.sv_cstr("<="); }
+        if k == ir::RvalueKind::RK_Gt { return this.sv_cstr(">"); }
+        if k == ir::RvalueKind::RK_Ge { return this.sv_cstr(">="); }
+        return this.sv_cstr("+");
+    };
+
+    void emit_rvalue(text::TextBuf& o, libAether::v0::alloc::Arena& a, ir::Module& m, ir::IrRvalue r, u32 dest_ty) {
+        using this;
+        if r.kind == ir::RvalueKind::RK_Use { this.emit_operand(o, a, m, r.a, dest_ty); return; }
+        if r.kind == ir::RvalueKind::RK_Neg { o.str(a, "(-"); this.emit_operand(o, a, m, r.a, dest_ty); o.str(a, ")"); return; }
+        if r.kind == ir::RvalueKind::RK_Not { o.str(a, "(!("); this.emit_operand(o, a, m, r.a, dest_ty); o.str(a, "))"); return; }
+        if r.kind == ir::RvalueKind::RK_Tag {
+            o.str(a, "(("); this.emit_tname(o, a, m, dest_ty); o.str(a, ")("); this.emit_operand(o, a, m, r.a, dest_ty); o.str(a, ".tag))"); return;
+        };
+        if r.kind == ir::RvalueKind::RK_Add || r.kind == ir::RvalueKind::RK_Sub || r.kind == ir::RvalueKind::RK_Mul || r.kind == ir::RvalueKind::RK_Div || r.kind == ir::RvalueKind::RK_Rem || r.kind == ir::RvalueKind::RK_Shl || r.kind == ir::RvalueKind::RK_Shr || r.kind == ir::RvalueKind::RK_And || r.kind == ir::RvalueKind::RK_Or || r.kind == ir::RvalueKind::RK_Xor || r.kind == ir::RvalueKind::RK_Eq || r.kind == ir::RvalueKind::RK_Ne || r.kind == ir::RvalueKind::RK_Lt || r.kind == ir::RvalueKind::RK_Le || r.kind == ir::RvalueKind::RK_Gt || r.kind == ir::RvalueKind::RK_Ge {
+            if r.mode == ir::OpMode::OM_Checked && (r.kind == ir::RvalueKind::RK_Add || r.kind == ir::RvalueKind::RK_Sub) {
+                o.str(a, "ir_chk_");
+                if r.kind == ir::RvalueKind::RK_Add { o.str(a, "add_"); } else { o.str(a, "sub_"); };
+                o.add_u32(a, dest_ty); o.str(a, "(");
+                this.emit_operand(o, a, m, r.a, dest_ty); o.str(a, ", ");
+                this.emit_operand(o, a, m, r.b, dest_ty); o.str(a, ")");
+                return;
+            };
+            o.str(a, "(("); this.emit_tname(o, a, m, dest_ty); o.str(a, ")(");
+            this.emit_operand(o, a, m, r.a, dest_ty); o.str(a, " "); o.view_add(a, this.op_word(r.kind)); o.str(a, " ");
+            this.emit_operand(o, a, m, r.b, dest_ty); o.str(a, "))");
+            return;
+        };
+        if r.kind == ir::RvalueKind::RK_Cast {
+            if !ir::is_none(r.cast_kind) && this.sv_is_c(m.str_view(r.cast_kind), "chk_cast") {
+                u32 src_ty = r.agg_type;
+                if ir::is_none(src_ty) { src_ty = dest_ty; };
+                let src_unsigned = false;
+                let src_float = false;
+                if src_ty < m.types_len {
+                    ir::TypeKind sk0 = m.types[usize(src_ty)].kind;
+                    if (sk0 == ir::TypeKind::TK_C8 || sk0 == ir::TypeKind::TK_C16 || sk0 == ir::TypeKind::TK_C32) { src_unsigned = true; };
+                    if (sk0 == ir::TypeKind::TK_F32 || sk0 == ir::TypeKind::TK_F64) { src_float = true; };
+                };
+                if src_unsigned {
+                    o.str(a, "({ __auto_type __v = (");
+                    this.emit_operand(o, a, m, r.a, src_ty);
+                    o.str(a, "); long double __cv = (long double)((uint64_t)(__v)); if (__cv != __cv");
+                } else {
+                    o.str(a, "({ __auto_type __v = (");
+                    this.emit_operand(o, a, m, r.a, src_ty);
+                    o.str(a, "); long double __cv = (long double)(__v); if (__cv != __cv");
+                };
+                if src_float {
+                    o.str(a, " || __cv < -1.0e30L || __cv > 1.0e30L");
+                } else if dest_ty < m.types_len {
+                    ir::TypeKind dk = m.types[usize(dest_ty)].kind;
+                    if (dk == ir::TypeKind::TK_I8) { o.str(a, " || __cv < -128.0L || __cv > 127.0L"); }
+                    else if (dk == ir::TypeKind::TK_I16) { o.str(a, " || __cv < -32768.0L || __cv > 32767.0L"); }
+                    else if (dk == ir::TypeKind::TK_I32) { o.str(a, " || __cv < -2147483648.0L || __cv > 2147483647.0L"); }
+                    else if (dk == ir::TypeKind::TK_I64) { o.str(a, " || __cv < -9223372036854775808.0L || __cv > 9223372036854775807.0L"); }
+                    else if (dk == ir::TypeKind::TK_U8 || dk == ir::TypeKind::TK_C8) { o.str(a, " || __cv < 0.0L || __cv > 255.0L"); }
+                    else if (dk == ir::TypeKind::TK_U16 || dk == ir::TypeKind::TK_C16) { o.str(a, " || __cv < 0.0L || __cv > 65535.0L"); }
+                    else if (dk == ir::TypeKind::TK_U32 || dk == ir::TypeKind::TK_C32) { o.str(a, " || __cv < 0.0L || __cv > 4294967295.0L"); }
+                    else if (dk == ir::TypeKind::TK_U64) { o.str(a, " || __cv < 0.0L || __cv > 18446744073709551615.0L"); }
+                    else if (dk == ir::TypeKind::TK_Bool) { o.str(a, " || __cv < 0.0L || __cv > 1.0L"); };
+                };
+                if src_float {
+                    o.str(a, ") { ir_trap_now(\"cast\", \"cast out of range\"); }; __int128 __ri = (__int128)(__cv >= 0.0L ? (__cv + 0.5L) : (__cv - 0.5L)); if ((long double)__ri");
+                    if dest_ty < m.types_len {
+                        ir::TypeKind dk = m.types[usize(dest_ty)].kind;
+                        if (dk == ir::TypeKind::TK_I8) { o.str(a, " < -128.0L || (long double)__ri > 127.0L"); }
+                        else if (dk == ir::TypeKind::TK_I16) { o.str(a, " < -32768.0L || (long double)__ri > 32767.0L"); }
+                        else if (dk == ir::TypeKind::TK_I32) { o.str(a, " < -2147483648.0L || (long double)__ri > 2147483647.0L"); }
+                        else if (dk == ir::TypeKind::TK_I64) { o.str(a, " < -9223372036854775808.0L || (long double)__ri > 9223372036854775807.0L"); }
+                        else if (dk == ir::TypeKind::TK_U8 || dk == ir::TypeKind::TK_C8) { o.str(a, " < 0.0L || (long double)__ri > 255.0L"); }
+                        else if (dk == ir::TypeKind::TK_U16 || dk == ir::TypeKind::TK_C16) { o.str(a, " < 0.0L || (long double)__ri > 65535.0L"); }
+                        else if (dk == ir::TypeKind::TK_U32 || dk == ir::TypeKind::TK_C32) { o.str(a, " < 0.0L || (long double)__ri > 4294967295.0L"); }
+                        else if (dk == ir::TypeKind::TK_U64) { o.str(a, " < 0.0L || (long double)__ri > 18446744073709551615.0L"); }
+                        else if (dk == ir::TypeKind::TK_Bool) { o.str(a, " < 0.0L || (long double)__ri > 1.0L"); };
+                    };
+                    o.str(a, ") { ir_trap_now(\"cast\", \"cast out of range\"); }; (");
+                    this.emit_tname(o, a, m, dest_ty);
+                    o.str(a, ")(__ri); })");
+                    return;
+                };
+                o.str(a, ") { ir_trap_now(\"cast\", \"cast out of range\"); }; (");
+                this.emit_tname(o, a, m, dest_ty);
+                o.str(a, ")(__v); })");
+                return;
+            };
+            if r.a.kind == ir::OperandKind::OK_Const && r.a.value < m.values_len {
+                ir::IrValue cv = m.values[usize(r.a.value)];
+                if cv.kind == ir::ValueKind::VK_Int && dest_ty < m.types_len {
+                    ir::TypeKind dk = m.types[usize(dest_ty)].kind;
+                    if this.is_int_ty_kind(dk) {
+                        o.str(a, "(("); this.emit_tname(o, a, m, dest_ty); o.str(a, ")(");
+                        if cv.int_val == -9223372036854775808 { o.str(a, "-9223372036854775807LL - 1"); }
+                        else { o.add_i64(a, cv.int_val); };
+                        o.str(a, "))");
+                        return;
+                    };
+                    if this.is_ptr_cast_kind(dk) {
+                        if cv.type < m.types_len && m.types[usize(cv.type)].kind == ir::TypeKind::TK_FnPtr {
+                            o.str(a, "(("); this.emit_tname(o, a, m, dest_ty); o.str(a, ")(uintptr_t)");
+                            this.emit_operand(o, a, m, r.a, dest_ty);
+                            o.str(a, ")");
+                            return;
+                        };
+                        o.str(a, "(("); this.emit_tname(o, a, m, dest_ty); o.str(a, ")(uintptr_t)");
+                        o.add_u64(a, u64(cv.int_val));
+                        o.str(a, ")");
+                        return;
+                    };
+                };
+            };
+            o.str(a, "(("); this.emit_tname(o, a, m, dest_ty); o.str(a, ")(");
+            this.emit_operand(o, a, m, r.a, dest_ty); o.str(a, "))");
+            return;
+        };
+        if r.kind == ir::RvalueKind::RK_Ref {
+            o.str(a, "&("); this.emit_place_lv(o, a, m, r.a.place); o.str(a, ")");
+            return;
+        };
+        if r.kind == ir::RvalueKind::RK_Aggregate {
+            if dest_ty < m.types_len && m.types[usize(dest_ty)].kind == ir::TypeKind::TK_Enum {
+                o.str(a, "(("); this.emit_tname(o, a, m, dest_ty); o.str(a, "){ .tag = "); o.add_i64(a, i64(r.agg_variant));
+                o.str(a, ", .u.v"); o.add_u32(a, r.agg_variant); o.str(a, " = ");
+                if r.args.count > 0 {
+                    ir::IrOperand av = m.operands[usize(r.args.off)];
+                    this.emit_operand(o, a, m, av, dest_ty);
+                } else { o.str(a, "0"); };
+                o.str(a, " })");
+                return;
+            };
+            if dest_ty < m.types_len && m.types[usize(dest_ty)].kind == ir::TypeKind::TK_Array {
+                ir::IrType at0 = m.types[usize(dest_ty)];
+                if at0.length == 0 {
+                    o.str(a, "(("); this.emit_tname(o, a, m, dest_ty); o.str(a, "){ .f0 = ");
+                    if r.args.count > 0 { this.emit_operand(o, a, m, m.operands[usize(r.args.off)], ir::none()); } else { o.str(a, "NULL"); };
+                    o.str(a, ", .f1 = ");
+                    if r.args.count > 1 { this.emit_operand(o, a, m, m.operands[usize(r.args.off + 1)], ir::none()); } else { o.str(a, "0"); };
+                    o.str(a, " })");
+                    return;
+                };
+
+                ir::IrType at = m.types[usize(dest_ty)];
+                o.str(a, "(("); this.emit_tname(o, a, m, dest_ty); o.str(a, "){ .f0 = { ");
+                u32 i0 = 0;
+                while i0 < r.args.count {
+                    if i0 != 0 { o.str(a, ", "); };
+                    ir::IrOperand av0 = m.operands[usize(r.args.off + i0)];
+                    this.emit_operand(o, a, m, av0, at.data);
+                    i0 = i0 + 1;
+                };
+                o.str(a, " } })");
+                return;
+            };
+            o.str(a, "(("); this.emit_tname(o, a, m, dest_ty); o.str(a, "){ ");
+            u32 i = 0;
+            while i < r.args.count {
+                if i != 0 { o.str(a, ", "); }
+                o.str(a, ".f"); o.add_u32(a, i); o.str(a, " = ");
+                ir::IrOperand av = m.operands[usize(r.args.off + i)];
+                this.emit_operand(o, a, m, av, dest_ty);
+                i = i + 1;
+            };
             o.str(a, " })");
             return;
         };
-        if dest_ty < m.types_len && m.types[usize(dest_ty)].kind == ir::TypeKind::TK_Array {
-            ir::IrType at = m.types[usize(dest_ty)];
-            o.str(a, "(("); emit_tname(o, a, m, dest_ty); o.str(a, "){ .f = { ");
-            u32 i0 = 0;
-            while i0 < r.args.count {
-                if i0 != 0 { o.str(a, ", "); };
-                ir::IrOperand av0 = m.operands[usize(r.args.off + i0)];
-                emit_operand(o, a, m, av0, at.data);
-                i0 = i0 + 1;
+        o.str(a, "0");
+    };
+
+    void emit_cname(text::TextBuf& o, libAether::v0::alloc::Arena& a, ir::Module& m, u32 fi) {
+        using this;
+        ir::IrFunction f = m.functions[usize(fi)];
+        if f.signature.extern_c {
+            libAether::TL::String::View nm = m.str_view(f.name);
+            if nm.length == 5 && nm.data[0] == 'p' && nm.data[1] == 'r' && nm.data[2] == 'i' && nm.data[3] == 'n' && nm.data[4] == 't' { o.str(a, "printf"); return; };
+            // Extern C names with namespace separators or other non-C characters are
+            // sanitized into valid C identifiers; ordinary names stay unchanged.
+            usize i = 0;
+            while i < nm.length {
+                u8 c = u8(nm.data[i])!;
+                if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 {
+                    o.putc(a, c);
+                } else if (c == 58 && i + 1 < nm.length && u8(nm.data[i + 1])! == 58) {
+                    o.str(a, "__");
+                    i = i + 1;
+                } else {
+                    o.str(a, "_");
+                };
+                i = i + 1;
             };
-            o.str(a, " } })");
             return;
         };
-        o.str(a, "(("); emit_tname(o, a, m, dest_ty); o.str(a, "){ ");
-        u32 i = 0;
-        while i < r.args.count {
-            if i != 0 { o.str(a, ", "); }
-            o.str(a, ".f"); o.add_u32(a, i); o.str(a, " = ");
-            ir::IrOperand av = m.operands[usize(r.args.off + i)];
-            emit_operand(o, a, m, av, dest_ty);
-            i = i + 1;
-        };
-        o.str(a, " })");
-        return;
+        o.str(a, "ir_fn_"); o.add_u32(a, fi);
     };
-    o.str(a, "0");
-};
 
-void emit_cname(text::TextBuf& o, libAether::v0::alloc::Arena& a, ir::Module& m, u32 fi) {
-    ir::IrFunction f = m.functions[usize(fi)];
-    if f.signature.extern_c {
-        libAether::TL::String::View nm = ir::str_view(m, f.name);
-        if nm.length == 5 && nm.data[0] == 'p' && nm.data[1] == 'r' && nm.data[2] == 'i' && nm.data[3] == 'n' && nm.data[4] == 't' { o.str(a, "printf"); return; };
-        // Extern C names with namespace separators or other non-C characters are
-        // sanitized into valid C identifiers; ordinary names stay unchanged.
-        usize i = 0;
-        while i < nm.length {
-            u8 c = u8(nm.data[i]);
-            if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 {
-                o.putc(a, c);
-            } else if (c == 58 && i + 1 < nm.length && u8(nm.data[i + 1]) == 58) {
-                o.str(a, "__");
+    void emit_signature(text::TextBuf& o, libAether::v0::alloc::Arena& a, ir::Module& m, u32 fi, bool with_names) {
+        using this;
+        ir::IrFunction f = m.functions[usize(fi)];
+        this.emit_tname(o, a, m, f.signature.result);
+        o.str(a, " "); this.emit_cname(o, a, m, fi); o.str(a, "(");
+        u32 np = f.signature.params.count;
+        if np == 0 && !f.signature.variadic { o.str(a, "void"); }
+        else {
+            u32 i = 0;
+            while i < np {
+                if i != 0 { o.str(a, ", "); }
+                u32 pt = m.refs[usize(f.signature.params.off + i)];
+                this.emit_tname(o, a, m, pt);
+                if with_names { o.str(a, " v"); o.add_u32(a, i + 1); }
                 i = i + 1;
-            } else {
-                o.str(a, "_");
+            };
+            if f.signature.variadic { o.str(a, ", ..."); };
+        };
+        o.str(a, ")");
+    };
+
+    bool ref_def_ready(ir::Module& m, u8* done, u32 ty) {
+        using this;
+        if ir::is_none(ty) || ty >= m.types_len { return true; }
+        ir::IrType t = m.types[usize(ty)];
+        if this.is_prim_kind(t.kind) { return true; }
+        if t.kind == ir::TypeKind::TK_Ptr || t.kind == ir::TypeKind::TK_Ref || t.kind == ir::TypeKind::TK_FnPtr { return true; }
+        return done[usize(ty)] != 0;
+    };
+
+    bool agg_def_ready(ir::Module& m, u8* done, u32 ty) {
+        using this;
+        ir::IrType t = m.types[usize(ty)];
+        if t.kind == ir::TypeKind::TK_Array { return this.ref_def_ready(m, done, t.data); }
+        if t.kind == ir::TypeKind::TK_Tuple {
+            u32 i = 0;
+            while i < t.refs.count {
+                if !this.ref_def_ready(m, done, m.refs[usize(t.refs.off + i)]) { return false; }
+                i = i + 1;
+            };
+            return true;
+        };
+        if t.kind == ir::TypeKind::TK_Struct {
+            u32 i = 0;
+            while i < t.fields.count {
+                if !this.ref_def_ready(m, done, m.fields[usize(t.fields.off + i)].type) { return false; }
+                i = i + 1;
+            };
+            return true;
+        };
+        if t.kind == ir::TypeKind::TK_Enum {
+            u32 i = 0;
+            while i < t.variants.count {
+                if !this.ref_def_ready(m, done, m.variants[usize(t.variants.off + i)].payload_type) { return false; }
+                i = i + 1;
+            };
+            return true;
+        };
+        return true;
+    };
+
+    bool sv_is_c(libAether::TL::String::View v, c8* s) {
+        using this;
+        usize i = 0;
+        while s[i] != 0 {
+            if i >= v.length || v.data[i] != s[i] { return false; };
+            i = i + 1;
+        };
+        return i == v.length;
+    };
+
+    bool sv_has_sub(libAether::TL::String::View s, c8* sub) {
+        using this;
+        libAether::TL::String::View n = libAether::v0::str::from_cstr(sub);
+        if n.length == 0 || n.length > s.length { return false; };
+        usize i = 0;
+        while i + n.length <= s.length {
+            usize j = 0;
+            let eq = true;
+            while j < n.length {
+                if s.data[i + j] != n.data[j] { eq = false; break; };
+                j = j + 1;
+            };
+            if eq { return true; };
+            i = i + 1;
+        };
+        return false;
+    };
+
+    bool api_in_headers(ir::Module& m, libAether::TL::String::View nm) {
+        using this;
+        let want_win = this.sv_is_c(nm, "GetTickCount") || this.sv_is_c(nm, "GetTickCount64");
+        let want_net = this.sv_is_c(nm, "socket") || this.sv_is_c(nm, "bind") || this.sv_is_c(nm, "listen") || this.sv_is_c(nm, "accept") || this.sv_is_c(nm, "connect") || this.sv_is_c(nm, "send") || this.sv_is_c(nm, "recv") || this.sv_is_c(nm, "shutdown") || this.sv_is_c(nm, "getsockname");
+        if !want_win && !want_net { return false; };
+        if want_net { return true; };
+        u32 ci = 0;
+        while ci < m.c_includes.count {
+            u32 sid = m.refs[usize(m.c_includes.off + ci)];
+            libAether::TL::String::View inc = m.str_view(sid);
+            if this.sv_has_sub(inc, "windows.h") || this.sv_has_sub(inc, "winsock") || this.sv_has_sub(inc, "catpp_net_os.h") || this.sv_has_sub(inc, "catpp_async_os.h") { return true; };
+            ci = ci + 1;
+        };
+        return false;
+    };
+
+    bool is_crt_fn(libAether::TL::String::View nm) {
+        using this;
+        if (nm.length >= 6 && nm.data[0] == 'c' && nm.data[1] == 'a' && nm.data[2] == 't' && nm.data[3] == 'p' && nm.data[4] == 'p' && nm.data[5] == '_') { return true; };
+        if (this.sv_is_c(nm, "memcmp") || this.sv_is_c(nm, "memmove") || this.sv_is_c(nm, "memchr") || this.sv_is_c(nm, "memset") || this.sv_is_c(nm, "memcpy") || this.sv_is_c(nm, "malloc") || this.sv_is_c(nm, "calloc") || this.sv_is_c(nm, "realloc") || this.sv_is_c(nm, "free") || this.sv_is_c(nm, "strcpy") || this.sv_is_c(nm, "strncpy") || this.sv_is_c(nm, "strcat") || this.sv_is_c(nm, "strncat") || this.sv_is_c(nm, "strncmp") || this.sv_is_c(nm, "strchr") || this.sv_is_c(nm, "strrchr") || this.sv_is_c(nm, "strstr") || this.sv_is_c(nm, "strtok") || this.sv_is_c(nm, "getenv") || this.sv_is_c(nm, "getcwd") || this.sv_is_c(nm, "fopen") || this.sv_is_c(nm, "fclose") || this.sv_is_c(nm, "fread") || this.sv_is_c(nm, "fwrite") || this.sv_is_c(nm, "fseek") || this.sv_is_c(nm, "ftell") || this.sv_is_c(nm, "fflush") || this.sv_is_c(nm, "fgets") || this.sv_is_c(nm, "fputc") || this.sv_is_c(nm, "fputs") || this.sv_is_c(nm, "getchar") || this.sv_is_c(nm, "scanf") || this.sv_is_c(nm, "sprintf") || this.sv_is_c(nm, "vsprintf") || this.sv_is_c(nm, "sscanf") || this.sv_is_c(nm, "remove") || this.sv_is_c(nm, "rename")) { return true; };
+        if (this.sv_is_c(nm, "atoi") || this.sv_is_c(nm, "atol") || this.sv_is_c(nm, "atoll") || this.sv_is_c(nm, "atof") || this.sv_is_c(nm, "strtod") || this.sv_is_c(nm, "strtol") || this.sv_is_c(nm, "strtoul") || this.sv_is_c(nm, "strtoll") || this.sv_is_c(nm, "strtoull") || this.sv_is_c(nm, "abs") || this.sv_is_c(nm, "labs") || this.sv_is_c(nm, "llabs") || this.sv_is_c(nm, "qsort") || this.sv_is_c(nm, "bsearch") || this.sv_is_c(nm, "rand") || this.sv_is_c(nm, "srand")) { return true; };
+        if (this.sv_is_c(nm, "sqrt") || this.sv_is_c(nm, "log") || this.sv_is_c(nm, "log10") || this.sv_is_c(nm, "sin") || this.sv_is_c(nm, "cos") || this.sv_is_c(nm, "tan") || this.sv_is_c(nm, "pow") || this.sv_is_c(nm, "fmod") || this.sv_is_c(nm, "floor") || this.sv_is_c(nm, "ceil") || this.sv_is_c(nm, "fabs")) { return true; };
+
+        if nm.length == 6 && nm.data[0] == 'p' && nm.data[1] == 'r' && nm.data[2] == 'i' && nm.data[3] == 'n' && nm.data[4] == 't' && nm.data[5] == 'f' { return true; }
+        if nm.length == 7 && nm.data[0] == 'f' && nm.data[1] == 'p' && nm.data[2] == 'r' && nm.data[3] == 'i' && nm.data[4] == 'n' && nm.data[5] == 't' && nm.data[6] == 'f' { return true; }
+        if nm.length == 4 && nm.data[0] == 'p' && nm.data[1] == 'u' && nm.data[2] == 't' && nm.data[3] == 's' { return true; }
+        if nm.length == 7 && nm.data[0] == 'p' && nm.data[1] == 'u' && nm.data[2] == 't' && nm.data[3] == 'c' && nm.data[4] == 'h' && nm.data[5] == 'a' && nm.data[6] == 'r' { return true; }
+        if nm.length == 9 && nm.data[0] == 's' && nm.data[1] == 'n' && nm.data[2] == 'p' && nm.data[3] == 'r' && nm.data[4] == 'i' && nm.data[5] == 'n' && nm.data[6] == 't' && nm.data[7] == 'f' { return true; }
+        if nm.length == 10 && nm.data[0] == 'v' && nm.data[1] == 's' && nm.data[2] == 'n' && nm.data[3] == 'p' && nm.data[4] == 'r' && nm.data[5] == 'i' && nm.data[6] == 'n' && nm.data[7] == 't' && nm.data[8] == 'f' { return true; }
+        if nm.length == 4 && nm.data[0] == 'f' && nm.data[1] == 'r' && nm.data[2] == 'e' && nm.data[3] == 'e' { return true; }
+        if nm.length == 6 && nm.data[0] == 'm' && nm.data[1] == 'e' && nm.data[2] == 'm' && nm.data[3] == 'c' && nm.data[4] == 'p' && nm.data[5] == 'y' { return true; }
+        if nm.length == 6 && nm.data[0] == 'm' && nm.data[1] == 'e' && nm.data[2] == 'm' && nm.data[3] == 's' && nm.data[4] == 'e' && nm.data[5] == 't' { return true; }
+        if nm.length == 6 && nm.data[0] == 's' && nm.data[1] == 't' && nm.data[2] == 'r' && nm.data[3] == 'l' && nm.data[4] == 'e' && nm.data[5] == 'n' { return true; }
+        if nm.length == 6 && nm.data[0] == 's' && nm.data[1] == 't' && nm.data[2] == 'r' && nm.data[3] == 'c' && nm.data[4] == 'm' && nm.data[5] == 'p' { return true; }
+        if nm.length == 4 && nm.data[0] == 'e' && nm.data[1] == 'x' && nm.data[2] == 'i' && nm.data[3] == 't' { return true; }
+        if nm.length == 6 && nm.data[0] == 's' && nm.data[1] == 'y' && nm.data[2] == 's' && nm.data[3] == 't' && nm.data[4] == 'e' && nm.data[5] == 'm' { return true; }
+        if nm.length == 5 && nm.data[0] == 'a' && nm.data[1] == 'b' && nm.data[2] == 'o' && nm.data[3] == 'r' && nm.data[4] == 't' { return true; }
+        if nm.length == 5 && nm.data[0] == 'p' && nm.data[1] == 'r' && nm.data[2] == 'i' && nm.data[3] == 'n' && nm.data[4] == 't' { return true; }
+        return false;
+    };
+
+    i32 ir_field_index(ir::Module& m, u32 ty, c8* name) {
+        using this;
+        if (ty >= m.types_len) { return -1; };
+        ir::IrType t = m.types[usize(ty)];
+        if (t.kind != ir::TypeKind::TK_Struct) { return -1; };
+        u32 i = 0;
+        while (i < t.fields.count) {
+            ir::IrField fd = m.fields[usize(t.fields.off + i)];
+            if (this.sv_is_c(m.str_view(fd.name), name)) { return i32(i); };
+            i = i + 1;
+        };
+        return -1;
+    };
+
+    u32 ir_struct_field_ty(ir::Module& m, u32 ty, u32 idx) {
+        using this;
+        if (ty >= m.types_len) { return ir::none(); };
+        ir::IrType t = m.types[usize(ty)];
+        if (t.kind != ir::TypeKind::TK_Struct || idx >= t.fields.count) { return ir::none(); };
+        return m.fields[usize(t.fields.off + idx)].type;
+    };
+
+    u32 ir_fn_named(ir::Module& m, c8* name) {
+        using this;
+        u32 i = 0;
+        while (i < m.functions_len) {
+            if (this.sv_is_c(m.str_view(m.functions[usize(i)].name), name)) { return i; };
+            i = i + 1;
+        };
+        return ir::none();
+    };
+
+    u32 ir_fn_param_ty(ir::Module& m, u32 fi, u32 pi) {
+        using this;
+        if (fi >= m.functions_len) { return ir::none(); };
+        ir::IrFunction f = m.functions[usize(fi)];
+        if (pi >= f.signature.params.count) { return ir::none(); };
+        return m.refs[usize(f.signature.params.off + pi)];
+    };
+
+    u32 ir_ref_data(ir::Module& m, u32 ty) {
+        using this;
+        if (ty >= m.types_len) { return ir::none(); };
+        ir::IrType t = m.types[usize(ty)];
+        if (t.kind == ir::TypeKind::TK_Ref || t.kind == ir::TypeKind::TK_Ptr) { return t.data; };
+        return ir::none();
+    };
+
+    void emit_axiom_reg_call(text::TextBuf& o, libAether::v0::alloc::Arena& a, ir::Module& m, u32 add_fn, u32 from_fn, u32 arena_ty, u32 ctx_ty, libAether::TL::String::View nm, u32 idx) {
+        using this;
+        o.str(a, "  ");
+        this.emit_cname(o, a, m, add_fn);
+        o.str(a, "(("); this.emit_tname(o, a, m, arena_ty); o.str(a, "*)arena, (");
+        this.emit_tname(o, a, m, ctx_ty); o.str(a, "*)ctx, ");
+        this.emit_cname(o, a, m, from_fn);
+        o.str(a, "("); this.emit_c_str(o, a, nm); o.str(a, "), catpp_apex_read_");
+        o.add_u32(a, idx); o.str(a, ", catpp_apex_write_"); o.add_u32(a, idx);
+        o.str(a, ", NULL);\n");
+    };
+
+    bool emit_axiom_registration(text::TextBuf& o, libAether::v0::alloc::Arena& a, ir::Module& m) {
+        using this;
+        u32 add_fn = this.ir_fn_named(m, "libAether::v0::apex::ctx_add_axiom");
+        u32 from_fn = this.ir_fn_named(m, "libAether::v0::str::from_cstr");
+        if (ir::is_none(add_fn) || ir::is_none(from_fn)) { return false; };
+        u32 arena_ty = this.ir_ref_data(m, this.ir_fn_param_ty(m, add_fn, 0));
+        u32 ctx_ty = this.ir_ref_data(m, this.ir_fn_param_ty(m, add_fn, 1));
+        if (ir::is_none(arena_ty) || ir::is_none(ctx_ty)) { return false; };
+        u32 i = 0;
+        while (i < m.axioms_len) {
+            ir::IrAxiom ax = m.axioms[usize(i)];
+            let ok = false;
+            if !ir::is_none(ax.read_fn) && ax.read_fn < m.functions_len && !ir::is_none(ax.write_fn) && ax.write_fn < m.functions_len {
+                ir::IrFunction rf = m.functions[usize(ax.read_fn)];
+                ir::IrFunction wf = m.functions[usize(ax.write_fn)];
+                if rf.signature.params.count == 3 && wf.signature.params.count == 2 {
+                    u32 rarg0 = m.refs[usize(rf.signature.params.off + 1)];
+                    u32 rarg1 = m.refs[usize(rf.signature.params.off + 2)];
+                    u32 rret = rf.signature.result;
+                    u32 warg0 = m.refs[usize(wf.signature.params.off + 1)];
+                    u32 wret = wf.signature.result;
+                    i32 fin = this.ir_field_index(m, rret, "finished");
+                    i32 sl = this.ir_field_index(m, rret, "slots");
+                    i32 en = this.ir_field_index(m, rret, "end");
+                    i32 id = -1;
+                    if sl >= 0 {
+                        u32 slty = this.ir_struct_field_ty(m, rret, u32(sl));
+                        id = this.ir_field_index(m, slty, "id");
+                    };
+                    i32 da = this.ir_field_index(m, wret, "data");
+                    if fin >= 0 && sl >= 0 && en >= 0 && id >= 0 && da >= 0 {
+                        ok = true;
+                        o.str(a, "static bool catpp_apex_read_"); o.add_u32(a, i);
+                        o.str(a, "("); this.emit_tname(o, a, m, arena_ty); o.str(a, "* arena_ptr, ");
+                        this.emit_tname(o, a, m, rarg0); o.str(a, " arg0, ");
+                        this.emit_tname(o, a, m, rarg1); o.str(a, " arg1, void* user, uint64_t* members_out, size_t* end_out) {\n");
+                        o.str(a, "  (void)arena_ptr; (void)user;\n  ");
+                        this.emit_tname(o, a, m, ax.struct_ty); o.str(a, " self; memset(&self, 0, sizeof(self));\n  ");
+                        this.emit_tname(o, a, m, rret); o.str(a, " r = "); this.emit_cname(o, a, m, ax.read_fn);
+                        o.str(a, "(&self, arg0, arg1);\n");
+                        o.str(a, "  if (!r.f"); o.add_u32(a, u32(fin)); o.str(a, ") { return false; }\n");
+                        o.str(a, "  *members_out = (uint64_t)r.f"); o.add_u32(a, u32(sl)); o.str(a, ".f"); o.add_u32(a, u32(id)); o.str(a, ";\n");
+                        o.str(a, "  *end_out = (size_t)r.f"); o.add_u32(a, u32(en)); o.str(a, ";\n");
+                        o.str(a, "  return true;\n}\n");
+                        o.str(a, "static bool catpp_apex_write_"); o.add_u32(a, i);
+                        o.str(a, "("); this.emit_tname(o, a, m, arena_ty); o.str(a, "* arena_ptr, void* user, uint64_t members, ");
+                        this.emit_tname(o, a, m, wret); o.str(a, "* out) {\n");
+                        o.str(a, "  (void)arena_ptr; (void)user;\n  ");
+                        this.emit_tname(o, a, m, ax.struct_ty); o.str(a, " self; memset(&self, 0, sizeof(self));\n  ");
+                        this.emit_tname(o, a, m, warg0); o.str(a, " slots = { .f"); o.add_u32(a, u32(id)); o.str(a, " = members };\n  ");
+                        this.emit_tname(o, a, m, wret); o.str(a, " r = "); this.emit_cname(o, a, m, ax.write_fn);
+                        o.str(a, "(&self, slots);\n");
+                        o.str(a, "  *out = r;\n  return r.f"); o.add_u32(a, u32(da)); o.str(a, " != NULL;\n}\n");
+                    };
+                };
             };
             i = i + 1;
         };
-        return;
-    };
-    o.str(a, "ir_fn_"); o.add_u32(a, fi);
-};
-
-void emit_signature(text::TextBuf& o, libAether::v0::alloc::Arena& a, ir::Module& m, u32 fi, bool with_names) {
-    ir::IrFunction f = m.functions[usize(fi)];
-    emit_tname(o, a, m, f.signature.result);
-    o.str(a, " "); emit_cname(o, a, m, fi); o.str(a, "(");
-    u32 np = f.signature.params.count;
-    if np == 0 && !f.signature.variadic { o.str(a, "void"); }
-    else {
-        u32 i = 0;
-        while i < np {
-            if i != 0 { o.str(a, ", "); }
-            u32 pt = m.refs[usize(f.signature.params.off + i)];
-            emit_tname(o, a, m, pt);
-            if with_names { o.str(a, " v"); o.add_u32(a, i + 1); }
-            i = i + 1;
-        };
-        if f.signature.variadic { o.str(a, ", ..."); };
-    };
-    o.str(a, ")");
-};
-
-bool ref_def_ready(ir::Module& m, u8* done, u32 ty) {
-    if ir::is_none(ty) || ty >= m.types_len { return true; }
-    ir::IrType t = m.types[usize(ty)];
-    if is_prim_kind(t.kind) { return true; }
-    if t.kind == ir::TypeKind::TK_Ptr || t.kind == ir::TypeKind::TK_Ref || t.kind == ir::TypeKind::TK_FnPtr { return true; }
-    return done[usize(ty)] != 0;
-};
-
-bool agg_def_ready(ir::Module& m, u8* done, u32 ty) {
-    ir::IrType t = m.types[usize(ty)];
-    if t.kind == ir::TypeKind::TK_Array { return ref_def_ready(m, done, t.data); }
-    if t.kind == ir::TypeKind::TK_Tuple {
-        u32 i = 0;
-        while i < t.refs.count {
-            if !ref_def_ready(m, done, m.refs[usize(t.refs.off + i)]) { return false; }
-            i = i + 1;
-        };
-        return true;
-    };
-    if t.kind == ir::TypeKind::TK_Struct {
-        u32 i = 0;
-        while i < t.fields.count {
-            if !ref_def_ready(m, done, m.fields[usize(t.fields.off + i)].type) { return false; }
-            i = i + 1;
-        };
-        return true;
-    };
-    if t.kind == ir::TypeKind::TK_Enum {
-        u32 i = 0;
-        while i < t.variants.count {
-            if !ref_def_ready(m, done, m.variants[usize(t.variants.off + i)].payload_type) { return false; }
-            i = i + 1;
-        };
-        return true;
-    };
-    return true;
-};
-
-bool sv_is_c(libAether::TL::String::View v, c8* s) {
-    usize i = 0;
-    while s[i] != 0 {
-        if i >= v.length || v.data[i] != s[i] { return false; };
-        i = i + 1;
-    };
-    return i == v.length;
-};
-
-bool fmt_has_pctp(libAether::TL::String::View s) {
-    usize i = 0;
-    while i + 1 < s.length {
-        if s.data[i] == '%' {
-            if s.data[i + 1] == 'p' { return true; };
-            i = i + 2;
-        } else { i = i + 1; };
-    };
-    return false;
-};
-
-bool is_crt_fn(libAether::TL::String::View nm) {
-    if (nm.length >= 6 && nm.data[0] == 'c' && nm.data[1] == 'a' && nm.data[2] == 't' && nm.data[3] == 'p' && nm.data[4] == 'p' && nm.data[5] == '_') { return true; };
-    if (sv_is_c(nm, "memcmp") || sv_is_c(nm, "memmove") || sv_is_c(nm, "memchr") || sv_is_c(nm, "memset") || sv_is_c(nm, "memcpy") || sv_is_c(nm, "malloc") || sv_is_c(nm, "calloc") || sv_is_c(nm, "realloc") || sv_is_c(nm, "free") || sv_is_c(nm, "strcpy") || sv_is_c(nm, "strncpy") || sv_is_c(nm, "strcat") || sv_is_c(nm, "strncat") || sv_is_c(nm, "strncmp") || sv_is_c(nm, "strchr") || sv_is_c(nm, "strrchr") || sv_is_c(nm, "strstr") || sv_is_c(nm, "strtok") || sv_is_c(nm, "getenv") || sv_is_c(nm, "getcwd") || sv_is_c(nm, "fopen") || sv_is_c(nm, "fclose") || sv_is_c(nm, "fread") || sv_is_c(nm, "fwrite") || sv_is_c(nm, "fseek") || sv_is_c(nm, "ftell") || sv_is_c(nm, "fflush") || sv_is_c(nm, "fgets") || sv_is_c(nm, "fputc") || sv_is_c(nm, "fputs") || sv_is_c(nm, "getchar") || sv_is_c(nm, "scanf") || sv_is_c(nm, "sprintf") || sv_is_c(nm, "vsprintf") || sv_is_c(nm, "sscanf")) { return true; };
-    if (sv_is_c(nm, "atoi") || sv_is_c(nm, "atol") || sv_is_c(nm, "atoll") || sv_is_c(nm, "atof") || sv_is_c(nm, "strtod") || sv_is_c(nm, "strtol") || sv_is_c(nm, "strtoul") || sv_is_c(nm, "strtoll") || sv_is_c(nm, "strtoull") || sv_is_c(nm, "abs") || sv_is_c(nm, "labs") || sv_is_c(nm, "llabs") || sv_is_c(nm, "qsort") || sv_is_c(nm, "bsearch") || sv_is_c(nm, "rand") || sv_is_c(nm, "srand")) { return true; };
-    if (sv_is_c(nm, "sqrt") || sv_is_c(nm, "log") || sv_is_c(nm, "log10") || sv_is_c(nm, "sin") || sv_is_c(nm, "cos") || sv_is_c(nm, "tan") || sv_is_c(nm, "pow") || sv_is_c(nm, "fmod") || sv_is_c(nm, "floor") || sv_is_c(nm, "ceil") || sv_is_c(nm, "fabs")) { return true; };
-    if nm.length == 6 && nm.data[0] == 'p' && nm.data[1] == 'r' && nm.data[2] == 'i' && nm.data[3] == 'n' && nm.data[4] == 't' && nm.data[5] == 'f' { return true; }
-    if nm.length == 7 && nm.data[0] == 'f' && nm.data[1] == 'p' && nm.data[2] == 'r' && nm.data[3] == 'i' && nm.data[4] == 'n' && nm.data[5] == 't' && nm.data[6] == 'f' { return true; }
-    if nm.length == 4 && nm.data[0] == 'p' && nm.data[1] == 'u' && nm.data[2] == 't' && nm.data[3] == 's' { return true; }
-    if nm.length == 7 && nm.data[0] == 'p' && nm.data[1] == 'u' && nm.data[2] == 't' && nm.data[3] == 'c' && nm.data[4] == 'h' && nm.data[5] == 'a' && nm.data[6] == 'r' { return true; }
-    if nm.length == 9 && nm.data[0] == 's' && nm.data[1] == 'n' && nm.data[2] == 'p' && nm.data[3] == 'r' && nm.data[4] == 'i' && nm.data[5] == 'n' && nm.data[6] == 't' && nm.data[7] == 'f' { return true; }
-    if nm.length == 10 && nm.data[0] == 'v' && nm.data[1] == 's' && nm.data[2] == 'n' && nm.data[3] == 'p' && nm.data[4] == 'r' && nm.data[5] == 'i' && nm.data[6] == 'n' && nm.data[7] == 't' && nm.data[8] == 'f' { return true; }
-    if nm.length == 4 && nm.data[0] == 'f' && nm.data[1] == 'r' && nm.data[2] == 'e' && nm.data[3] == 'e' { return true; }
-    if nm.length == 6 && nm.data[0] == 'm' && nm.data[1] == 'e' && nm.data[2] == 'm' && nm.data[3] == 'c' && nm.data[4] == 'p' && nm.data[5] == 'y' { return true; }
-    if nm.length == 6 && nm.data[0] == 'm' && nm.data[1] == 'e' && nm.data[2] == 'm' && nm.data[3] == 's' && nm.data[4] == 'e' && nm.data[5] == 't' { return true; }
-    if nm.length == 6 && nm.data[0] == 's' && nm.data[1] == 't' && nm.data[2] == 'r' && nm.data[3] == 'l' && nm.data[4] == 'e' && nm.data[5] == 'n' { return true; }
-    if nm.length == 6 && nm.data[0] == 's' && nm.data[1] == 't' && nm.data[2] == 'r' && nm.data[3] == 'c' && nm.data[4] == 'm' && nm.data[5] == 'p' { return true; }
-    if nm.length == 4 && nm.data[0] == 'e' && nm.data[1] == 'x' && nm.data[2] == 'i' && nm.data[3] == 't' { return true; }
-    if nm.length == 6 && nm.data[0] == 's' && nm.data[1] == 'y' && nm.data[2] == 's' && nm.data[3] == 't' && nm.data[4] == 'e' && nm.data[5] == 'm' { return true; }
-    if nm.length == 5 && nm.data[0] == 'a' && nm.data[1] == 'b' && nm.data[2] == 'o' && nm.data[3] == 'r' && nm.data[4] == 't' { return true; }
-    if nm.length == 5 && nm.data[0] == 'p' && nm.data[1] == 'r' && nm.data[2] == 'i' && nm.data[3] == 'n' && nm.data[4] == 't' { return true; }
-    return false;
-};
-
-bool generate_ir_c(ir::Module& m, libAether::v0::alloc::Arena& a, libAether::TL::String::View& out_text) {
-    text::TextBuf o;
-    o.init();
-    o.str(a, "/* Generated by Catpp IR v3 to C (step 6). Do not edit. */\n");
-    o.str(a, "#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n");
-    u32 ci = 0;
-    while ci < m.c_includes.count {
-        u32 sid = m.refs[usize(m.c_includes.off + ci)];
-        libAether::TL::String::View inc = ir::str_view(m, sid);
-        if inc.length > 0 { o.str(a, "#include \""); o.view_add(a, inc); o.str(a, "\"\n"); };
-        ci = ci + 1;
-    };
-    o.str(a, "int catpp_trap_active = 0;\n");
-    o.str(a, "static void (*ir_overflow_cb)(char*, char*) = NULL;\n");
-    o.str(a, "void catpp_set_overflow_callback(void (*cb)(char*, char*)) { ir_overflow_cb = cb; }\n");
-    o.str(a, "static void ir_trap_now(const char* fn, const char* reason) { if (ir_overflow_cb != NULL && (strcmp(reason, \"overflow\") == 0 || strcmp(reason, \"underflow\") == 0)) { ir_overflow_cb((char*)fn, (char*)reason); }; fprintf(stderr, \"trap: %s in function `%s`\\n\", reason, fn); catpp_trap_active = 1; exit(1); }\n");
-    // Forward declarations for aggregate types.
-    u32 ti = 0;
-    while ti < m.types_len {
-        ir::IrType t = m.types[usize(ti)];
-        if t.kind == ir::TypeKind::TK_Struct || t.kind == ir::TypeKind::TK_Enum || t.kind == ir::TypeKind::TK_Tuple {
-            o.str(a, "typedef struct ir_t"); o.add_u32(a, ti); o.str(a, " ir_t"); o.add_u32(a, ti); o.str(a, ";\n");
-        };
-        ti = ti + 1;
-    };
-    // Pointer/ref/fnptr typedefs first (forward structs are enough), then aggregates.
-    ti = 0;
-    while ti < m.types_len {
-        ir::IrType t = m.types[usize(ti)];
-        if t.kind == ir::TypeKind::TK_Ptr || t.kind == ir::TypeKind::TK_Ref || t.kind == ir::TypeKind::TK_FnPtr {
-            let data_is_arr = false;
-            if !ir::is_none(t.data) && t.data < m.types_len {
-                if m.types[usize(t.data)].kind == ir::TypeKind::TK_Array { data_is_arr = true; };
+        o.str(a, "\nvoid catpp_apex_register_user_axioms(void* arena, void* ctx) {\n");
+        o.str(a, "  (void)arena; (void)ctx;\n");
+        i = 0;
+        while (i < m.axioms_len) {
+            ir::IrAxiom ax = m.axioms[usize(i)];
+            let ok = false;
+            if !ir::is_none(ax.read_fn) && ax.read_fn < m.functions_len && !ir::is_none(ax.write_fn) && ax.write_fn < m.functions_len {
+                ir::IrFunction rf = m.functions[usize(ax.read_fn)];
+                ir::IrFunction wf = m.functions[usize(ax.write_fn)];
+                if rf.signature.params.count == 3 && wf.signature.params.count == 2 {
+                    u32 rret = rf.signature.result;
+                    u32 wret = wf.signature.result;
+                    i32 fin = this.ir_field_index(m, rret, "finished");
+                    i32 sl = this.ir_field_index(m, rret, "slots");
+                    i32 en = this.ir_field_index(m, rret, "end");
+                    i32 id = -1;
+                    if sl >= 0 {
+                        u32 slty = this.ir_struct_field_ty(m, rret, u32(sl));
+                        id = this.ir_field_index(m, slty, "id");
+                    };
+                    i32 da = this.ir_field_index(m, wret, "data");
+                    if fin >= 0 && sl >= 0 && en >= 0 && id >= 0 && da >= 0 { ok = true; };
+                };
             };
-            if !data_is_arr { emit_typedef(o, a, m, ti); };
+            if ok {
+                libAether::TL::String::View nm = m.str_view(ax.name);
+                libAether::TL::String::View qual = m.str_view(ax.target);
+                libAether::TL::String::View uq = m.str_view(ax.user_qname);
+                this.emit_axiom_reg_call(o, a, m, add_fn, from_fn, arena_ty, ctx_ty, nm, i);
+                if qual.length > 0 && !libAether::v0::str::eq(nm, qual) {
+                    this.emit_axiom_reg_call(o, a, m, add_fn, from_fn, arena_ty, ctx_ty, qual, i);
+                    if uq.length > 0 && !libAether::v0::str::eq(uq, nm) && !libAether::v0::str::eq(uq, qual) {
+                        this.emit_axiom_reg_call(o, a, m, add_fn, from_fn, arena_ty, ctx_ty, uq, i);
+                    };
+                };
+            };
+            i = i + 1;
         };
-        ti = ti + 1;
+        o.str(a, "}\n");
+        return true;
     };
-    u8* done = libAether::v0::alloc::arena_alloc_bytes(a, usize(m.types_len) + 1, 1);
-    if done == null { return false; };
-    ti = 0;
-    while ti < m.types_len { done[usize(ti)] = 0; ti = ti + 1; };
-    u32 pass = 0;
-    while pass <= m.types_len {
+
+    bool view_contains_cstr(libAether::TL::String::View hay, c8* needle) {
+        using this;
+        libAether::TL::String::View n = libAether::v0::str::from_cstr(needle);
+        if n.length == 0 { return true; }
+        if n.length > hay.length { return false; }
+        for (usize i = 0; i + n.length <= hay.length; i = i + 1) {
+            let ok = true;
+            for (usize k = 0; k < n.length; k = k + 1) {
+                if u8(hay.data[i + k])! != u8(n.data[k])! { ok = false; break; }
+            };
+            if ok { return true; }
+        };
+        return false;
+    };
+    void emit_utf8_helpers_ir(text::TextBuf& o, libAether::v0::alloc::Arena& a) {
+        using this;
+        o.str(a, "#ifndef CATPP_UTF8_HELPERS\n");
+        o.str(a, "#define CATPP_UTF8_HELPERS\n");
+        o.str(a, "\n");
+        o.str(a, "/* ---- Amendment 015 string methods ---- */\n");
+        o.str(a, "typedef struct CatppStrView { const char* data; unsigned long long length; } CatppStrView;\n");
+        o.str(a, "\n");
+        o.str(a, "static unsigned int catpp_utf8_len_u32(unsigned int cp) {\n");
+        o.str(a, "    if (cp <= 0x7Fu) { return 1u; }\n");
+        o.str(a, "    if (cp <= 0x7FFu) { return 2u; }\n");
+        o.str(a, "    if (cp <= 0xFFFFu) { return 3u; }\n");
+        o.str(a, "    return 4u;\n");
+        o.str(a, "}\n");
+        o.str(a, "\n");
+        o.str(a, "static int catpp_utf8_cont(unsigned char b) { return (b & 0xC0u) == 0x80u; }\n");
+        o.str(a, "\n");
+        o.str(a, "static unsigned int catpp_utf8_decode_at(const unsigned char* s, unsigned long long n, unsigned long long i, unsigned long long* adv) {\n");
+        o.str(a, "    unsigned char b0 = s[i];\n");
+        o.str(a, "    if (b0 < 0x80u) { *adv = 1; return (unsigned int)b0; }\n");
+        o.str(a, "    if (b0 >= 0xC2u && b0 <= 0xDFu && i + 1 < n && catpp_utf8_cont(s[i + 1])) {\n");
+        o.str(a, "        *adv = 2; return ((unsigned int)(b0 & 0x1Fu) << 6) | (unsigned int)(s[i + 1] & 0x3Fu);\n");
+        o.str(a, "    }\n");
+        o.str(a, "    if (b0 >= 0xE0u && b0 <= 0xEFu && i + 2 < n && catpp_utf8_cont(s[i + 1]) && catpp_utf8_cont(s[i + 2])) {\n");
+        o.str(a, "        unsigned int cp = ((unsigned int)(b0 & 0x0Fu) << 12) | ((unsigned int)(s[i + 1] & 0x3Fu) << 6) | (unsigned int)(s[i + 2] & 0x3Fu);\n");
+        o.str(a, "        if (cp >= 0x800u && !(cp >= 0xD800u && cp <= 0xDFFFu)) { *adv = 3; return cp; }\n");
+        o.str(a, "    }\n");
+        o.str(a, "    if (b0 >= 0xF0u && b0 <= 0xF4u && i + 3 < n && catpp_utf8_cont(s[i + 1]) && catpp_utf8_cont(s[i + 2]) && catpp_utf8_cont(s[i + 3])) {\n");
+        o.str(a, "        unsigned int cp = ((unsigned int)(b0 & 0x07u) << 18) | ((unsigned int)(s[i + 1] & 0x3Fu) << 12) | ((unsigned int)(s[i + 2] & 0x3Fu) << 6) | (unsigned int)(s[i + 3] & 0x3Fu);\n");
+        o.str(a, "        if (cp >= 0x10000u && cp <= 0x10FFFFu) { *adv = 4; return cp; }\n");
+        o.str(a, "    }\n");
+        o.str(a, "    *adv = 1; return 0xFFFDu;\n");
+        o.str(a, "}\n");
+        o.str(a, "\n");
+        o.str(a, "static uint32_t* catpp_utf8_points(const char* s, unsigned long long n, unsigned long long* out_n) {\n");
+        o.str(a, "    uint32_t* out = (uint32_t*)malloc(sizeof(uint32_t) * (size_t)(n + 1));\n");
+        o.str(a, "    unsigned long long i = 0, k = 0;\n");
+        o.str(a, "    if (out == NULL) { *out_n = 0; return NULL; }\n");
+        o.str(a, "    const unsigned char* u = (const unsigned char*)s;\n");
+        o.str(a, "    while (i < n) {\n");
+        o.str(a, "        unsigned long long adv = 1;\n");
+        o.str(a, "        uint32_t cp = (uint32_t)catpp_utf8_decode_at(u, n, i, &adv);\n");
+        o.str(a, "        out[k++] = cp;\n");
+        o.str(a, "        i += adv;\n");
+        o.str(a, "    }\n");
+        o.str(a, "    *out_n = k;\n");
+        o.str(a, "    return out;\n");
+        o.str(a, "}\n");
+        o.str(a, "\n");
+        o.str(a, "static int catpp_gcb_extend(unsigned int cp) {\n");
+        o.str(a, "    if (cp == 0x200Du || cp == 0x200Cu) { return 1; }\n");
+        o.str(a, "    if (cp >= 0x0300u && cp <= 0x036Fu) { return 1; }\n");
+        o.str(a, "    if (cp >= 0x0483u && cp <= 0x0489u) { return 1; }\n");
+        o.str(a, "    if (cp >= 0x0591u && cp <= 0x05BDu) { return 1; }\n");
+        o.str(a, "    if (cp >= 0x0610u && cp <= 0x061Au) { return 1; }\n");
+        o.str(a, "    if (cp >= 0x064Bu && cp <= 0x065Fu) { return 1; }\n");
+        o.str(a, "    if (cp >= 0x0670u && cp <= 0x0670u) { return 1; }\n");
+        o.str(a, "    if (cp >= 0x0900u && cp <= 0x0903u) { return 1; }\n");
+        o.str(a, "    if (cp >= 0x093Au && cp <= 0x094Fu) { return 1; }\n");
+        o.str(a, "    if (cp >= 0x0951u && cp <= 0x0957u) { return 1; }\n");
+        o.str(a, "    if (cp >= 0x0962u && cp <= 0x0963u) { return 1; }\n");
+        o.str(a, "    if (cp >= 0x1AB0u && cp <= 0x1AFFu) { return 1; }\n");
+        o.str(a, "    if (cp >= 0x1DC0u && cp <= 0x1DFFu) { return 1; }\n");
+        o.str(a, "    if (cp >= 0x20D0u && cp <= 0x20FFu) { return 1; }\n");
+        o.str(a, "    if (cp >= 0xFE00u && cp <= 0xFE0Fu) { return 1; }\n");
+        o.str(a, "    if (cp >= 0xFE20u && cp <= 0xFE2Fu) { return 1; }\n");
+        o.str(a, "    if (cp >= 0x1F3FBu && cp <= 0x1F3FFu) { return 1; }\n");
+        o.str(a, "    if (cp >= 0xE0020u && cp <= 0xE007Fu) { return 1; }\n");
+        o.str(a, "    if (cp >= 0xE0100u && cp <= 0xE01EFu) { return 1; }\n");
+        o.str(a, "    return 0;\n");
+        o.str(a, "}\n");
+        o.str(a, "static int catpp_gcb_spacing(unsigned int cp) {\n");
+        o.str(a, "    if (cp == 0x0903u || cp == 0x093Bu || cp == 0x093Eu || cp == 0x0940u || cp == 0x0949u || cp == 0x094Du) { return 1; }\n");
+        o.str(a, "    if (cp >= 0x0982u && cp <= 0x0983u) { return 1; }\n");
+        o.str(a, "    if (cp >= 0x0E33u && cp <= 0x0E33u) { return 1; }\n");
+        o.str(a, "    return 0;\n");
+        o.str(a, "}\n");
+        o.str(a, "static int catpp_gcb_control(unsigned int cp) {\n");
+        o.str(a, "    if (cp < 0x20u || (cp >= 0x7Fu && cp <= 0x9Fu)) { return cp != 0x200Du; }\n");
+        o.str(a, "    if (cp == 0x2028u || cp == 0x2029u) { return 1; }\n");
+        o.str(a, "    if (cp >= 0x200Bu && cp <= 0x200Fu) { return 1; }\n");
+        o.str(a, "    if (cp == 0xFEFFu) { return 1; }\n");
+        o.str(a, "    return 0;\n");
+        o.str(a, "}\n");
+        o.str(a, "static int catpp_gcb_ri(unsigned int cp) { return cp >= 0x1F1E6u && cp <= 0x1F1FFu; }\n");
+        o.str(a, "static int catpp_gcb_pict(unsigned int cp) {\n");
+        o.str(a, "    if (cp >= 0x1F000u && cp <= 0x1FAFFu) { return 1; }\n");
+        o.str(a, "    if (cp >= 0x2600u && cp <= 0x27BFu) { return 1; }\n");
+        o.str(a, "    if (cp >= 0x231Au && cp <= 0x23FFu) { return 1; }\n");
+        o.str(a, "    if (cp == 0x00A9u || cp == 0x00AEu || cp == 0x203Cu || cp == 0x2049u || cp == 0x2122u || cp == 0x2139u) { return 1; }\n");
+        o.str(a, "    return 0;\n");
+        o.str(a, "}\n");
+        o.str(a, "static int catpp_gcb_hangul_l(unsigned int cp) { return (cp >= 0x1100u && cp <= 0x115Fu) || (cp >= 0xA960u && cp <= 0xA97Cu); }\n");
+        o.str(a, "static int catpp_gcb_hangul_v(unsigned int cp) { return (cp >= 0x1160u && cp <= 0x11A7u) || (cp >= 0xD7B0u && cp <= 0xD7C6u); }\n");
+        o.str(a, "static int catpp_gcb_hangul_t(unsigned int cp) { return (cp >= 0x11A8u && cp <= 0x11FFu) || (cp >= 0xD7CBu && cp <= 0xD7FBu); }\n");
+        o.str(a, "static int catpp_gcb_hangul_lv(unsigned int cp) { return cp >= 0xAC00u && cp <= 0xD7A3u && ((cp - 0xAC00u) % 28u == 0u); }\n");
+        o.str(a, "static int catpp_gcb_hangul_lvt(unsigned int cp) { return cp >= 0xAC00u && cp <= 0xD7A3u && ((cp - 0xAC00u) % 28u != 0u); }\n");
+        o.str(a, "\n");
+        o.str(a, "static void* catpp_utf8_graphemes(const char* s, unsigned long long n, unsigned long long* out_n) {\n");
+        o.str(a, "    CatppStrView* out = (CatppStrView*)malloc(sizeof(CatppStrView) * (size_t)(n + 1));\n");
+        o.str(a, "    unsigned long long i = 0, k = 0;\n");
+        o.str(a, "    if (out == NULL) { *out_n = 0; return NULL; }\n");
+        o.str(a, "    const unsigned char* u = (const unsigned char*)s;\n");
+        o.str(a, "    while (i < n) {\n");
+        o.str(a, "        unsigned long long start = i;\n");
+        o.str(a, "        unsigned long long adv = 1;\n");
+        o.str(a, "        unsigned int prev = catpp_utf8_decode_at(u, n, i, &adv);\n");
+        o.str(a, "        i += adv;\n");
+        o.str(a, "        int ri = catpp_gcb_ri(prev);\n");
+        o.str(a, "        while (i < n) {\n");
+        o.str(a, "            unsigned long long a2 = 1;\n");
+        o.str(a, "            unsigned int cp = catpp_utf8_decode_at(u, n, i, &a2);\n");
+        o.str(a, "            if (prev == 0x0Du && cp == 0x0Au) { prev = cp; i += a2; continue; }\n");
+        o.str(a, "            if (cp == 0x200Du) { prev = cp; i += a2; continue; }\n");
+        o.str(a, "            if (prev == 0x200Du && catpp_gcb_pict(cp)) { prev = cp; i += a2; continue; }\n");
+        o.str(a, "            if (catpp_gcb_control(cp)) { break; }\n");
+        o.str(a, "            if (catpp_gcb_extend(cp) || catpp_gcb_spacing(cp)) { prev = cp; i += a2; continue; }\n");
+        o.str(a, "            if (catpp_gcb_ri(cp)) { if (ri == 1) { prev = cp; ri = 0; i += a2; continue; } break; }\n");
+        o.str(a, "            if (catpp_gcb_hangul_l(prev) && (catpp_gcb_hangul_l(cp) || catpp_gcb_hangul_v(cp) || catpp_gcb_hangul_lv(cp) || catpp_gcb_hangul_lvt(cp))) { prev = cp; i += a2; continue; }\n");
+        o.str(a, "            if ((catpp_gcb_hangul_lv(prev) || catpp_gcb_hangul_v(prev)) && (catpp_gcb_hangul_v(cp) || catpp_gcb_hangul_t(cp))) { prev = cp; i += a2; continue; }\n");
+        o.str(a, "            if ((catpp_gcb_hangul_lvt(prev) || catpp_gcb_hangul_t(prev)) && catpp_gcb_hangul_t(cp)) { prev = cp; i += a2; continue; }\n");
+        o.str(a, "            break;\n");
+        o.str(a, "        };\n");
+        o.str(a, "        out[k].data = s + start;\n");
+        o.str(a, "        out[k].length = i - start;\n");
+        o.str(a, "        k++;\n");
+        o.str(a, "    }\n");
+        o.str(a, "    *out_n = k;\n");
+        o.str(a, "    return (void*)out;\n");
+        o.str(a, "}\n");
+        o.str(a, "\n");
+        o.str(a, "#endif\n");
+    };
+
+    bool generate_ir_c(ir::Module& m, libAether::v0::alloc::Arena& a, libAether::TL::String::View& out_text) {
+        using this;
+        text::TextBuf o;
+        o.init();
+        o.str(a, "/* Generated by Catpp IR v3 to C (step 6). Do not edit. */\n");
+        o.str(a, "#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n");
+        usize utf8_ins = o.len;
+        u32 ci = 0;
+        while ci < m.c_includes.count {
+            u32 sid = m.refs[usize(m.c_includes.off + ci)];
+            libAether::TL::String::View inc = m.str_view(sid);
+            if inc.length > 0 { o.str(a, "#include \""); o.view_add(a, inc); o.str(a, "\"\n"); };
+            ci = ci + 1;
+        };
+        o.str(a, "int catpp_trap_active = 0;\n");
+        o.str(a, "static void (*ir_overflow_cb)(char*, char*) = NULL;\n");
+        o.str(a, "void catpp_set_overflow_callback(void (*cb)(char*, char*)) { ir_overflow_cb = cb; }\n");
+        o.str(a, "static void ir_trap_now(const char* fn, const char* reason) { if (ir_overflow_cb != NULL && (strcmp(reason, \"overflow\") == 0 || strcmp(reason, \"underflow\") == 0)) { ir_overflow_cb((char*)fn, (char*)reason); }; fprintf(stderr, \"trap: %s in function `%s`\\n\", reason, fn); catpp_trap_active = 1; exit(1); }\n");
+        // Forward declarations for aggregate types.
+        u32 ti = 0;
+        while ti < m.types_len {
+            ir::IrType t = m.types[usize(ti)];
+            if t.kind == ir::TypeKind::TK_Struct || t.kind == ir::TypeKind::TK_Enum || t.kind == ir::TypeKind::TK_Tuple {
+                o.str(a, "typedef struct ir_t"); o.add_u32(a, ti); o.str(a, " ir_t"); o.add_u32(a, ti); o.str(a, ";\n");
+            };
+            ti = ti + 1;
+        };
+        // Pointer/ref/fnptr typedefs first (forward structs are enough), then aggregates.
+        ti = 0;
+        while ti < m.types_len {
+            ir::IrType t = m.types[usize(ti)];
+            if t.kind == ir::TypeKind::TK_Ptr || t.kind == ir::TypeKind::TK_Ref || t.kind == ir::TypeKind::TK_FnPtr {
+                let data_is_arr = false;
+                if !ir::is_none(t.data) && t.data < m.types_len {
+                    if m.types[usize(t.data)].kind == ir::TypeKind::TK_Array { data_is_arr = true; };
+                };
+                if !data_is_arr { this.emit_typedef(o, a, m, ti); };
+            };
+            ti = ti + 1;
+        };
+        u8* done = libAether::v0::alloc::arena_alloc_bytes(a, usize(m.types_len) + 1, 1);
+        if done == null { return false; };
+        ti = 0;
+        while ti < m.types_len { done[usize(ti)] = 0; ti = ti + 1; };
+        u32 pass = 0;
+        while pass <= m.types_len {
+            ti = 0;
+            while ti < m.types_len {
+                if done[usize(ti)] == 0 {
+                    ir::IrType t = m.types[usize(ti)];
+                    if (t.kind == ir::TypeKind::TK_Struct || t.kind == ir::TypeKind::TK_Enum || t.kind == ir::TypeKind::TK_Tuple || t.kind == ir::TypeKind::TK_Array) && this.agg_def_ready(m, done, ti) {
+                        this.emit_typedef(o, a, m, ti);
+                        done[usize(ti)] = 1;
+                    };
+                };
+                ti = ti + 1;
+            };
+            pass = pass + 1;
+        };
         ti = 0;
         while ti < m.types_len {
             if done[usize(ti)] == 0 {
                 ir::IrType t = m.types[usize(ti)];
-                if (t.kind == ir::TypeKind::TK_Struct || t.kind == ir::TypeKind::TK_Enum || t.kind == ir::TypeKind::TK_Tuple || t.kind == ir::TypeKind::TK_Array) && agg_def_ready(m, done, ti) {
-                    emit_typedef(o, a, m, ti);
+                if t.kind == ir::TypeKind::TK_Struct || t.kind == ir::TypeKind::TK_Enum || t.kind == ir::TypeKind::TK_Tuple || t.kind == ir::TypeKind::TK_Array {
+                    this.emit_typedef(o, a, m, ti);
                     done[usize(ti)] = 1;
                 };
             };
             ti = ti + 1;
         };
-        pass = pass + 1;
-    };
-    ti = 0;
-    while ti < m.types_len {
-        if done[usize(ti)] == 0 {
+        ti = 0;
+        while ti < m.types_len {
             ir::IrType t = m.types[usize(ti)];
-            if t.kind == ir::TypeKind::TK_Struct || t.kind == ir::TypeKind::TK_Enum || t.kind == ir::TypeKind::TK_Tuple || t.kind == ir::TypeKind::TK_Array {
-                emit_typedef(o, a, m, ti);
-                done[usize(ti)] = 1;
+            if t.kind == ir::TypeKind::TK_Ptr || t.kind == ir::TypeKind::TK_Ref {
+                if !ir::is_none(t.data) && t.data < m.types_len && m.types[usize(t.data)].kind == ir::TypeKind::TK_Array {
+                    this.emit_typedef(o, a, m, ti);
+                };
             };
+            ti = ti + 1;
         };
-        ti = ti + 1;
-    };
-    ti = 0;
-    while ti < m.types_len {
-        ir::IrType t = m.types[usize(ti)];
-        if t.kind == ir::TypeKind::TK_Ptr || t.kind == ir::TypeKind::TK_Ref {
-            if !ir::is_none(t.data) && t.data < m.types_len && m.types[usize(t.data)].kind == ir::TypeKind::TK_Array {
-                emit_typedef(o, a, m, ti);
+        ti = 0;
+        while ti < m.types_len {
+            ir::IrType t = m.types[usize(ti)];
+            if t.kind == ir::TypeKind::TK_Tuple && t.refs.count == 2 {
+                u32 a0 = m.refs[usize(t.refs.off)];
+                u32 a1 = m.refs[usize(t.refs.off + 1)];
+                if a1 < m.types_len && m.types[usize(a1)].kind == ir::TypeKind::TK_Bool && a0 < m.types_len && (m.types[usize(a0)].kind != ir::TypeKind::TK_Bool && this.is_prim_kind(m.types[usize(a0)].kind)) {
+                    o.str(a, "static ir_t"); o.add_u32(a, ti); o.str(a, " ir_chk_add_"); o.add_u32(a, ti); o.str(a, "(");
+                    this.emit_tname(o, a, m, a0); o.str(a, " x, "); this.emit_tname(o, a, m, a0); o.str(a, " y) { ir_t"); o.add_u32(a, ti); o.str(a, " r; r.f1 = !__builtin_add_overflow(x, y, &r.f0); return r; }\n");
+                    o.str(a, "static ir_t"); o.add_u32(a, ti); o.str(a, " ir_chk_sub_"); o.add_u32(a, ti); o.str(a, "(");
+                    this.emit_tname(o, a, m, a0); o.str(a, " x, "); this.emit_tname(o, a, m, a0); o.str(a, " y) { ir_t"); o.add_u32(a, ti); o.str(a, " r; r.f1 = !__builtin_sub_overflow(x, y, &r.f0); return r; }\n");
+                };
             };
+            ti = ti + 1;
         };
-        ti = ti + 1;
-    };
-    ti = 0;
-    while ti < m.types_len {
-        ir::IrType t = m.types[usize(ti)];
-        if t.kind == ir::TypeKind::TK_Tuple && t.refs.count == 2 {
-            u32 a0 = m.refs[usize(t.refs.off)];
-            u32 a1 = m.refs[usize(t.refs.off + 1)];
-            if a1 < m.types_len && m.types[usize(a1)].kind == ir::TypeKind::TK_Bool && a0 < m.types_len && (m.types[usize(a0)].kind != ir::TypeKind::TK_Bool && is_prim_kind(m.types[usize(a0)].kind)) {
-                o.str(a, "static ir_t"); o.add_u32(a, ti); o.str(a, " ir_chk_add_"); o.add_u32(a, ti); o.str(a, "(");
-                emit_tname(o, a, m, a0); o.str(a, " x, "); emit_tname(o, a, m, a0); o.str(a, " y) { ir_t"); o.add_u32(a, ti); o.str(a, " r; r.f1 = !__builtin_add_overflow(x, y, &r.f0); return r; }\n");
-                o.str(a, "static ir_t"); o.add_u32(a, ti); o.str(a, " ir_chk_sub_"); o.add_u32(a, ti); o.str(a, "(");
-                emit_tname(o, a, m, a0); o.str(a, " x, "); emit_tname(o, a, m, a0); o.str(a, " y) { ir_t"); o.add_u32(a, ti); o.str(a, " r; r.f1 = !__builtin_sub_overflow(x, y, &r.f0); return r; }\n");
-            };
+        // Globals.
+        u32 gi = 0;
+        while gi < m.globals_len {
+            ir::IrGlobal g = m.globals[usize(gi)];
+            o.str(a, "static "); this.emit_tname(o, a, m, g.type); o.str(a, " g"); o.add_u32(a, gi); o.str(a, ";\n");
+            gi = gi + 1;
         };
-        ti = ti + 1;
-    };
-    // Globals.
-    u32 gi = 0;
-    while gi < m.globals_len {
-        ir::IrGlobal g = m.globals[usize(gi)];
-        o.str(a, "static "); emit_tname(o, a, m, g.type); o.str(a, " g"); o.add_u32(a, gi); o.str(a, ";\n");
-        gi = gi + 1;
-    };
-    // Prototypes.
-    u32 fi = 0;
-    while fi < m.functions_len {
-        ir::IrFunction pf = m.functions[usize(fi)];
-        let skip_p = pf.signature.extern_c && is_crt_fn(ir::str_view(m, pf.name));
-        if !skip_p { emit_signature(o, a, m, fi, false); o.str(a, ";\n"); };
-        fi = fi + 1;
-    };
-    // Definitions.
-    fi = 0;
-    while fi < m.functions_len {
-        ir::IrFunction f = m.functions[usize(fi)];
-        if f.blocks.count == 0 {
+        // Prototypes.
+        u32 fi = 0;
+        while fi < m.functions_len {
+            ir::IrFunction pf = m.functions[usize(fi)];
+            let skip_p = pf.signature.extern_c && (this.is_crt_fn(m.str_view(pf.name)) || this.sv_is_c(m.str_view(pf.name), "print") || this.api_in_headers(m, m.str_view(pf.name)));
+            if !skip_p { this.emit_signature(o, a, m, fi, false); o.str(a, ";\n"); };
             fi = fi + 1;
-            continue;
         };
-        emit_signature(o, a, m, fi, true);
-        o.str(a, " {\n");
-        u32 li = 0;
-        while li < f.locals.count {
-            ir::IrLocal l0 = m.locals[usize(f.locals.off + li)];
-            if li == 0 {
-                o.str(a, "  ");
-                if l0.type < m.types_len && m.types[usize(l0.type)].kind == ir::TypeKind::TK_Unit { o.str(a, "char"); }
-                else { emit_tname(o, a, m, l0.type); };
-                o.str(a, " v0 = {0};\n");
-            } else if li > f.signature.params.count {
-                o.str(a, "  ");
-                if l0.type < m.types_len && m.types[usize(l0.type)].kind == ir::TypeKind::TK_Unit { o.str(a, "char"); }
-                else { emit_tname(o, a, m, l0.type); };
-                o.str(a, " v"); o.add_u32(a, li); o.str(a, " = {0};\n");
+        // Definitions.
+        fi = 0;
+        while fi < m.functions_len {
+            ir::IrFunction f = m.functions[usize(fi)];
+            let tsi = ir::none();
+            u32 tsx = 0;
+            while tsx < m.thread_sigs_len {
+                if m.thread_sigs[usize(tsx)].tramp_fn == fi { tsi = tsx; break; };
+                tsx = tsx + 1;
             };
-            li = li + 1;
-        };
-        // Emit blocks in index order; entry may be non-zero.
-        u32 bi = 0;
-        while bi < f.blocks.count {
-            o.str(a, "L"); o.add_u32(a, bi); o.str(a, ":\n");
-            ir::IrBlock b = m.blocks[usize(f.blocks.off + bi)];
-            u32 ii = 0;
-            while ii < b.insts.count {
-                ir::IrInst x = m.insts[usize(b.insts.off + ii)];
-                if x.kind == ir::InstKind::IK_Live || x.kind == ir::InstKind::IK_Dead {
-                    // no code
-                } else if x.kind == ir::InstKind::IK_Assign {
-                    u32 dt = gen_place_type(m, f, x.place);
-                    o.str(a, "  "); emit_place_lv(o, a, m, x.place); o.str(a, " = ");
-                    emit_rvalue(o, a, m, x.rvalue, dt);
-                    o.str(a, ";\n");
-                } else if x.kind == ir::InstKind::IK_Goto {
-                    o.str(a, "  goto L"); o.add_u32(a, x.target); o.str(a, ";\n");
-                } else if x.kind == ir::InstKind::IK_Branch {
-                    o.str(a, "  if ("); emit_operand(o, a, m, x.cond, ir::none()); o.str(a, ") goto L"); o.add_u32(a, x.true_block);
-                    o.str(a, "; else goto L"); o.add_u32(a, x.false_block); o.str(a, ";\n");
-                } else if x.kind == ir::InstKind::IK_Switch {
-                    o.str(a, "  switch ("); emit_operand(o, a, m, x.selector, ir::none()); o.str(a, ") {\n");
-                    u32 ci = 0;
-                    while ci < x.cases.count {
-                        ir::IrSwitchCase sc = m.switch_cases[usize(x.cases.off + ci)];
-                        ir::IrValue cv = m.values[usize(sc.value)];
-                        o.str(a, "    case "); o.add_i64(a, cv.int_val); o.str(a, ": goto L"); o.add_u32(a, sc.block); o.str(a, ";\n");
-                        ci = ci + 1;
-                    };
-                    o.str(a, "    default: goto L"); o.add_u32(a, x.default_block); o.str(a, ";\n  }\n");
-                } else if x.kind == ir::InstKind::IK_Call {
+            if !ir::is_none(tsi) {
+                ir::IrThreadSig tsv = m.thread_sigs[usize(tsi)];
+                this.emit_signature(o, a, m, fi, true);
+                o.str(a, " {\n");
+                o.str(a, "  "); this.emit_tname(o, a, m, tsv.ctx_ty); o.str(a, "* __tc = ("); this.emit_tname(o, a, m, tsv.ctx_ty); o.str(a, "*)v1;\n");
+                let ret_void = tsv.ret_ty >= m.types_len || m.types[usize(tsv.ret_ty)].kind == ir::TypeKind::TK_Unit || m.types[usize(tsv.ret_ty)].kind == ir::TypeKind::TK_Never;
+                if !ret_void {
+                    o.str(a, "  "); this.emit_tname(o, a, m, tsv.ret_ty); o.str(a, " __r = __tc->f0(");
+                } else {
+                    o.str(a, "  __tc->f0(");
+                };
+                u32 tpi = 0;
+                while tpi < tsv.params.count {
+                    if tpi != 0 { o.str(a, ", "); };
+                    o.str(a, "__tc->f"); o.add_u32(a, tpi + 1);
+                    tpi = tpi + 1;
+                };
+                o.str(a, ");\n");
+                if ret_void {
+                    o.str(a, "  return NULL;\n}\n");
+                } else {
+                    o.str(a, "  "); this.emit_tname(o, a, m, tsv.ret_ty); o.str(a, "* __o = ("); this.emit_tname(o, a, m, tsv.ret_ty); o.str(a, "*)malloc(sizeof("); this.emit_tname(o, a, m, tsv.ret_ty); o.str(a, "));\n");
+                    o.str(a, "  *__o = __r;\n  return __o;\n}\n");
+                };
+                fi = fi + 1;
+                continue;
+            };
+            if f.blocks.count == 0 {
+                fi = fi + 1;
+                continue;
+            };
+            this.emit_signature(o, a, m, fi, true);
+            o.str(a, " {\n");
+            u32 li = 0;
+            while li < f.locals.count {
+                ir::IrLocal l0 = m.locals[usize(f.locals.off + li)];
+                if li == 0 {
                     o.str(a, "  ");
-                    let call_has_res = false;
-                    if x.place.base_kind != ir::PlaceBase::PB_None {
-                        u32 cpt = gen_place_type(m, f, x.place);
-                        if !ir::is_none(cpt) && cpt < m.types_len && m.types[usize(cpt)].kind != ir::TypeKind::TK_Unit { call_has_res = true; };
+                    if l0.type < m.types_len && m.types[usize(l0.type)].kind == ir::TypeKind::TK_Unit { o.str(a, "char"); }
+                    else { this.emit_tname(o, a, m, l0.type); };
+                    o.str(a, " v0 = {0};\n");
+                } else if li > f.signature.params.count {
+                    o.str(a, "  ");
+                    if l0.type < m.types_len && m.types[usize(l0.type)].kind == ir::TypeKind::TK_Unit { o.str(a, "char"); }
+                    else { this.emit_tname(o, a, m, l0.type); };
+                    o.str(a, " v"); o.add_u32(a, li); o.str(a, " = {0};\n");
+                };
+                li = li + 1;
+            };
+            // Emit blocks in index order; entry may be non-zero.
+            u32 bi = 0;
+            while bi < f.blocks.count {
+                o.str(a, "L"); o.add_u32(a, bi); o.str(a, ":\n");
+                ir::IrBlock b = m.blocks[usize(f.blocks.off + bi)];
+                u32 ii = 0;
+                while ii < b.insts.count {
+                    ir::IrInst x = m.insts[usize(b.insts.off + ii)];
+                    if x.kind == ir::InstKind::IK_Live || x.kind == ir::InstKind::IK_Dead {
+                        // no code
+                    } else if x.kind == ir::InstKind::IK_Assign {
+                        u32 dt = this.gen_place_type(m, f, x.place);
+                        if x.trap_kind == 1u32 {
+                            o.str(a, "  "); this.emit_place_lv(o, a, m, x.place); o.str(a, " = *((volatile ");
+                            this.emit_tname(o, a, m, dt); o.str(a, "*)(");
+                            this.emit_rvalue(o, a, m, x.rvalue, ir::none());
+                            o.str(a, "));\n");
+                        } else if x.trap_kind == 2u32 {
+                            u32 vt = dt;
+                            if dt < m.types_len && m.types[usize(dt)].kind == ir::TypeKind::TK_Ptr { vt = m.types[usize(dt)].data; }
+                            else if dt < m.types_len && m.types[usize(dt)].kind == ir::TypeKind::TK_Ref { vt = m.types[usize(dt)].data; };
+                            o.str(a, "  *((volatile "); this.emit_tname(o, a, m, vt); o.str(a, "*)(");
+                            this.emit_place_lv(o, a, m, x.place);
+                            o.str(a, ")) = ");
+                            this.emit_rvalue(o, a, m, x.rvalue, vt);
+                            o.str(a, ";\n");
+                        } else {
+                            o.str(a, "  "); this.emit_place_lv(o, a, m, x.place); o.str(a, " = ");
+                            this.emit_rvalue(o, a, m, x.rvalue, dt);
+                            o.str(a, ";\n");
+                        };
+                    } else if x.kind == ir::InstKind::IK_Goto {
+                        o.str(a, "  goto L"); o.add_u32(a, x.target); o.str(a, ";\n");
+                    } else if x.kind == ir::InstKind::IK_Branch {
+                        o.str(a, "  if ("); this.emit_operand(o, a, m, x.cond, ir::none()); o.str(a, ") goto L"); o.add_u32(a, x.true_block);
+                        o.str(a, "; else goto L"); o.add_u32(a, x.false_block); o.str(a, ";\n");
+                    } else if x.kind == ir::InstKind::IK_Switch {
+                        o.str(a, "  switch ("); this.emit_operand(o, a, m, x.selector, ir::none()); o.str(a, ") {\n");
+                        u32 ci = 0;
+                        while ci < x.cases.count {
+                            ir::IrSwitchCase sc = m.switch_cases[usize(x.cases.off + ci)];
+                            ir::IrValue cv = m.values[usize(sc.value)];
+                            o.str(a, "    case "); o.add_i64(a, cv.int_val); o.str(a, ": goto L"); o.add_u32(a, sc.block); o.str(a, ";\n");
+                            ci = ci + 1;
+                        };
+                        o.str(a, "    default: goto L"); o.add_u32(a, x.default_block); o.str(a, ";\n  }\n");
+                    } else if x.kind == ir::InstKind::IK_Call {
+                        o.str(a, "  ");
+                        let call_has_res = false;
+                        if x.place.base_kind != ir::PlaceBase::PB_None {
+                            u32 cpt = this.gen_place_type(m, f, x.place);
+                            if !ir::is_none(cpt) && cpt < m.types_len && m.types[usize(cpt)].kind != ir::TypeKind::TK_Unit { call_has_res = true; };
+                        };
+                        if call_has_res {
+                            this.emit_place_lv(o, a, m, x.place); o.str(a, " = ");
+                        };
+                        let cast_unwrap_str = false;
+                        if !x.has_callee_op && x.callee < m.functions_len {
+                            ir::IrFunction cf0 = m.functions[usize(x.callee)];
+                            if cf0.signature.extern_c && this.sv_is_c(m.str_view(cf0.name), "catpp_var_unwrap_str") { cast_unwrap_str = true; };
+                        };
+                        if x.has_callee_op {
+                            o.str(a, "("); this.emit_operand(o, a, m, x.callee_op, ir::none()); o.str(a, ")");
+                        } else {
+                            if cast_unwrap_str { o.str(a, "(char*)"); };
+                            this.emit_cname(o, a, m, x.callee);
+                        };
+                        o.str(a, "(");
+                        u32 ai = 0;
+                        while ai < x.args.count {
+                            if ai != 0 { o.str(a, ", "); };
+                            this.emit_operand(o, a, m, m.operands[usize(x.args.off + ai)], ir::none());
+                            ai = ai + 1;
+                        };
+                        o.str(a, ");\n");
+                        if !ir::is_none(x.successor) { o.str(a, "  goto L"); o.add_u32(a, x.successor); o.str(a, ";\n"); };
+                    } else if x.kind == ir::InstKind::IK_ThreadCreate {
+                        if x.thread_sig >= m.thread_sigs_len || x.callee >= m.functions_len {
+                            o.str(a, "  /* invalid thread create */\n");
+                        } else {
+                            ir::IrThreadSig ts = m.thread_sigs[usize(x.thread_sig)];
+                            u32 cty = ts.ctx_ty;
+                            o.str(a, "  {\n");
+                            o.str(a, "  "); this.emit_tname(o, a, m, cty); o.str(a, "* __tc = ("); this.emit_tname(o, a, m, cty); o.str(a, "*)calloc(1, sizeof("); this.emit_tname(o, a, m, cty); o.str(a, "));\n");
+                            if cty < m.types_len && m.types[usize(cty)].fields.count > 0 {
+                                u32 f0ty = m.fields[usize(m.types[usize(cty)].fields.off)].type;
+                                o.str(a, "  __tc->f0 = ("); this.emit_tname(o, a, m, f0ty); o.str(a, ")(");
+                                this.emit_operand(o, a, m, x.callee_op, f0ty); o.str(a, ");\n");
+                            };
+                            u32 tai = 0;
+                            while tai < x.args.count {
+                                u32 aty = ir::none();
+                                if tai < ts.params.count && ts.params.off + tai < m.refs_len { aty = m.refs[usize(ts.params.off + tai)]; };
+                                o.str(a, "  __tc->f"); o.add_u32(a, tai + 1); o.str(a, " = ("); this.emit_tname(o, a, m, aty); o.str(a, ")(");
+                                this.emit_operand(o, a, m, m.operands[usize(x.args.off + tai)], aty); o.str(a, ");\n");
+                                tai = tai + 1;
+                            };
+                            u32 dty = this.gen_place_type(m, f, x.place);
+                            u32 rft = ir::none();
+                            if dty < m.types_len && m.types[usize(dty)].fields.count > 0 { rft = m.fields[usize(m.types[usize(dty)].fields.off)].type; };
+                            u32 np0 = ir::none();
+                            if m.functions[usize(x.callee)].signature.params.count > 0 {
+                                np0 = m.refs[usize(m.functions[usize(x.callee)].signature.params.off)];
+                            };
+                            o.str(a, "  "); this.emit_place_lv(o, a, m, x.place); o.str(a, " = ("); this.emit_tname(o, a, m, dty); o.str(a, "){ .f0 = ("); this.emit_tname(o, a, m, rft); o.str(a, ")");
+                            this.emit_cname(o, a, m, x.callee); o.str(a, "(");
+                            if !ir::is_none(np0) { o.str(a, "("); this.emit_tname(o, a, m, np0); o.str(a, ")"); };
+                            o.str(a, "&"); this.emit_cname(o, a, m, ts.tramp_fn); o.str(a, ", (void*)__tc) };\n");
+                            o.str(a, "  }\n");
+                        };
+                        if !ir::is_none(x.successor) { o.str(a, "  goto L"); o.add_u32(a, x.successor); o.str(a, ";\n"); };
+                    } else if x.kind == ir::InstKind::IK_Drop {
+                        u32 dpt = this.gen_place_type(m, f, x.place);
+                        if !ir::is_none(dpt) && dpt < m.types_len {
+                            u32 dfi = m.types[usize(dpt)].drop;
+                            if !ir::is_none(dfi) && dfi < m.functions_len {
+                                o.str(a, "  "); this.emit_cname(o, a, m, dfi); o.str(a, "(&("); this.emit_place_lv(o, a, m, x.place); o.str(a, "));\n");
+                            };
+                        };
+                        if !ir::is_none(x.target) { o.str(a, "  goto L"); o.add_u32(a, x.target); o.str(a, ";\n"); };
+                    } else if x.kind == ir::InstKind::IK_Check {
+                        o.str(a, "  if ("); this.emit_operand(o, a, m, x.cond, ir::none()); o.str(a, ") goto L"); o.add_u32(a, x.true_block);
+                        o.str(a, "; else goto L"); o.add_u32(a, x.false_block); o.str(a, ";\n");
+                    } else if x.kind == ir::InstKind::IK_Trap {
+                        libAether::TL::String::View tk = m.str_view(x.trap_kind);
+                        libAether::TL::String::View tm = m.str_view(x.msg);
+                        if tk.length == 0 { tk = tm; }
+                        else if (tk.length == 8 && tk.data[0] == 'c' && tk.data[1] == 'o' && tk.data[2] == 'n' && tk.data[3] == 't' && tk.data[4] == 'r' && tk.data[5] == 'a' && tk.data[6] == 'c' && tk.data[7] == 't') { if tm.length > 0 { tk = tm; } }
+                        else if (tk.length == 6 && tk.data[0] == 'u' && tk.data[1] == 'n' && tk.data[5] == 'p') { if tm.length > 0 { tk = tm; } };
+                        libAether::TL::String::View trapfn = this.base_fn_name(m.str_view(f.name));
+                        if (tk.length >= 14 && tk.data[0] == 't' && tk.data[1] == 'y' && tk.data[2] == 'p' && tk.data[3] == 'e' && tk.data[4] == ' ' && tk.data[5] == 'i' && tk.data[6] == 'n' && tk.data[7] == 'v' && tk.data[8] == 'a' && tk.data[9] == 'r' && tk.data[10] == 'i' && tk.data[11] == 'a' && tk.data[12] == 'n' && tk.data[13] == 't') {
+                            libAether::TL::String::View fnv = m.str_view(f.name);
+                            usize ls = fnv.length;
+                            while ls > 0 {
+                                if ls >= 2 && fnv.data[ls - 1] == ':' && fnv.data[ls - 2] == ':' { break; };
+                                ls = ls - 1;
+                            };
+                            if ls >= 2 { trapfn = this.base_fn_name(libAether::v0::str::slice(fnv, 0, ls - 2)); };
+                        };
+                        o.str(a, "  ir_trap_now("); this.emit_c_str(o, a, trapfn); o.str(a, ", ");
+                        this.emit_c_str(o, a, tk); o.str(a, ");\n");
+                    } else if x.kind == ir::InstKind::IK_Unreachable {
+                        o.str(a, "  __builtin_unreachable();\n");
+                    } else {
+                        ir::IrType rt = m.types[usize(f.signature.result)];
+                        if rt.kind == ir::TypeKind::TK_Unit { o.str(a, "  return;\n"); }
+                        else { o.str(a, "  return v0;\n"); };
                     };
-                    if call_has_res {
-                        emit_place_lv(o, a, m, x.place); o.str(a, " = ");
+                    ii = ii + 1;
+                };
+                bi = bi + 1;
+            };
+            o.str(a, "  return");
+            if m.types[usize(f.signature.result)].kind != ir::TypeKind::TK_Unit { o.str(a, " v0"); };
+            o.str(a, ";\n}\n");
+            fi = fi + 1;
+        };
+        let has_global_drops = false;
+        if m.global_init_order.count > 0 && m.global_init_order.off + m.global_init_order.count <= m.refs_len {
+            u32 oi = 0;
+            while oi < m.global_init_order.count {
+                u32 gidx = m.refs[usize(m.global_init_order.off + oi)];
+                if gidx < m.globals_len {
+                    u32 gt = m.globals[usize(gidx)].type;
+                    if gt < m.types_len && !ir::is_none(m.types[usize(gt)].drop) { has_global_drops = true; };
+                };
+                oi = oi + 1;
+            };
+        };
+        if has_global_drops {
+            o.str(a, "static int ir_globals_destroyed = 0;\nstatic void ir_destroy_globals(void) {\n");
+            o.str(a, "  if (ir_globals_destroyed || catpp_trap_active) { return; }\n  ir_globals_destroyed = 1;\n");
+            u32 oi = m.global_init_order.count;
+            while oi > 0 {
+                oi = oi - 1;
+                u32 gidx = m.refs[usize(m.global_init_order.off + oi)];
+                if gidx < m.globals_len {
+                    u32 gt = m.globals[usize(gidx)].type;
+                    if gt < m.types_len && !ir::is_none(m.types[usize(gt)].drop) {
+                        u32 dfi = m.types[usize(gt)].drop;
+                        o.str(a, "  "); this.emit_cname(o, a, m, dfi); o.str(a, "(&g"); o.add_u32(a, gidx); o.str(a, ");\n");
                     };
-                    let pctp_wrap = false;
-                    if !x.has_callee_op && x.args.count > 0 {
-                        ir::IrFunction cf = m.functions[usize(x.callee)];
-                        if cf.signature.extern_c && sv_is_c(ir::str_view(m, cf.name), "printf") {
-                            ir::IrOperand fop = m.operands[usize(x.args.off)];
-                            if fop.kind == ir::OperandKind::OK_Const && fop.value < m.values_len {
-                                ir::IrValue fv = m.values[usize(fop.value)];
-                                if fv.kind == ir::ValueKind::VK_String {
-                                    if fmt_has_pctp(ir::str_view(m, fv.str_val)) { pctp_wrap = true; };
-                                };
+                };
+            };
+            o.str(a, "}\n");
+        };
+        u32 axfi = 0;
+        let need_axiom_stub = false;
+        while axfi < m.functions_len {
+            ir::IrFunction axf = m.functions[usize(axfi)];
+            if axf.signature.extern_c && libAether::v0::str::eq(m.str_view(axf.name), this.sv_cstr("catpp_apex_register_user_axioms")) {
+                need_axiom_stub = true;
+                break;
+            };
+            axfi = axfi + 1;
+        };
+        if m.axioms_len > 0 {
+            if !this.emit_axiom_registration(o, a, m) { return false; };
+        } else if need_axiom_stub {
+            o.str(a, "\nvoid catpp_apex_register_user_axioms(void* arena, void* ctx) {\n  (void)arena; (void)ctx;\n}\n");
+        };
+        o.str(a, "\nint main(int argc, char** argv) {\n  (void)argc; (void)argv;\n");
+        if !ir::is_none(m.init_fn) && m.init_fn < m.functions_len {
+            o.str(a, "  "); this.emit_cname(o, a, m, m.init_fn); o.str(a, "();\n");
+        };
+        if has_global_drops { o.str(a, "  atexit(ir_destroy_globals);\n"); };
+        // Find source main (prefer the str[] entry form).
+        u32 mi = ir::none();
+        u32 main_any = ir::none();
+        u32 main_str = ir::none();
+        fi = 0;
+        while fi < m.functions_len {
+            if !m.functions[usize(fi)].signature.extern_c && m.str_view(m.functions[usize(fi)].name).length == 4 {
+                libAether::TL::String::View nm = m.str_view(m.functions[usize(fi)].name);
+                if nm.data[0] == 'm' && nm.data[1] == 'a' && nm.data[2] == 'i' && nm.data[3] == 'n' {
+                    if ir::is_none(main_any) { main_any = fi; };
+                    ir::IrFunction mf0 = m.functions[usize(fi)];
+                    if mf0.signature.params.count == 1 {
+                        u32 p0 = m.refs[usize(mf0.signature.params.off)];
+                        if p0 < m.types_len && m.types[usize(p0)].kind == ir::TypeKind::TK_Array && m.types[usize(p0)].length == 0 && ir::is_none(main_str) {
+                            u32 et = m.types[usize(p0)].data;
+                            if et < m.types_len && m.types[usize(et)].kind == ir::TypeKind::TK_Struct {
+                                libAether::TL::String::View sn = m.str_view(m.types[usize(et)].name);
+                                if sn.length == 3 && sn.data[0] == 's' && sn.data[1] == 't' && sn.data[2] == 'r' { main_str = fi; }
                             };
                         };
                     };
-                    if pctp_wrap {
-                        o.str(a, "catpp_printf(");
-                        c8* pb = catpp_getenv("CATPP_PTR_BITS");
-                        if pb != null && pb[0] == '3' && pb[1] == '2' && pb[2] == 0 { o.str(a, "32"); }
-                        else if pb != null && pb[0] == '6' && pb[1] == '4' && pb[2] == 0 { o.str(a, "64"); }
-                        else { o.str(a, "(int)(sizeof(void *) * 8)"); };
-                        o.str(a, ", ");
-                    } else {
-                        if x.has_callee_op {
-                            o.str(a, "("); emit_operand(o, a, m, x.callee_op, ir::none()); o.str(a, ")");
-                        } else {
-                            emit_cname(o, a, m, x.callee);
-                        };
-                        o.str(a, "(");
-                    };
-                    u32 ai = 0;
-                    while ai < x.args.count {
-                        if ai != 0 { o.str(a, ", "); };
-                        emit_operand(o, a, m, m.operands[usize(x.args.off + ai)], ir::none());
-                        ai = ai + 1;
-                    };
-                    o.str(a, ");\n");
-                    if !ir::is_none(x.successor) { o.str(a, "  goto L"); o.add_u32(a, x.successor); o.str(a, ";\n"); };
-                } else if x.kind == ir::InstKind::IK_Drop {
-                    u32 dpt = gen_place_type(m, f, x.place);
-                    if !ir::is_none(dpt) && dpt < m.types_len {
-                        u32 dfi = m.types[usize(dpt)].drop;
-                        if !ir::is_none(dfi) && dfi < m.functions_len {
-                            o.str(a, "  "); emit_cname(o, a, m, dfi); o.str(a, "(&("); emit_place_lv(o, a, m, x.place); o.str(a, "));\n");
-                        };
-                    };
-                    if !ir::is_none(x.target) { o.str(a, "  goto L"); o.add_u32(a, x.target); o.str(a, ";\n"); };
-                } else if x.kind == ir::InstKind::IK_Check {
-                    o.str(a, "  if ("); emit_operand(o, a, m, x.cond, ir::none()); o.str(a, ") goto L"); o.add_u32(a, x.true_block);
-                    o.str(a, "; else goto L"); o.add_u32(a, x.false_block); o.str(a, ";\n");
-                } else if x.kind == ir::InstKind::IK_Trap {
-                    libAether::TL::String::View tk = ir::str_view(m, x.trap_kind);
-                    libAether::TL::String::View tm = ir::str_view(m, x.msg);
-                    if tk.length == 0 { tk = tm; }
-                    else if (tk.length == 8 && tk.data[0] == 'c' && tk.data[1] == 'o' && tk.data[2] == 'n' && tk.data[3] == 't' && tk.data[4] == 'r' && tk.data[5] == 'a' && tk.data[6] == 'c' && tk.data[7] == 't') { if tm.length > 0 { tk = tm; } }
-                    else if (tk.length == 6 && tk.data[0] == 'u' && tk.data[1] == 'n' && tk.data[5] == 'p') { if tm.length > 0 { tk = tm; } };
-                    libAether::TL::String::View trapfn = base_fn_name(ir::str_view(m, f.name));
-                    o.str(a, "  ir_trap_now("); emit_c_str(o, a, trapfn); o.str(a, ", ");
-                    emit_c_str(o, a, tk); o.str(a, ");\n");
-                } else if x.kind == ir::InstKind::IK_Unreachable {
-                    o.str(a, "  __builtin_unreachable();\n");
-                } else {
-                    ir::IrType rt = m.types[usize(f.signature.result)];
-                    if rt.kind == ir::TypeKind::TK_Unit { o.str(a, "  return;\n"); }
-                    else { o.str(a, "  return v0;\n"); };
-                };
-                ii = ii + 1;
-            };
-            bi = bi + 1;
-        };
-        o.str(a, "  return");
-        if m.types[usize(f.signature.result)].kind != ir::TypeKind::TK_Unit { o.str(a, " v0"); };
-        o.str(a, ";\n}\n");
-        fi = fi + 1;
-    };
-    let has_global_drops = false;
-    if m.global_init_order.count > 0 && m.global_init_order.off + m.global_init_order.count <= m.refs_len {
-        u32 oi = 0;
-        while oi < m.global_init_order.count {
-            u32 gidx = m.refs[usize(m.global_init_order.off + oi)];
-            if gidx < m.globals_len {
-                u32 gt = m.globals[usize(gidx)].type;
-                if gt < m.types_len && !ir::is_none(m.types[usize(gt)].drop) { has_global_drops = true; };
-            };
-            oi = oi + 1;
-        };
-    };
-    if has_global_drops {
-        o.str(a, "static int ir_globals_destroyed = 0;\nstatic void ir_destroy_globals(void) {\n");
-        o.str(a, "  if (ir_globals_destroyed || catpp_trap_active) { return; }\n  ir_globals_destroyed = 1;\n");
-        u32 oi = m.global_init_order.count;
-        while oi > 0 {
-            oi = oi - 1;
-            u32 gidx = m.refs[usize(m.global_init_order.off + oi)];
-            if gidx < m.globals_len {
-                u32 gt = m.globals[usize(gidx)].type;
-                if gt < m.types_len && !ir::is_none(m.types[usize(gt)].drop) {
-                    u32 dfi = m.types[usize(gt)].drop;
-                    o.str(a, "  "); emit_cname(o, a, m, dfi); o.str(a, "(&g"); o.add_u32(a, gidx); o.str(a, ");\n");
                 };
             };
+            fi = fi + 1;
+        };
+        mi = main_any;
+        if !ir::is_none(main_str) { mi = main_str; };
+        if ir::is_none(mi) { o.str(a, "  return 0;\n"); }
+        else {
+            ir::IrFunction mf = m.functions[usize(mi)];
+            u32 mp = mf.signature.params.count;
+            let str_slice = false;
+            u32 pt0 = ir::none();
+            if mp == 1 {
+                pt0 = m.refs[usize(mf.signature.params.off)];
+                if pt0 < m.types_len && m.types[usize(pt0)].kind == ir::TypeKind::TK_Array && m.types[usize(pt0)].length == 0 {
+                    u32 et = m.types[usize(pt0)].data;
+                    if et < m.types_len && m.types[usize(et)].kind == ir::TypeKind::TK_Struct {
+                        libAether::TL::String::View sn = m.str_view(m.types[usize(et)].name);
+                        if sn.length == 3 && sn.data[0] == 's' && sn.data[1] == 't' && sn.data[2] == 'r' { str_slice = true; };
+                    };
+                };
+            };
+            o.str(a, "  int32_t r = {0};\n");
+            if str_slice {
+                u32 et = m.types[usize(pt0)].data;
+                o.str(a, "  size_t __catpp_argn = (argc > 0) ? (size_t)argc : 0;\n");
+                o.str(a, "  "); this.emit_tname(o, a, m, et); o.str(a, "* __catpp_args = ("); this.emit_tname(o, a, m, et); o.str(a, "*)malloc(sizeof("); this.emit_tname(o, a, m, et); o.str(a, ") * (__catpp_argn > 0 ? __catpp_argn : 1));\n");
+                o.str(a, "  for (int __catpp_ai = 0; __catpp_ai < argc; ++__catpp_ai) {\n");
+                o.str(a, "    __catpp_args[__catpp_ai].f0 = argv[__catpp_ai];\n");
+                o.str(a, "    __catpp_args[__catpp_ai].f1 = argv[__catpp_ai] ? strlen(argv[__catpp_ai]) : 0;\n");
+                o.str(a, "  };\n");
+                o.str(a, "  "); this.emit_tname(o, a, m, pt0); o.str(a, " __catpp_view = { .f0 = __catpp_args, .f1 = __catpp_argn };\n");
+                o.str(a, "  r = (int32_t)"); this.emit_cname(o, a, m, mi); o.str(a, "(__catpp_view);\n");
+            } else {
+                o.str(a, "  r = (int32_t)"); this.emit_cname(o, a, m, mi); o.str(a, "(");
+                u32 pi = 0;
+                while pi < mp && pi < 2 {
+                    if pi != 0 { o.str(a, ", "); }
+                    u32 pt = m.refs[usize(mf.signature.params.off + pi)];
+                    o.str(a, "("); this.emit_tname(o, a, m, pt); o.str(a, ")");
+                    if pi == 0 { o.str(a, "(argc)"); } else { o.str(a, "(argv)"); }
+                    pi = pi + 1;
+                };
+                o.str(a, ");\n");
+            };
+            o.str(a, "  return (int)r;\n");
         };
         o.str(a, "}\n");
-    };
-    o.str(a, "\nint main(int argc, char** argv) {\n  (void)argc; (void)argv;\n");
-    if !ir::is_none(m.init_fn) && m.init_fn < m.functions_len {
-        o.str(a, "  "); emit_cname(o, a, m, m.init_fn); o.str(a, "();\n");
-    };
-    if has_global_drops { o.str(a, "  atexit(ir_destroy_globals);\n"); };
-    // Find source main.
-    u32 mi = ir::none();
-    fi = 0;
-    while fi < m.functions_len {
-        if !m.functions[usize(fi)].signature.extern_c && ir::str_view(m, m.functions[usize(fi)].name).length == 4 {
-            libAether::TL::String::View nm = ir::str_view(m, m.functions[usize(fi)].name);
-            if nm.data[0] == 'm' && nm.data[1] == 'a' && nm.data[2] == 'i' && nm.data[3] == 'n' { mi = fi; break; };
+        libAether::TL::String::View ov = o.view();
+        if this.view_contains_cstr(ov, "catpp_utf8_") {
+            text::TextBuf fin;
+            fin.init();
+            fin.view_add(a, libAether::v0::str::slice(ov, 0, utf8_ins));
+            this.emit_utf8_helpers_ir(fin, a);
+            fin.view_add(a, libAether::v0::str::slice(ov, utf8_ins, ov.length));
+            out_text = fin.view();
+        } else {
+            out_text = o.view();
         };
-        fi = fi + 1;
+        return true;
     };
-    if ir::is_none(mi) { o.str(a, "  return 0;\n"); }
-    else {
-        ir::IrFunction mf = m.functions[usize(mi)];
-        o.str(a, "  int32_t r = (int32_t)"); emit_cname(o, a, m, mi); o.str(a, "(");
-        u32 mp = mf.signature.params.count;
-        u32 pi = 0;
-        while pi < mp && pi < 2 {
-            if pi != 0 { o.str(a, ", "); };
-            u32 pt = m.refs[usize(mf.signature.params.off + pi)];
-            o.str(a, "("); emit_tname(o, a, m, pt); o.str(a, ")");
-            if pi == 0 { o.str(a, "(argc)"); } else { o.str(a, "(argv)"); };
-            pi = pi + 1;
-        };
-        o.str(a, ");\n  return (int)r;\n");
-    };
-    o.str(a, "}\n");
-    out_text = o.view();
-    return true;
+
 };
+
+pub bool generate_ir_c(ir::Module& m, libAether::v0::alloc::Arena& a, libAether::TL::String::View& out_text) {
+    CGen g;
+    return g.generate_ir_c(m, a, out_text);
+};
+
 };

@@ -8,9 +8,9 @@ u64 gio_parse_u64(libAether::TL::String::View t, bool& is_hex) {
     u64 v = 0;
     usize i = 0;
     is_hex = false;
-    if t.length > 2 && u8(t.data[0]) == 48 && (u8(t.data[1]) == 120 || u8(t.data[1]) == 88) { is_hex = true; i = 2; };
+    if t.length > 2 && u8(t.data[0])! == 48 && (u8(t.data[1])! == 120 || u8(t.data[1])! == 88) { is_hex = true; i = 2; };
     while i < usize(t.length) {
-        u8 c = u8(t.data[i]);
+        u8 c = u8(t.data[i])!;
         if is_hex {
             if c >= 48 && c <= 57 { v = v * 16 + u64(c - 48); }
             else if c >= 97 && c <= 102 { v = v * 16 + u64(c - 87); }
@@ -23,17 +23,14 @@ u64 gio_parse_u64(libAether::TL::String::View t, bool& is_hex) {
     return v;
 };
 
-// Smallest unsigned (or signed, for a negative literal) type that fits, like rXPP.
+// Default type of a bare integer literal: i32 unless the value needs more.
 pub libAether::TL::String::View let_int_type(u64 v, bool neg) {
     if neg {
-        if v <= 128 { return sv_lit("i8"); };
-        if v <= 32768 { return sv_lit("i16"); };
         if v <= 2147483648 { return sv_lit("i32"); };
         return sv_lit("i64");
     };
-    if v <= 255 { return sv_lit("u8"); };
-    if v <= 65535 { return sv_lit("u16"); };
-    if v <= 4294967295 { return sv_lit("u32"); };
+    if v <= 2147483647 { return sv_lit("i32"); };
+    if v <= 9223372036854775807 { return sv_lit("i64"); };
     return sv_lit("u64");
 };
 
@@ -106,22 +103,7 @@ i32 gio_find_global(GioGlobal* gs, usize ng, libAether::TL::String::View ref, li
 };
 
 u64 gio_hash_join(libAether::TL::String::View scope, libAether::TL::String::View name) {
-    u64 h = u64(1469598103934665603);
-    usize i = 0;
-    while i < scope.length {
-        h = h ^ u64(u8(scope.data[i]));
-        h = h * u64(1099511628211);
-        i = i + 1;
-    };
-    h = h ^ u64(58); h = h * u64(1099511628211);
-    h = h ^ u64(58); h = h * u64(1099511628211);
-    i = 0;
-    while i < name.length {
-        h = h ^ u64(u8(name.data[i]));
-        h = h * u64(1099511628211);
-        i = i + 1;
-    };
-    return h;
+    return text::fnv_join(scope, name);
 };
 
 i32 gio_lookup(Program& prog, GioGlobal* gs, usize ng, u32* tab, usize cap, libAether::TL::String::View ref, libAether::TL::String::View curmod) {
@@ -198,15 +180,16 @@ pub struct GioBuilder {
 
 void gio_add_edge(GioBuilder& b, u32 from, u32 to) {
     if b.elen >= b.ecap {
-        usize nc = 64;
-        if b.ecap > 0 { nc = b.ecap * 2; };
-        u32* nt = libAether::v0::alloc::arena_alloc_type<u32>(*b.a, nc + 1);
-        u32* nn = libAether::v0::alloc::arena_alloc_type<u32>(*b.a, nc + 1);
-        if nt == null || nn == null { return; };
-        for (usize i = 0; i < b.elen; i = i + 1) { nt[i] = b.edge_to[i]; nn[i] = b.edge_next[i]; };
+        usize l = b.elen;
+        usize c1 = b.ecap;
+        usize c2 = b.ecap;
+        u32* nt = libAether::v0::vec::grow<u32>(*b.a, b.edge_to, l, c1, l + 1, 64);
+        if nt == null { return; };
+        u32* nn = libAether::v0::vec::grow<u32>(*b.a, b.edge_next, l, c2, l + 1, 64);
+        if nn == null { return; };
         b.edge_to = nt;
         b.edge_next = nn;
-        b.ecap = nc;
+        b.ecap = c1;
     };
     b.edge_to[b.elen] = to;
     b.edge_next[b.elen] = b.head[from];

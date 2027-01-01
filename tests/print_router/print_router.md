@@ -4,6 +4,6 @@ Checks that a call to `libAether::v0::print::print` is lowered by AetherC to C `
 
 Input: a program that calls `print("hello %d\n", 42)`.
 
-Command: `-g AetherC --run`.
+Command: `run --backend c`.
 
 Expected: stdout `hello 42`, exit code 0.

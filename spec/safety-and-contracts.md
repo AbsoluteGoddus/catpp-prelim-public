@@ -45,6 +45,9 @@ X++ should be partly optimized for use by AI.
 
 - `start` holds conditions on the original values and may declare copies of them; `end` can read those. This replaces `requires`/`ensures` and `old()`.
 - A failing `start` is the caller's fault, a failing `end` the function's. Copies declared in `start` are readable in later `end` and `err` clauses.
+- A `start` condition that depends only on parameters is a duty on callers. The prover warns `xpp-unproven-clause` at each call site that cannot show the condition from the facts there, and stays silent on the function itself. It also stays silent on the function when every call site proves the condition, and when the function has no call sites yet (for example a library function with no callers in the build).
+- `end` and `err` conditions keep their in-function proof. A `start` condition that mixes parameter-only parts with computed values keeps the in-function check; only its parameter-only part is a call-site duty. A clause on an interface or callback with no visible call sites does not warn on the function.
+- `lax proof("reason")` on a call site downgrades its call-site warning to `xpp-lax-proof`. `#demote`/`#promote` on the function apply to the call-site warnings caused by that function's `start` clause.
 - The return value is `#res` in `end`, and the error value is `#res` in `err`. Names starting with `#` are not ordinary identifiers.
 
 - Clause code is forced into a `safe` block with the highest restrictions.
@@ -53,7 +56,7 @@ X++ should be partly optimized for use by AI.
 ### `lax proof`
 - For facts that are true but cannot be proven, such as hardware or C results. Syntax: `lax proof("reason") { ... };`.
 - The clauses inside are trusted by the prover and checked at runtime, in release builds too.
-- Allowed in `safe`. Every use is listed in the build report (`--build-report` lists each use on stderr, including demoted ones).
+- Allowed in `safe`. Every use is listed in the build report (`--report` lists each use on stderr, including demoted ones).
 - Every use warns (`xpp-lax-proof`), even when the fact is unprovable. A clause that could have been proven also warns (`xpp-redundant-lax-proof`).
 - `xpp-lax-proof` may be demoted one block at a time with a reason, never for a whole module; a module, function or type target reports `E4040`. It stays in the build report.
 
@@ -69,10 +72,12 @@ X++ should be partly optimized for use by AI.
 - `move` is a function: `move(a)`. A mutable borrow is written `&ref a`.
 - Writing `move(...)` and `&ref` at the call site is required in `safe` by default, optional elsewhere.
 - `copy(a)` must be written in `safe` only for custom copies.
+- For types with a destructor, copying from an lvalue calls the copy constructor `T(const T&)`: in initialization (`T b = a;`), for by-value call arguments, and for field or enum payload initializers. Temporary values and returned locals are moved or built in place, not copied.
+- `a = b;` calls `operator=` when declared. Otherwise it destroys the old `a` and copy-constructs from `b`; self-assignment `a = a;` is a no-op.
+- Without a copy constructor (and `operator=` for assignment), copying a type with a destructor is error `E4047` unless written `move(x)`. A declared copy constructor makes the type copyable; a `Copyable` marker alone does not copy anything.
 
 ### Type invariants
-- Declared as a `§` clause on a struct, e.g. `§1: { invariant: { value >= 0i32; }; };`
-  (the `start:` label and a bare `§1: { condition; };` form are also accepted).
+- Declared as a `§` clause on a struct, an `enum struct`, or a generic struct; generic instantiations inherit the clauses, e.g. `§1: { invariant: { value >= 0i32; }; };`.
   The clause holds one `invariant:` block with one or more conditions separated
   by `;`. The block is `safe` code and may use the type's private fields.
 - Fields of a type with a type invariant that are not marked `pub` are private
@@ -92,14 +97,13 @@ X++ should be partly optimized for use by AI.
   Both backends always keep the runtime check, and both warn on the same
   clause. `#demote`/`#promote` apply to the warning as usual.
 - Runtime checks run after construction (constructor and struct initializer),
-  on every normal return from a method (destructors are skipped), and at the
-  exit of a `suspend` block for the listed clauses. While a clause is
-  suspended inside the block, method exits do not recheck it. A failed check
-  traps in both backends; the AetherC trap names the type and the interpreter
-  reports `R1013` with `trap: type invariant §N failed for Type`.
-- Checking a value before it is passed to another function is not implemented
-  yet; see `claude-work-assignments/13-type-invariants/comm.md`, question 3.
-  Release keeps these checks in `safe` code.
+  on every normal return from a method (destructors are skipped), at the exit
+  of a `suspend` block for the listed clauses, and on every value passed as a
+  call argument before the callee body runs. While a clause is suspended
+  inside the block, method exits do not recheck it. A failed check traps in
+  both backends; the AetherC trap names the type and the interpreter reports
+  `R1013` with `trap: type invariant §N failed for Type`. Release keeps these
+  checks in `safe` code.
 
 ### Diagnostic levels
 - `#demote("id", level, "reason")` and `#promote("id", level, "reason")` apply to the next symbol: a module (all contents), a function, a statement, or an expression statement. Directives are written before the symbol; an inline directive inside an expression such as `return #demote(...) expr;` is not parsed.

@@ -72,7 +72,7 @@ Var s = apex_slot(m, "name");  // slot metadata as a named Var table
 <@pair>:   <$digits> ',' <$digits>;
 ```
 
-- Entries are named; there are no numeric IDs.
+- Entries are named `<@name>: pattern;`; there are no numeric IDs. Numeric `{N => ...}` paths are rejected with a parse error (`PatternShape`). Entries get sequential internal IDs starting at 0 for the match APIs.
 - Entries cannot refer to each other. Shared parts go in `<$type>` definitions.
 - A single bare statement is allowed as an unnamed entry. Mixing it with named entries is an error.
 - `match(..., true)` selects the bare unnamed entry. The default `match(...)` selects a named entry.

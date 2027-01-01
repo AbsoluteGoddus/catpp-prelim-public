@@ -1,0 +1,1 @@
+Runs the same source with the default backend and `--use-c`; requires the same exit code, stdout and stderr. Pins copy, move and destructor counts for constructor temporaries, returned values and copy initialization.

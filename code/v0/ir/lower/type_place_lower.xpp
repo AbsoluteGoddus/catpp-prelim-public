@@ -1,0 +1,2948 @@
+// Catpp v0 flow IR lowering: type and place lowering helper class.
+// Part of module irlower (spec/ir.md version 3).
+
+pub module irlower {
+    @static_root: true;
+
+pub class TypePlaceLower {
+        public:
+    Lower* l;
+
+    u32 ensure_simple_type(ir::TypeKind k) {
+        using this;
+        ir::Module& m = *this.l->m;
+        u32 i = 0;
+        while i < m.types_len {
+            ir::IrType t = m.types[usize(i)];
+            if t.kind == k && ir::is_none(t.data) && t.refs.count == 0 && t.fields.count == 0 && t.variants.count == 0 {
+                return i;
+            };
+            i = i + 1;
+        };
+        bool copy = true;
+        if k == ir::TypeKind::TK_Never { copy = false; };
+        return m.add_type(*this.l->a, ir::type_simple(k, copy));
+    };
+
+    u32 type_ptr_of(u32 data) {
+        using this;
+        ir::Module& m = *this.l->m;
+        u32 i = 0;
+        while i < m.types_len {
+            ir::IrType t = m.types[usize(i)];
+            if t.kind == ir::TypeKind::TK_Ptr && t.data == data { return i; };
+            i = i + 1;
+        };
+        return m.add_type(*this.l->a, ir::type_ptr(data, true));
+    };
+
+    u32 type_fnptr_of(u32 params_off, u32 params_count, u32 result, bool variadic) {
+        using this;
+        ir::Module& m = *this.l->m;
+        u32 i = 0;
+        while i < m.types_len {
+            ir::IrType t = m.types[usize(i)];
+            if t.kind == ir::TypeKind::TK_FnPtr && t.result == result && t.variadic == variadic && t.refs.count == params_count {
+                bool same = true;
+                u32 k = 0;
+                while k < params_count {
+                    if m.refs[usize(t.refs.off + k)] != m.refs[usize(params_off + k)] { same = false; break; };
+                    k = k + 1;
+                };
+                if same { return i; };
+            };
+            i = i + 1;
+        };
+        let off = m.refs_len;
+        let k = 0u32;
+        while k < params_count {
+            m.refs_push(*this.l->a, m.refs[usize(params_off + k)]);
+            k = k + 1;
+        };
+        return m.add_type(*this.l->a, ir::type_fnptr(ir::list_make(off, params_count), result, variadic, true));
+    };
+
+    u32 resolve_fnptr_text(ast::AstUnit* u, libAether::TL::String::View t, source::Span sp, bool& ok) {
+        using this;
+        ok = false;
+        if t.length < 3 || u8(t.data[t.length - 1])! != 41 { return ir::none(); }
+        let lp = -1i32;
+        usize i = 0;
+        while i < t.length {
+            u8 c = u8(t.data[i])!;
+            if c == 60 { break; }
+            if c == 40 { lp = i32(i); break; }
+            i = i + 1;
+        };
+        if lp <= 0 { return ir::none(); }
+        libAether::TL::String::View rt = trim_sv(libAether::v0::str::slice(t, 0, usize(lp)));
+        if rt.length == 0 { return ir::none(); }
+        libAether::TL::String::View inner = trim_sv(libAether::v0::str::slice(t, usize(lp) + 1, t.length - 1));
+        u32 rty = this.resolve_type_text(u, rt, sp);
+        if this.l->failed { return ir::none(); }
+        u32* pts = libAether::v0::alloc::arena_alloc_type<u32>(*this.l->a, 32);
+        if pts == null { return ir::none(); }
+        let np = 0u32;
+        let variadic = false;
+        if inner.length > 0 {
+            let st = 0usize;
+            let depth = 0i32;
+            i = 0;
+            while i <= inner.length {
+                let spl = i == inner.length;
+                if !spl {
+                    u8 c = u8(inner.data[i])!;
+                    if c == 40 || c == 91 || c == 60 { depth = depth + 1; }
+                    else if c == 41 || c == 93 || c == 62 { if depth > 0 { depth = depth - 1; } }
+                    else if c == 44 && depth == 0 { spl = true; }
+                };
+                if spl {
+                    libAether::TL::String::View part = trim_sv(libAether::v0::str::slice(inner, st, i));
+                    if part.length > 0 {
+                        if view_eq_cstr(part, "...") { variadic = true; }
+                        else {
+                            if np >= 32 { return ir::none(); }
+                            u32 pt = this.resolve_type_text(u, part, sp);
+                            if this.l->failed { return ir::none(); }
+                            pts[np] = pt;
+                            np = np + 1;
+                        };
+                    };
+                    st = i + 1;
+                };
+                i = i + 1;
+            };
+        };
+        let off = this.l->m->refs_len;
+        let k = 0u32;
+        while k < np { (*this.l->m).refs_push(*this.l->a, pts[k]); k = k + 1; };
+        // Use the interned type: its list may be a fresh copy, so build directly.
+        u32 fi = 0;
+        while fi < this.l->m->types_len {
+            ir::IrType ft = this.l->m->types[usize(fi)];
+            if ft.kind == ir::TypeKind::TK_FnPtr && ft.result == rty && ft.variadic == variadic && ft.refs.count == np {
+                bool same = true;
+                u32 q = 0;
+                while q < np {
+                    if this.l->m->refs[usize(ft.refs.off + q)] != pts[q] { same = false; break; };
+                    q = q + 1;
+                };
+                if same { ok = true; return fi; }
+            };
+            fi = fi + 1;
+        };
+        ok = true;
+        return (*this.l->m).add_type(*this.l->a, ir::type_fnptr(ir::list_make(off, np), rty, variadic, true));
+    };
+
+    bool is_bound_method_ty(u32 ty) {
+        using this;
+        usize i = 0;
+        while i < this.l->bnd_method_tys_len {
+            if this.l->bnd_method_tys[usize(i)] == ty { return true; }
+            i = i + 1;
+        };
+        return false;
+    };
+
+    u32 make_bound_method_type(u32 ret_ty, u32* explicit_tys, u32 explicit_count) {
+        using this;
+        u32 unit = this.ensure_simple_type(ir::TypeKind::TK_Unit);
+        u32 pty = this.type_ptr_of(unit);
+        u32* fpts = libAether::v0::alloc::arena_alloc_type<u32>(*this.l->a, 33);
+        if fpts == null { return this.ensure_simple_type(ir::TypeKind::TK_Unit); }
+        fpts[0] = pty;
+        u32 i = 0;
+        while i < explicit_count && i < 31 { fpts[i + 1] = explicit_tys[usize(i)]; i = i + 1; };
+        u32 off = this.l->m->refs_len;
+        u32 k = 0;
+        while k < explicit_count + 1 { (*this.l->m).refs_push(*this.l->a, fpts[k]); k = k + 1; };
+        let fnty = ir::none();
+        u32 fi = 0;
+        while fi < this.l->m->types_len {
+            ir::IrType ft = this.l->m->types[usize(fi)];
+            if ft.kind == ir::TypeKind::TK_FnPtr && ft.result == ret_ty && !ft.variadic && ft.refs.count == explicit_count + 1 {
+                bool same = true;
+                u32 q = 0;
+                while q < explicit_count + 1 {
+                    if this.l->m->refs[usize(ft.refs.off + q)] != fpts[q] { same = false; break; };
+                    q = q + 1;
+                };
+                if same { fnty = fi; break; };
+            };
+            fi = fi + 1;
+        };
+        if ir::is_none(fnty) { fnty = (*this.l->m).add_type(*this.l->a, ir::type_fnptr(ir::list_make(off, explicit_count + 1), ret_ty, false, true)); };
+        u32 nmsid = (*this.l->m).str_intern(*this.l->a, libAether::v0::str::from_cstr("__method_bound"));
+        libAether::TL::String::View nmv = (*this.l->m).str_view(nmsid);
+        u32 ti = 0;
+        while ti < this.l->m->types_len {
+            ir::IrType st = this.l->m->types[usize(ti)];
+            if st.kind == ir::TypeKind::TK_Struct && st.fields.count == 2 {
+                libAether::TL::String::View a0 = (*this.l->m).str_view(st.name);
+                if view_eq(a0, nmv) {
+                    u32 t0 = this.l->m->fields[usize(st.fields.off)].type;
+                    u32 t1 = this.l->m->fields[usize(st.fields.off + 1)].type;
+                    if t0 == fnty && t1 == pty {
+                        if !this.is_bound_method_ty(ti) { libAether::v0::vec::append<u32>(*this.l->a, &this.l->bnd_method_tys, this.l->bnd_method_tys_len, this.l->bnd_method_tys_cap, ti, 16); };
+                        return ti;
+                    };
+                };
+            };
+            ti = ti + 1;
+        };
+        u32 foff = this.l->m->fields_len;
+        (*this.l->m).add_field(*this.l->a, ir::field_make((*this.l->m).str_intern(*this.l->a, libAether::v0::str::from_cstr("fn")), fnty));
+        (*this.l->m).add_field(*this.l->a, ir::field_make((*this.l->m).str_intern(*this.l->a, libAether::v0::str::from_cstr("obj")), pty));
+        u32 bty = (*this.l->m).add_type(*this.l->a, ir::type_struct(nmsid, ir::list_make(foff, 2), true, ir::none()));
+        libAether::v0::vec::append<u32>(*this.l->a, &this.l->bnd_method_tys, this.l->bnd_method_tys_len, this.l->bnd_method_tys_cap, bty, 16);
+        return bty;
+    };
+
+    u32 resolve_method_type_text(ast::AstUnit* u, libAether::TL::String::View t, source::Span sp) {
+        using this;
+        libAether::TL::String::View body = trim_sv(libAether::v0::str::slice(t, 7, t.length));
+        if body.length < 3 || u8(body.data[body.length - 1])! != 41 {
+            this.l->err_unsup(sp, libAether::v0::str::from_cstr("method type without a parameter list"));
+            return this.ensure_simple_type(ir::TypeKind::TK_Unit);
+        };
+        let lp = -1i32;
+        u32 depth = 0;
+        usize i = 0;
+        while i < body.length {
+            u8 c = u8(body.data[i])!;
+            if c == 40 && depth == 0 { lp = i32(i); break; };
+            if c == 60 || c == 40 || c == 91 { depth = depth + 1; }
+            else if c == 62 || c == 41 || c == 93 { if depth > 0 { depth = depth - 1; } };
+            i = i + 1;
+        };
+        if lp <= 0 {
+            this.l->err_unsup(sp, libAether::v0::str::from_cstr("method type without a return type"));
+            return this.ensure_simple_type(ir::TypeKind::TK_Unit);
+        };
+        libAether::TL::String::View pre = trim_sv(libAether::v0::str::slice(body, 0, usize(lp)));
+        libAether::TL::String::View inner = trim_sv(libAether::v0::str::slice(body, usize(lp) + 1, body.length - 1));
+        let sep = i32(-1);
+        depth = 0;
+        i = 0;
+        while i + 1 < pre.length {
+            u8 c = u8(pre.data[i])!;
+            if c == 60 || c == 40 || c == 91 { depth = depth + 1; }
+            else if c == 62 || c == 41 || c == 93 { if depth > 0 { depth = depth - 1; } }
+            else if c == 58 && u8(pre.data[i + 1])! == 58 && depth == 0 { sep = i32(i); };
+            i = i + 1;
+        };
+        let unbound = false;
+        libAether::TL::String::View target_t = empty_sv();
+        libAether::TL::String::View ret_t = pre;
+        if sep >= 0 {
+            unbound = true;
+            target_t = trim_sv(libAether::v0::str::slice(pre, 0, usize(sep)));
+            ret_t = trim_sv(libAether::v0::str::slice(pre, usize(sep) + 2, pre.length));
+        };
+        if ret_t.length == 0 {
+            this.l->err_unsup(sp, libAether::v0::str::from_cstr("method type without a return type"));
+            return this.ensure_simple_type(ir::TypeKind::TK_Unit);
+        };
+        u32 rty = this.resolve_type_text(u, ret_t, sp);
+        if this.l->failed { return rty; }
+        u32* pts = libAether::v0::alloc::arena_alloc_type<u32>(*this.l->a, 32);
+        if pts == null { return this.ensure_simple_type(ir::TypeKind::TK_Unit); }
+        let np = 0u32;
+        if inner.length > 0 {
+            let st = 0usize;
+            let pdepth = 0i32;
+            i = 0;
+            while i <= inner.length {
+                let spl = i == inner.length;
+                if !spl {
+                    u8 c = u8(inner.data[i])!;
+                    if c == 40 || c == 91 || c == 60 { pdepth = pdepth + 1; }
+                    else if c == 41 || c == 93 || c == 62 { if pdepth > 0 { pdepth = pdepth - 1; } }
+                    else if c == 44 && pdepth == 0 { spl = true; }
+                };
+                if spl {
+                    libAether::TL::String::View part = trim_sv(libAether::v0::str::slice(inner, st, i));
+                    if part.length > 0 && !view_eq_cstr(part, "...") {
+                        if np >= 31 { return this.ensure_simple_type(ir::TypeKind::TK_Unit); }
+                        u32 pt = this.resolve_type_text(u, part, sp);
+                        if this.l->failed { return pt; }
+                        pts[np] = pt; np = np + 1;
+                    };
+                    st = i + 1;
+                };
+                i = i + 1;
+            };
+        };
+        if !unbound {
+            return this.make_bound_method_type(rty, pts, np);
+        };
+        u32 tty = this.resolve_type_text(u, target_t, sp);
+        if this.l->failed { return tty; }
+        u32 recv = this.type_ref_of(tty, true);
+        u32* all = libAether::v0::alloc::arena_alloc_type<u32>(*this.l->a, 32);
+        if all == null { return this.ensure_simple_type(ir::TypeKind::TK_Unit); }
+        all[0] = recv;
+        u32 q = 0;
+        while q < np { all[q + 1] = pts[q]; q = q + 1; };
+        let off = this.l->m->refs_len;
+        u32 k = 0;
+        while k < np + 1 { (*this.l->m).refs_push(*this.l->a, all[k]); k = k + 1; };
+        u32 fi = 0;
+        while fi < this.l->m->types_len {
+            ir::IrType ft = this.l->m->types[usize(fi)];
+            if ft.kind == ir::TypeKind::TK_FnPtr && ft.result == rty && !ft.variadic && ft.refs.count == np + 1 {
+                bool same = true;
+                u32 w = 0;
+                while w < np + 1 {
+                    if this.l->m->refs[usize(ft.refs.off + w)] != all[w] { same = false; break; };
+                    w = w + 1;
+                };
+                if same { return fi; };
+            };
+            fi = fi + 1;
+        };
+        return (*this.l->m).add_type(*this.l->a, ir::type_fnptr(ir::list_make(off, np + 1), rty, false, true));
+    };
+
+    u32 type_ref_of(u32 data, bool mut) {
+        using this;
+        ir::Module& m = *this.l->m;
+        if data < m.types_len && m.types[usize(data)].kind == ir::TypeKind::TK_Ref { return data; };
+        u32 i = 0;
+        while i < m.types_len {
+            ir::IrType t = m.types[usize(i)];
+            if t.kind == ir::TypeKind::TK_Ref && t.data == data && t.ref_mut == mut { return i; };
+            i = i + 1;
+        };
+        return m.add_type(*this.l->a, ir::type_ref(data, mut, true));
+    };
+
+    bool is_int_ty(u32 ty) {
+        using this;
+        if ir::is_none(ty) || ty >= this.l->m->types_len { return false; };
+        ir::TypeKind k = this.l->m->types[usize(ty)].kind;
+        if k == ir::TypeKind::TK_I8 || k == ir::TypeKind::TK_I16 || k == ir::TypeKind::TK_I32 || k == ir::TypeKind::TK_I64 { return true; };
+        if k == ir::TypeKind::TK_U8 || k == ir::TypeKind::TK_U16 || k == ir::TypeKind::TK_U32 || k == ir::TypeKind::TK_U64 { return true; };
+        if k == ir::TypeKind::TK_C8 || k == ir::TypeKind::TK_C16 || k == ir::TypeKind::TK_C32 { return true; };
+        return false;
+    };
+
+    bool is_float_ty(u32 ty) {
+        using this;
+        if ir::is_none(ty) || ty >= this.l->m->types_len { return false; };
+        ir::TypeKind k = this.l->m->types[usize(ty)].kind;
+        return k == ir::TypeKind::TK_F32 || k == ir::TypeKind::TK_F64;
+    };
+
+    bool is_bool_ty(u32 ty) {
+        using this;
+        if ir::is_none(ty) || ty >= this.l->m->types_len { return false; };
+        return this.l->m->types[usize(ty)].kind == ir::TypeKind::TK_Bool;
+    };
+
+    bool is_unit_ty(u32 ty) {
+        using this;
+        if ir::is_none(ty) || ty >= this.l->m->types_len { return false; };
+        return this.l->m->types[usize(ty)].kind == ir::TypeKind::TK_Unit;
+    };
+
+    bool is_ref_ty(u32 ty) {
+        using this;
+        if ir::is_none(ty) || ty >= this.l->m->types_len { return false; };
+        return this.l->m->types[usize(ty)].kind == ir::TypeKind::TK_Ref;
+    };
+
+    bool is_ptr_ty(u32 ty) {
+        using this;
+        if ir::is_none(ty) || ty >= this.l->m->types_len { return false; };
+        return this.l->m->types[usize(ty)].kind == ir::TypeKind::TK_Ptr;
+    };
+
+    bool is_struct_ty(u32 ty) {
+        using this;
+        if ir::is_none(ty) || ty >= this.l->m->types_len { return false; };
+        return this.l->m->types[usize(ty)].kind == ir::TypeKind::TK_Struct;
+    };
+
+    bool find_named_by_name(libAether::TL::String::View name, u32& out_idx) {
+        using this;
+        libAether::TL::String::View full = trim_sv(name);
+        libAether::TL::String::View nm = last_segment(full);
+        let qualified = false;
+        let qi = 0usize;
+        while qi + 1 < full.length {
+            if u8(full.data[qi])! == 58 && u8(full.data[qi + 1])! == 58 { qualified = true; break; };
+            qi = qi + 1;
+        };
+        u32 i = 0;
+        if qualified {
+            while i < this.l->structs_len {
+                if view_eq(this.l->structs[usize(i)].name, full) || view_eq(this.l->structs[usize(i)].qname, full) {
+                    out_idx = i;
+                    return true;
+                };
+                i = i + 1;
+            };
+            // Accept a qualified name that matches a module suffix of the qname.
+            i = 0;
+            while i < this.l->structs_len {
+                libAether::TL::String::View qn = this.l->structs[usize(i)].qname;
+                let suffix_ok = full.length <= qn.length;
+                if suffix_ok {
+                    let qoff = qn.length - full.length;
+                    if qoff > 0 && u8(qn.data[qoff - 1])! != 58 { suffix_ok = false; };
+                    let qi2 = 0usize;
+                    while qi2 < full.length && suffix_ok {
+                        if u8(qn.data[qoff + qi2])! != u8(full.data[qi2])! { suffix_ok = false; };
+                        qi2 = qi2 + 1;
+                    };
+                };
+                if suffix_ok { out_idx = i; return true; };
+                i = i + 1;
+            };
+            return false;
+        };
+        if this.l->cur_scope_prefix.length > 0 {
+            libAether::TL::String::View want = join2(*this.l->a, this.l->cur_scope_prefix, full, empty_sv());
+            i = 0;
+            while i < this.l->structs_len {
+                if view_eq(this.l->structs[usize(i)].qname, want) { out_idx = i; return true; };
+                i = i + 1;
+            };
+        };
+        if this.l->alt_scope_prefix.length > 0 {
+            libAether::TL::String::View want2 = join2(*this.l->a, this.l->alt_scope_prefix, full, empty_sv());
+            i = 0;
+            while i < this.l->structs_len {
+                if view_eq(this.l->structs[usize(i)].qname, want2) { out_idx = i; return true; };
+                i = i + 1;
+            };
+        };
+        i = 0;
+        while i < this.l->structs_len {
+            if view_eq(this.l->structs[usize(i)].name, full) || view_eq(this.l->structs[usize(i)].qname, full) {
+                out_idx = i;
+                return true;
+            };
+            i = i + 1;
+        };
+        i = 0;
+        while i < this.l->structs_len {
+            if view_eq(this.l->structs[usize(i)].name, nm) || view_eq(this.l->structs[usize(i)].qname, nm) {
+                out_idx = i;
+                return true;
+            };
+            i = i + 1;
+        };
+        return false;
+    };
+
+    bool find_struct_by_name(libAether::TL::String::View name, u32& out_idx) {
+        using this;
+        u32 si = 0;
+        if !this.find_named_by_name(name, si) { return false; }
+        if this.l->structs[usize(si)].is_enum { return false; }
+        out_idx = si;
+        return true;
+    };
+
+    bool find_enum_by_name(libAether::TL::String::View name, bool need_struct, u32& out_idx) {
+        using this;
+        u32 si = 0;
+        if !this.find_named_by_name(name, si) { return false; }
+        if !this.l->structs[usize(si)].is_enum { return false; }
+        if need_struct && !this.l->structs[usize(si)].is_enum_struct { return false; }
+        out_idx = si;
+        return true;
+    };
+
+    u32 enum_variant_ordinal(u32 enum_idx, u32 global_vi) {
+        using this;
+        let ord = 0u32;
+        u32 i = 0;
+        while i < global_vi && i < this.l->variants_len {
+            if this.l->variants[usize(i)].owner == enum_idx { ord = ord + 1; }
+            i = i + 1;
+        };
+        return ord;
+    };
+
+    i32 find_variant_index(u32 enum_idx, libAether::TL::String::View name) {
+        using this;
+        libAether::TL::String::View nm = last_segment(trim_sv(name));
+        u32 i = 0;
+        while i < this.l->variants_len {
+            if this.l->variants[usize(i)].owner == enum_idx && view_eq(this.l->variants[usize(i)].name, nm) { return i32(i); }
+            i = i + 1;
+        };
+        return -1;
+    };
+
+    bool is_comptime_fn_name(libAether::TL::String::View name) {
+        using this;
+        libAether::TL::String::View needle = last_segment(trim_sv(name));
+        if needle.length == 0 { return false; }
+        usize ui = 0;
+        while ui < this.l->all_units_len {
+            ast::AstUnit* u = &this.l->all_units[ui];
+            usize ni = 1;
+            while ni < u->len {
+                if u->nodes[ni].kind == ast::NodeKind::Function && u->nodes[ni].flags.is_comptime && view_eq_cstr(trim_sv(u->nodes[ni].text2), "void") {
+                    if view_eq(last_segment(trim_sv(u->nodes[ni].text)), needle) { return true; }
+                };
+                ni = ni + 1;
+            };
+            ui = ui + 1;
+        };
+        return false;
+    };
+
+    i32 find_global(libAether::TL::String::View name) {
+        using this;
+        libAether::TL::String::View nm = last_segment(trim_sv(name));
+        u32 i = 0;
+        while i < this.l->globals_len {
+            if view_eq(this.l->globals[usize(i)].name, nm) { return i32(i); }
+            i = i + 1;
+        };
+        return -1;
+    };
+
+    bool is_slice_ty(u32 t) {
+        using this;
+        return !ir::is_none(t) && t < this.l->m->types_len && this.l->m->types[usize(t)].kind == ir::TypeKind::TK_Array && this.l->m->types[usize(t)].length == 0;
+    };
+
+    u32 type_array_of(u32 data, u32 length) {
+        using this;
+        ir::Module& m = *this.l->m;
+        if length == 0 { this.type_ptr_of(data); };
+        u32 i = 0;
+        while i < m.types_len {
+            ir::IrType t = m.types[usize(i)];
+            if t.kind == ir::TypeKind::TK_Array && t.data == data && t.length == length { return i; }
+            i = i + 1;
+        };
+        return m.add_type(*this.l->a, ir::type_array(data, length, true));
+    };
+
+    u32 type_tuple_of(u32 off, u32 count) {
+        using this;
+        ir::Module& m = *this.l->m;
+        u32 i = 0;
+        while i < m.types_len {
+            ir::IrType t = m.types[usize(i)];
+            if t.kind == ir::TypeKind::TK_Tuple && t.refs.count == count {
+                bool same = true;
+                u32 k = 0;
+                while k < count {
+                    if m.refs[usize(t.refs.off + k)] != m.refs[usize(off + k)] { same = false; break; };
+                    k = k + 1;
+                };
+                if same { return i; }
+            };
+            i = i + 1;
+        };
+        return m.add_type(*this.l->a, ir::type_tuple(ir::list_make(off, count), true));
+    };
+
+    u32 resolve_tuple_text(ast::AstUnit* u, libAether::TL::String::View inner, source::Span sp) {
+        using this;
+        let start = 0usize;
+        let depth = 0u32;
+        let off = this.l->m->refs_len;
+        let count = 0u32;
+        let have = false;
+        let i = 0usize;
+        while i <= inner.length {
+            let split = i == inner.length;
+            if !split {
+                u8 c = u8(inner.data[i])!;
+                if c == 40 || c == 91 || c == 60 { depth = depth + 1; }
+                else if c == 41 || c == 93 || c == 62 { if depth > 0 { depth = depth - 1; } }
+                else if c == 44 && depth == 0 { split = true; }
+            };
+            if split {
+                libAether::TL::String::View part = trim_sv(libAether::v0::str::slice(inner, start, i));
+                if part.length > 0 || have {
+                    u32 pt = this.resolve_type_text(u, part, sp);
+                    if this.l->failed { return this.ensure_simple_type(ir::TypeKind::TK_Unit); };
+                    (*this.l->m).refs_push(*this.l->a, pt);
+                    count = count + 1;
+                    have = true;
+                };
+                start = i + 1;
+            };
+            i = i + 1;
+        };
+        if count == 0 { return this.ensure_simple_type(ir::TypeKind::TK_Unit); }
+        if count == 1 { return this.l->m->refs[usize(off)]; }
+        return this.type_tuple_of(off, count);
+    };
+
+    u32 substitute_type_text(ast::AstUnit* u, libAether::TL::String::View raw, libAether::TL::String::View* pn, u32* pt, u32 np, source::Span sp, bool& ok) {
+        using this;
+        ok = false;
+        libAether::TL::String::View t = strip_type_mods(trim_sv(raw));
+        u32 i = 0;
+        while i < np {
+            if view_eq(t, pn[i]) { ok = true; return pt[i]; }
+            i = i + 1;
+        };
+        if t.length > 1 && u8(t.data[t.length - 1])! == 42 {
+            bool iok = false;
+            u32 it = this.substitute_type_text(u, libAether::v0::str::slice(t, 0, t.length - 1), pn, pt, np, sp, iok);
+            if iok { ok = true; return this.type_ptr_of(it); }
+        };
+        if t.length > 1 && u8(t.data[t.length - 1])! == 38 {
+            bool iok = false;
+            u32 it = this.substitute_type_text(u, libAether::v0::str::slice(t, 0, t.length - 1), pn, pt, np, sp, iok);
+            if iok { ok = true; return this.type_ref_of(it, false); }
+        };
+        return ir::none();
+    };
+
+    void add_concrete_struct_child(ast::AstUnit* u, u32 node_id, u32 owner_plus, u32 variant_idx) {
+        using this;
+        ast::AstNode* n = u->get(node_id);
+        if n == null { return; }
+        if n->kind == ast::NodeKind::Function {
+            let payload = u32(n->payload);
+            if payload == 1 || payload == 6 { return; }
+            if payload > 3 && payload != 4 && payload != 5 && payload != 7 && payload != 8 {
+                this.l->err_unsup(n->span, libAether::v0::str::from_cstr("function section (required/provided/defined)"));
+                return;
+            };
+            FuncEnt fe;
+            fe.from_generic = true;
+            fe.scope_prefix = empty_sv();
+            fe.alt_scope_prefix = empty_sv();
+            fe.unit = u;
+            fe.node = node_id;
+            fe.name = n->text;
+            fe.qname = n->text;
+            fe.owner = owner_plus;
+            fe.ir_fn = ir::none();
+            fe.result_ty = ir::none();
+            fe.is_method = true;
+            fe.is_dtor = payload == 5;
+            fe.is_ctor = payload == 4 || payload == 7 || payload == 8;
+            fe.is_extern = false;
+            fe.has_body = false;
+            fe.body_node = 0;
+            fe.is_template = false;
+            fe.body_lowered = false;
+            fe.sp_names = null;
+            fe.sp_types = null;
+            fe.sp_count = 0;
+            fe.variant_idx = variant_idx;
+            if fe.is_dtor {
+                fe.name = join2(*this.l->a, libAether::v0::str::from_cstr("~"), n->text, empty_sv());
+            } else if fe.is_ctor {
+                libAether::TL::String::View cn0 = n->text;
+                if view_eq_cstr(cn0, "Self") && owner_plus > 0 && owner_plus <= u32(this.l->structs_len) { cn0 = this.l->structs[usize(owner_plus - 1)].name; };
+                fe.name = join2(*this.l->a, libAether::v0::str::from_cstr("ctor"), cn0, empty_sv());
+            };
+            if owner_plus > 0 && owner_plus <= u32(this.l->structs_len) {
+                fe.qname = join2(*this.l->a, this.l->structs[usize(owner_plus - 1)].name, fe.name, libAether::v0::str::from_cstr("::"));
+            };
+            u32 tc = n->first_child;
+            while tc != 0 {
+                ast::AstNode* tn = u->get(tc);
+                if tn == null { break; }
+                if tn->kind == ast::NodeKind::TypeParam { fe.is_template = true; }
+                tc = tn->next_sibling;
+            };
+            u32 fi = this.l->funcs_len;
+            this.l->push_func(fe);
+            if this.l->shells_created && !fe.is_template {
+                this.l->create_function_ir(fi);
+            };
+            return;
+        };
+        if n->kind == ast::NodeKind::Field && owner_plus > 0 {
+            FieldEnt fe;
+            fe.unit = u;
+            fe.owner = owner_plus - 1;
+            fe.variant = variant_idx;
+            fe.name = n->text;
+            fe.type_text = n->text2;
+            fe.span = n->span;
+            fe.ir_ty = ir::none();
+            fe.subst_ty = ir::none();
+            this.l->push_field(fe);
+            return;
+        };
+    };
+
+    bool instantiate_generic_enum(ast::AstUnit* u, libAether::TL::String::View t, source::Span sp, u32& out_ty) {
+        using this;
+        libAether::TL::String::View s = trim_sv(t);
+        let lt = -1i32;
+        let gt = -1i32;
+        usize i = 0;
+        while i < s.length {
+            if u8(s.data[i])! == 60 && lt < 0 { lt = i32(i); }
+            if u8(s.data[i])! == 62 { gt = i32(i); }
+            i = i + 1;
+        };
+        if lt <= 0 || gt <= lt { return false; };
+        libAether::TL::String::View base = trim_sv(libAether::v0::str::slice(s, 0, usize(lt)));
+        libAether::TL::String::View base_leaf = last_segment(base);
+        u32 gen = 0;
+        let found = false;
+        u32 si0 = 0;
+        let base_qual = false;
+        u32 bq = 0;
+        while bq + 1 < base.length {
+            if u8(base.data[bq])! == 58 && u8(base.data[bq + 1])! == 58 { base_qual = true; break; };
+            bq = bq + 1;
+        };
+        while si0 < this.l->structs_len {
+            StructEnt se = this.l->structs[si0];
+            let gmatch = false;
+            if se.qname.length > 0 && view_eq(se.qname, base) { gmatch = true; }
+            else if !base_qual && (view_eq(se.name, base) || view_eq(last_segment(se.name), base_leaf)) { gmatch = true; };
+            if se.is_generic && gmatch { gen = si0; found = true; break; }
+            si0 = si0 + 1;
+        };
+        if !found { return false; };
+        StructEnt gse = this.l->structs[gen];
+        if gse.unit == null { return false; };
+        libAether::TL::String::View at0 = libAether::v0::str::slice(s, usize(lt) + 1, usize(gt));
+        libAether::TL::String::View* args = libAether::v0::alloc::arena_alloc_type<libAether::TL::String::View>(*this.l->a, 16);
+        if args == null { return false; };
+        let na = 0u32;
+        let ast = 0usize;
+        let depth = 0i32;
+        i = 0;
+        while i <= at0.length {
+            let spl = i == at0.length;
+            if !spl {
+                u8 c = u8(at0.data[i])!;
+                if c == 60 || c == 40 || c == 91 || c == 123 { depth = depth + 1; }
+                else if c == 62 || c == 41 || c == 93 || c == 125 { if depth > 0 { depth = depth - 1; } }
+                else if c == 44 && depth == 0 { spl = true; };
+            };
+            if spl {
+                libAether::TL::String::View part = trim_sv(libAether::v0::str::slice(at0, ast, i));
+                if part.length > 0 && na < 16 { args[na] = part; na = na + 1; };
+                ast = i + 1;
+            };
+            i = i + 1;
+        };
+        // Canonicalize type-name arguments to their fully qualified struct/enum names.
+        u32 cai = 0;
+        while cai < na {
+            libAether::TL::String::View ar = trim_sv(args[usize(cai)]);
+            if ar.length > 0 {
+                u32 asi = 0;
+                if this.find_named_by_name(ar, asi) && !this.l->structs[usize(asi)].is_generic && this.l->structs[usize(asi)].qname.length > 0 {
+                    args[usize(cai)] = this.l->structs[usize(asi)].qname;
+                };
+            };
+            cai = cai + 1;
+        };
+        text::TextBuf cnb;
+        cnb.init();
+        if gse.qname.length > 0 { cnb.view_add(*this.l->a, gse.qname); } else { cnb.view_add(*this.l->a, base); };
+        cnb.putc(*this.l->a, '<');
+        u32 caj = 0;
+        while caj < na { if caj > 0 { cnb.putc(*this.l->a, ','); }; cnb.view_add(*this.l->a, args[usize(caj)]); caj = caj + 1; };
+        cnb.putc(*this.l->a, '>');
+        libAether::TL::String::View canon = cnb.view();
+        u32 csi = 0;
+        while csi < this.l->structs_len {
+            if !this.l->structs[usize(csi)].is_generic && view_eq(this.l->structs[usize(csi)].qname, canon) {
+                out_ty = this.l->structs[usize(csi)].ir_ty;
+                return true;
+            };
+            csi = csi + 1;
+        };
+        libAether::TL::String::View* pnames = libAether::v0::alloc::arena_alloc_type<libAether::TL::String::View>(*this.l->a, 16);
+        libAether::TL::String::View* pcons = libAether::v0::alloc::arena_alloc_type<libAether::TL::String::View>(*this.l->a, 16);
+        bool* pisvals = libAether::v0::alloc::arena_alloc_type<bool>(*this.l->a, 16);
+        bool* pisvars = libAether::v0::alloc::arena_alloc_type<bool>(*this.l->a, 16);
+        process::MonoSubst* subs = libAether::v0::alloc::arena_alloc_type<process::MonoSubst>(*this.l->a, 17);
+        if pnames == null || pcons == null || pisvals == null || pisvars == null || subs == null { return false; };
+        u32 np = u32(process::mono_parse_params_bound(gse.unit, gse.generic_text, pnames, pcons, pisvals, pisvars, usize(16)));
+        let nsubs = 0usize;
+        let ai = 0u32;
+        let ti = 0u32;
+        while ti < np {
+            if pisvars[usize(ti)] {
+                if ai < na {
+                    text::TextBuf jb;
+                    jb.init();
+                    let aj = ai;
+                    while aj < na {
+                        if aj > ai { jb.putc(*this.l->a, ','); };
+                        jb.view_add(*this.l->a, args[usize(aj)]);
+                        aj = aj + 1;
+                    };
+                    subs[nsubs] = process::MonoSubst { .from = pnames[usize(ti)], .to = jb.view(), .is_value = false, .is_array = true };
+                    nsubs = nsubs + 1;
+                    ai = na;
+                };
+            } else if ai < na {
+                subs[nsubs] = process::MonoSubst { .from = pnames[usize(ti)], .to = args[usize(ai)], .is_value = pisvals[usize(ti)], .is_array = false };
+                nsubs = nsubs + 1;
+                ai = ai + 1;
+            };
+            ti = ti + 1;
+        };
+        if ai != na {
+            this.l->err_unsup(sp, join2(*this.l->a, libAether::v0::str::from_cstr("generic type `"), s, libAether::v0::str::from_cstr("`")));
+            return false;
+        };
+        u32 clone = process::mono_clone_node(*gse.unit, *this.l->a, gse.node, subs, nsubs);
+        if clone == 0 {
+            this.l->err_unsup(sp, join2(*this.l->a, libAether::v0::str::from_cstr("generic type `"), s, libAether::v0::str::from_cstr("`")));
+            return false;
+        };
+        StructEnt se = gse;
+        se.unit = gse.unit;
+        se.node = clone;
+        se.name = canon;
+        se.qname = canon;
+        u32 gtname = (*this.l->m).str_intern(*this.l->a, canon);
+        if gse.is_enum {
+            se.ir_ty = (*this.l->m).add_type(*this.l->a, ir::type_enum(gtname, ir::list_zero(), true));
+        } else {
+            let gty = ir::type_struct(gtname, ir::list_zero(), true, ir::none());
+            gty.is_packed = se.is_packed;
+            se.ir_ty = (*this.l->m).add_type(*this.l->a, gty);
+        };
+        se.is_generic = false;
+        se.built = false;
+        se.is_packed = gse.is_packed;
+        ast::AstNode* gsn = gse.unit->get(clone);
+        if gsn != null && gsn->flags.is_packed { se.is_packed = true; };
+        se.generic_text = empty_sv();
+        se.next_tag = 0;
+        se.scope_prefix = gse.scope_prefix;
+        se.alt_scope_prefix = this.l->cur_scope_prefix;
+        u32 si = this.l->structs_len;
+        this.l->push_struct(se);
+        ast::AstNode* sn = gse.unit->get(clone);
+        u32 ch = 0;
+        if sn != null { ch = sn->first_child; };
+        while ch != 0 {
+            ast::AstNode* cn = gse.unit->get(ch);
+            if cn == null { break; }
+            u32 nx = cn->next_sibling;
+            if cn->kind == ast::NodeKind::Variant && gse.is_enum {
+                VariantEnt ve;
+                ve.unit = gse.unit;
+                ve.node = ch;
+                ve.owner = si;
+                ve.name = cn->text;
+                let pay = u64(cn->payload);
+                if pay > 0u64 { ve.tag = i64(pay - 1u64); }
+                else { ve.tag = this.l->structs[usize(si)].next_tag; };
+                this.l->structs[usize(si)].next_tag = ve.tag + 1;
+                ve.payload_ty = ir::none();
+                u32 vi = this.l->variants_len;
+                this.l->push_variant(ve);
+                u32 vf = cn->first_child;
+                while vf != 0 {
+                    ast::AstNode* fn = gse.unit->get(vf);
+                    if fn == null { break; }
+                    u32 fnx = fn->next_sibling;
+                    if fn->kind == ast::NodeKind::Field || fn->kind == ast::NodeKind::Function {
+                        this.add_concrete_struct_child(gse.unit, vf, si + 1, vi + 1);
+                        if this.l->failed { return false; }
+                    };
+                    vf = fnx;
+                };
+            } else if cn->kind == ast::NodeKind::Field {
+                this.add_concrete_struct_child(gse.unit, ch, si + 1, 0);
+                if this.l->failed { return false; }
+            } else if cn->kind == ast::NodeKind::Function {
+                this.add_concrete_struct_child(gse.unit, ch, si + 1, 0);
+                if this.l->failed { return false; }
+            };
+            ch = nx;
+        };
+        // Clone extension methods attached to the generic template struct.
+        let efn = this.l->funcs_len;
+        let efi = 0u32;
+        while efi < efn {
+            FuncEnt xfe = this.l->funcs[usize(efi)];
+            if xfe.owner == gen + 1 && !func_belongs_to_template(xfe.unit, xfe.node, gse.node) {
+                ast::AstNode* xfn = xfe.unit->get(xfe.node);
+                if xfn != null {
+                    process::MonoSubst* esubs = libAether::v0::alloc::arena_alloc_type<process::MonoSubst>(*this.l->a, 17);
+                    if esubs == null { return false; };
+                    let ne = 0usize;
+                    let sj = 0usize;
+                    while sj < nsubs {
+                        let shadow = false;
+                        u32 tc = xfn->first_child;
+                        while tc != 0 {
+                            ast::AstNode* tn = xfe.unit->get(tc);
+                            if tn == null { break; }
+                            if tn->kind == ast::NodeKind::TypeParam && view_eq(tn->text, subs[sj].from) { shadow = true; break; };
+                            tc = tn->next_sibling;
+                        };
+                        if !shadow {
+                            esubs[ne] = subs[sj];
+                            ne = ne + 1;
+                        };
+                        sj = sj + 1;
+                    };
+                    u32 xclone = process::mono_clone_node(*xfe.unit, *this.l->a, xfe.node, esubs, ne);
+                    if xclone == 0 {
+                        this.l->err_unsup(sp, join2(*this.l->a, libAether::v0::str::from_cstr("generic type `"), s, libAether::v0::str::from_cstr("`")));
+                        return false;
+                    };
+                    FuncEnt nf = xfe;
+                    nf.from_generic = true;
+                    nf.node = xclone;
+                    nf.owner = si + 1;
+                    nf.is_method = true;
+                    nf.sp_names = null;
+                    nf.sp_types = null;
+                    nf.sp_count = 0;
+                    nf.qname = join2(*this.l->a, se.name, nf.name, libAether::v0::str::from_cstr("::"));
+                    nf.ir_fn = ir::none();
+                    nf.result_ty = ir::none();
+                    u32 nfi = this.l->funcs_len;
+                    this.l->push_func(nf);
+                    if this.l->shells_created && !nf.is_template {
+                        this.l->create_function_ir(nfi);
+                        if this.l->failed { return false; }
+                    };
+                };
+            };
+            efi = efi + 1;
+        };
+        out_ty = se.ir_ty;
+        this.l->collect.build_struct_fields();
+        if this.l->failed { return false; }
+        return true;
+    };
+
+    u32 ensure_builtin_str_type() {
+        using this;
+        u32 si = 0;
+        if this.find_named_by_name(libAether::v0::str::from_cstr("str"), si) {
+            if this.l->structs[usize(si)].built { return this.l->structs[usize(si)].ir_ty; }
+        };
+        StructEnt se;
+        se.unit = null;
+        se.node = 0;
+        se.name = libAether::v0::str::from_cstr("str");
+        se.qname = se.name;
+        se.ir_ty = (*this.l->m).add_type(*this.l->a, ir::type_struct((*this.l->m).str_intern(*this.l->a, se.name), ir::list_zero(), true, ir::none()));
+        se.is_safe = false;
+        se.scope_prefix = empty_sv();
+        se.alt_scope_prefix = empty_sv();
+        se.is_enum = false;
+        se.is_enum_struct = false;
+        se.is_generic = false;
+        se.built = true;
+        se.generic_text = empty_sv();
+        se.next_tag = 0;
+        u32 sidx = this.l->structs_len;
+        this.l->push_struct(se);
+        u32 pty = this.type_ptr_of(this.ensure_simple_type(ir::TypeKind::TK_C8));
+        u32 lty = this.ensure_simple_type(ir::TypeKind::TK_U64);
+        u32 foff = this.l->m->fields_len;
+        (*this.l->m).add_field(*this.l->a, ir::field_make((*this.l->m).str_intern(*this.l->a, libAether::v0::str::from_cstr("data")), pty));
+        (*this.l->m).add_field(*this.l->a, ir::field_make((*this.l->m).str_intern(*this.l->a, libAether::v0::str::from_cstr("length")), lty));
+        u32 sty = this.l->structs[usize(sidx)].ir_ty;
+        ir::IrType st = this.l->m->types[usize(sty)];
+        st.fields = ir::list_make(foff, 2);
+        this.l->m->types[usize(sty)] = st;
+        return sty;
+    };
+
+    bool is_closure_abi_ty(u32 ty) {
+        using this;
+        if ir::is_none(ty) || ty >= this.l->m->types_len { return false; }
+        ir::IrType t = this.l->m->types[usize(ty)];
+        if t.kind != ir::TypeKind::TK_Struct { return false; }
+        return text::sv_starts_with_cstr((*this.l->m).str_view(t.name), "__closure_abi_");
+    };
+
+    u32 resolve_closure_brace_type(ast::AstUnit* u, libAether::TL::String::View txt, source::Span sp) {
+        using this;
+        libAether::TL::String::View t = trim_sv(txt);
+        if t.length < 3 || u8(t.data[t.length - 1])! != 125 {
+            this.l->err_unsup(sp, libAether::v0::str::from_cstr("malformed closure type"));
+            return this.ensure_simple_type(ir::TypeKind::TK_Unit);
+        };
+        let open = -1i32;
+        usize i = t.length;
+        while i > 0 {
+            i = i - 1;
+            if u8(t.data[i])! == 123 { open = i32(i); break; }
+        };
+        if open <= 0 {
+            this.l->err_unsup(sp, libAether::v0::str::from_cstr("malformed closure type"));
+            return this.ensure_simple_type(ir::TypeKind::TK_Unit);
+        };
+        libAether::TL::String::View pre = trim_sv(libAether::v0::str::slice(t, 0, usize(open)));
+        libAether::TL::String::View inner = trim_sv(libAether::v0::str::slice(t, usize(open) + 1, t.length - 1));
+        if pre.length == 0 {
+            this.l->err_unsup(sp, libAether::v0::str::from_cstr("closure type without a return type"));
+            return this.ensure_simple_type(ir::TypeKind::TK_Unit);
+        };
+        u32 rty = this.resolve_type_text(u, pre, sp);
+        if this.l->failed { return rty; }
+        u32* atys = libAether::v0::alloc::arena_alloc_type<u32>(*this.l->a, 32);
+        if atys == null { return this.ensure_simple_type(ir::TypeKind::TK_Unit); }
+        let nargs = 0u32;
+        if inner.length > 0 {
+            usize st = 0;
+            let depth = 0i32;
+            i = 0;
+            while i <= inner.length {
+                let spl = i == inner.length;
+                if !spl {
+                    u8 c = u8(inner.data[i])!;
+                    if c == 60 || c == 40 || c == 91 || c == 123 { depth = depth + 1; }
+                    else if c == 62 || c == 41 || c == 93 || c == 125 { if depth > 0 { depth = depth - 1; } }
+                    else if c == 44 && depth == 0 { spl = true; }
+                };
+                if spl {
+                    libAether::TL::String::View part = trim_sv(libAether::v0::str::slice(inner, st, i));
+                    if part.length > 0 {
+                        if nargs >= 32 { return this.ensure_simple_type(ir::TypeKind::TK_Unit); }
+                        u32 pt = this.resolve_type_text(u, part, sp);
+                        if this.l->failed { return pt; }
+                        atys[usize(nargs)] = pt;
+                        nargs = nargs + 1;
+                    };
+                    st = i + 1;
+                };
+                i = i + 1;
+            };
+        };
+        u32 voidp = this.type_ptr_of(this.ensure_simple_type(ir::TypeKind::TK_Unit));
+        // Reuse an existing generic closure ABI type with the same signature.
+        u32 ti = 0;
+        while ti < this.l->m->types_len {
+            ir::IrType tt = this.l->m->types[usize(ti)];
+            if tt.kind == ir::TypeKind::TK_Struct && text::sv_starts_with_cstr((*this.l->m).str_view(tt.name), "__closure_abi_") && tt.fields.count == 2 {
+                u32 f0 = this.l->m->fields[usize(tt.fields.off)].type;
+                u32 f1 = this.l->m->fields[usize(tt.fields.off + 1)].type;
+                if f1 == voidp && f0 < this.l->m->types_len && this.l->m->types[usize(f0)].kind == ir::TypeKind::TK_FnPtr {
+                    ir::IrType ft = this.l->m->types[usize(f0)];
+                    if ft.result == rty && ft.refs.count == nargs + 1 {
+                        let same = true;
+                        if this.l->m->refs[usize(ft.refs.off)] != voidp { same = false; };
+                        if same {
+                            u32 q = 0;
+                            while q < nargs {
+                                if this.l->m->refs[usize(ft.refs.off + 1 + q)] != atys[usize(q)] { same = false; break; }
+                                q = q + 1;
+                            };
+                        };
+                        if same { return ti; }
+                    };
+                };
+            };
+            ti = ti + 1;
+        };
+        u32 roff = this.l->m->refs_len;
+        (*this.l->m).refs_push(*this.l->a, voidp);
+        u32 q = 0;
+        while q < nargs { (*this.l->m).refs_push(*this.l->a, atys[usize(q)]); q = q + 1; };
+        u32 fnty = this.type_fnptr_of(roff, nargs + 1, rty, false);
+        u32 foff = this.l->m->fields_len;
+        (*this.l->m).add_field(*this.l->a, ir::field_make((*this.l->m).str_intern(*this.l->a, libAether::v0::str::from_cstr("__fn")), fnty));
+        (*this.l->m).add_field(*this.l->a, ir::field_make((*this.l->m).str_intern(*this.l->a, libAether::v0::str::from_cstr("__env")), voidp));
+        libAether::TL::String::View nm = make_name_u(*this.l->a, "__closure_abi_", u32(this.l->m->types_len));
+        u32 ty = (*this.l->m).add_type(*this.l->a, ir::type_struct((*this.l->m).str_intern(*this.l->a, nm), ir::list_make(foff, 2), true, ir::none()));
+        return ty;
+    };
+
+    u32 resolve_type_text(ast::AstUnit* u, libAether::TL::String::View txt, source::Span sp) {
+        using this;
+        libAether::TL::String::View t = strip_type_mods(trim_sv(txt));
+        if t.length == 0 {
+            this.l->err_unsup(sp, libAether::v0::str::from_cstr("missing type text"));
+            return 0u32;
+        };
+        if this.l->subst_count > 0 {
+            u32 spi = 0;
+            while spi < this.l->subst_count {
+                if view_eq(t, this.l->subst_names[usize(spi)]) { return this.l->subst_types[usize(spi)]; }
+                spi = spi + 1;
+            };
+        };
+        if this.is_closure_type_text(t) { return this.resolve_closure_brace_type(u, t, sp); };
+        if text::sv_starts_with_cstr(t, "fn_result<") && u8(t.data[t.length - 1])! == 62 {
+            libAether::TL::String::View inner0 = trim_sv(libAether::v0::str::slice(t, 10, t.length - 1));
+            u32 ft0 = this.resolve_type_text(u, inner0, sp);
+            if this.l->failed { return ft0; }
+            if ft0 < this.l->m->types_len && this.l->m->types[usize(ft0)].kind == ir::TypeKind::TK_FnPtr { return this.l->m->types[usize(ft0)].result; }
+            this.l->err_unsup(sp, libAether::v0::str::from_cstr("malformed fn_result type"));
+            return this.ensure_simple_type(ir::TypeKind::TK_Unit);
+        };
+        if u8(t.data[t.length - 1])! == 42 {
+            libAether::TL::String::View inner = trim_sv(libAether::v0::str::slice(t, 0, t.length - 1));
+            u32 it = this.resolve_type_text(u, inner, sp);
+            if ir::is_none(it) || this.l->failed { return it; };
+            return this.type_ptr_of(it);
+        };
+        if u8(t.data[t.length - 1])! == 38 {
+            libAether::TL::String::View inner = trim_sv(libAether::v0::str::slice(t, 0, t.length - 1));
+            u32 it = this.resolve_type_text(u, inner, sp);
+            if ir::is_none(it) || this.l->failed { return it; };
+            return this.type_ref_of(it, false);
+        };
+        if u8(t.data[t.length - 1])! == 93 {
+            let lb = -1i32;
+            let i = t.length - 1;
+            while i > 0 {
+                i = i - 1;
+                if u8(t.data[i])! == 91 { lb = i32(i); break; }
+            };
+            if lb < 0 {
+                this.l->err_unsup(sp, join2(*this.l->a, libAether::v0::str::from_cstr("type `"), t, libAether::v0::str::from_cstr("`")));
+                return this.ensure_simple_type(ir::TypeKind::TK_Unit);
+            };
+            libAether::TL::String::View base = trim_sv(libAether::v0::str::slice(t, 0, usize(lb)));
+            libAether::TL::String::View dim = trim_sv(libAether::v0::str::slice(t, usize(lb) + 1, t.length - 1));
+            u32 length = 0;
+            if dim.length > 0 {
+                usize di = 0;
+                while di < dim.length {
+                    u8 dc = u8(dim.data[di])!;
+                    if dc < 48 || dc > 57 {
+                        this.l->err_unsup(sp, libAether::v0::str::from_cstr("array type dimension"));
+                        return this.ensure_simple_type(ir::TypeKind::TK_Unit);
+                    };
+                    length = length * 10u32 + u32(dc - 48);
+                    di = di + 1;
+                };
+            };
+            u32 et = this.resolve_type_text(u, base, sp);
+            if this.l->failed { return et; };
+            return this.type_array_of(et, length);
+        };
+        if t.length >= 2 && u8(t.data[0])! == 40 && u8(t.data[t.length - 1])! == 41 {
+            return this.resolve_tuple_text(u, trim_sv(libAether::v0::str::slice(t, 1, t.length - 1)), sp);
+        };
+        if is_method_type_text(t) {
+            return this.resolve_method_type_text(u, t, sp);
+        };
+        if t.length >= 3 && u8(t.data[t.length - 1])! == 41 {
+            let fok = false;
+            u32 fty = this.resolve_fnptr_text(u, t, sp, fok);
+            if fok { return fty; }
+            if this.l->failed { return fty; }
+        };
+        if type_has_generic(t) {
+            u32 gsi = 0;
+            if this.find_named_by_name(t, gsi) && !this.l->structs[usize(gsi)].is_generic {
+                return this.l->structs[usize(gsi)].ir_ty;
+            };
+            u32 gty = ir::none();
+            if this.instantiate_generic_enum(u, t, sp, gty) { return gty; }
+            this.l->err_unsup(sp, join2(*this.l->a, libAether::v0::str::from_cstr("generic type `"), t, libAether::v0::str::from_cstr("`")));
+            return this.ensure_simple_type(ir::TypeKind::TK_Unit);
+        };
+        if view_eq_cstr(t, "bool") { return this.ensure_simple_type(ir::TypeKind::TK_Bool); };
+        if view_eq_cstr(t, "c8") { return this.ensure_simple_type(ir::TypeKind::TK_C8); };
+        if view_eq_cstr(t, "c16") { return this.ensure_simple_type(ir::TypeKind::TK_C16); };
+        if view_eq_cstr(t, "c32") { return this.ensure_simple_type(ir::TypeKind::TK_C32); };
+        if view_eq_cstr(t, "i8") { return this.ensure_simple_type(ir::TypeKind::TK_I8); };
+        if view_eq_cstr(t, "i16") { return this.ensure_simple_type(ir::TypeKind::TK_I16); };
+        if view_eq_cstr(t, "i32") || view_eq_cstr(t, "int") { return this.ensure_simple_type(ir::TypeKind::TK_I32); };
+        if view_eq_cstr(t, "i64") || view_eq_cstr(t, "isize") { return this.ensure_simple_type(ir::TypeKind::TK_I64); };
+        if view_eq_cstr(t, "u8") { return this.ensure_simple_type(ir::TypeKind::TK_U8); };
+        if view_eq_cstr(t, "u16") { return this.ensure_simple_type(ir::TypeKind::TK_U16); };
+        if view_eq_cstr(t, "u32") { return this.ensure_simple_type(ir::TypeKind::TK_U32); };
+        if view_eq_cstr(t, "u64") || view_eq_cstr(t, "usize") { return this.ensure_simple_type(ir::TypeKind::TK_U64); };
+        if view_eq_cstr(t, "f32") { return this.ensure_simple_type(ir::TypeKind::TK_F32); };
+        if view_eq_cstr(t, "f64") { return this.ensure_simple_type(ir::TypeKind::TK_F64); };
+        if view_eq_cstr(t, "unit") || view_eq_cstr(t, "void") { return this.ensure_simple_type(ir::TypeKind::TK_Unit); };
+        if view_eq_cstr(t, "never") { return this.ensure_simple_type(ir::TypeKind::TK_Never); };
+        if view_eq_cstr(t, "str") { return this.ensure_builtin_str_type(); };
+        u32 ti = 0;
+        while ti < this.l->type_names_len {
+            if view_eq(this.l->type_names[ti].name, t) {
+                if !ir::is_none(this.l->type_names[ti].ty) { return this.l->type_names[ti].ty; }
+                let aty = this.resolve_type_text(this.l->type_names[ti].unit, this.l->type_names[ti].text, this.l->type_names[ti].span);
+                if !this.l->failed { this.l->type_names[ti].ty = aty; }
+                return aty;
+            };
+            ti = ti + 1;
+        };
+        u32 si = 0;
+        if this.find_named_by_name(t, si) {
+            return this.l->structs[usize(si)].ir_ty;
+        };
+        libAether::TL::String::View msg = join2(*this.l->a, libAether::v0::str::from_cstr("type `"), t, libAether::v0::str::from_cstr("`"));
+        this.l->err_unsup(sp, msg);
+        return this.ensure_simple_type(ir::TypeKind::TK_Unit);
+    };
+
+    bool is_closure_type_text(libAether::TL::String::View txt) {
+        using this;
+        libAether::TL::String::View t = trim_sv(txt);
+        if t.length < 3 || u8(t.data[t.length - 1])! != 125 { return false; };
+        let open = -1i32;
+        usize i = t.length;
+        while i > 0 {
+            i = i - 1;
+            if u8(t.data[i])! == 123 { open = i32(i); break; };
+        };
+        if open <= 0 { return false; };
+        libAether::TL::String::View inner = trim_sv(libAether::v0::str::slice(t, usize(open) + 1, t.length - 1));
+        if inner.length == 0 { return false; };
+        libAether::TL::String::View pre = trim_sv(libAether::v0::str::slice(t, 0, usize(open)));
+        return pre.length > 0;
+    };
+
+    bool is_known_type_name(libAether::TL::String::View txt) {
+        using this;
+        libAether::TL::String::View t = strip_type_mods(trim_sv(txt));
+        if t.length == 0 { return false; }
+        if view_eq_cstr(t, "bool") || view_eq_cstr(t, "c8") || view_eq_cstr(t, "c16") || view_eq_cstr(t, "c32") { return true; };
+        if view_eq_cstr(t, "i8") || view_eq_cstr(t, "i16") || view_eq_cstr(t, "i32") || view_eq_cstr(t, "i64") || view_eq_cstr(t, "int") { return true; };
+        if view_eq_cstr(t, "u8") || view_eq_cstr(t, "u16") || view_eq_cstr(t, "u32") || view_eq_cstr(t, "u64") { return true; };
+        if view_eq_cstr(t, "usize") || view_eq_cstr(t, "isize") { return true; };
+        if view_eq_cstr(t, "f32") || view_eq_cstr(t, "f64") { return true; };
+        if view_eq_cstr(t, "unit") || view_eq_cstr(t, "void") || view_eq_cstr(t, "never") { return true; };
+        if u8(t.data[t.length - 1])! == 42 || u8(t.data[t.length - 1])! == 38 || u8(t.data[t.length - 1])! == 93 || u8(t.data[t.length - 1])! == 41 { return true; };
+        u32 ti = 0;
+        while ti < this.l->type_names_len { if view_eq(this.l->type_names[ti].name, t) { return true; }; ti = ti + 1; };
+        u32 si = 0;
+        return this.find_named_by_name(t, si);
+    };
+
+    i32 find_local(libAether::TL::String::View name) {
+        using this;
+        usize i = this.l->locals_len;
+        while i > 0 {
+            i = i - 1;
+            if view_eq(this.l->locals[usize(i)].name, name) { return i32(i); };
+        };
+        return -1;
+    };
+
+    void add_local_name(libAether::TL::String::View name, u32 ty, bool mut, source::Span sp) {
+        using this;
+        u32 s = (*this.l->m).str_intern(*this.l->a, name);
+        u32 sid = this.l->span_id(sp);
+        u32 idx = (*this.l->m).fn_add_local(*this.l->a, this.l->cur_fn, ir::local_make(ty, s, mut, false, sid));
+        LocalEnt e;
+        e.name = name;
+        e.local = idx;
+        e.ty = ty;
+        e.mut = mut;
+        e.safe = false;
+        e.moved = false;
+        this.l->push_local(e);
+    };
+
+    bool safe_expr(u32 id, u32 depth) {
+        using this;
+        if id == 0 || depth > 24 { return false; }
+        ast::AstUnit* u = this.l->unit;
+        if u == null { return false; }
+        ast::AstNode* n = u->get(id);
+        if n == null { return false; }
+        if n->kind == ast::NodeKind::Ident {
+            i32 li = this.find_local(n->text);
+            if li >= 0 { return this.l->locals[usize(li)].safe; }
+            i32 gi = this.find_global(n->text);
+            if gi >= 0 { return text_is_safe_type(this.l->globals[usize(gi)].type_text); }
+            u32 fi = 0;
+            while fi < this.l->funcs_len {
+                if this.l->funcs[usize(fi)].ir_fn == this.l->cur_fn && this.l->funcs[usize(fi)].owner > 0 {
+                    u32 si = this.l->funcs[usize(fi)].owner - 1;
+                    u32 k = 0;
+                    while k < this.l->fields_len {
+                        if this.l->fields[usize(k)].owner == si && view_eq(this.l->fields[usize(k)].name, n->text) {
+                            return text_is_safe_type(this.l->fields[usize(k)].type_text);
+                        };
+                        k = k + 1;
+                    };
+                };
+                fi = fi + 1;
+            };
+            return false;
+        };
+        if n->kind == ast::NodeKind::Member {
+            if this.safe_expr(n->first_child, depth + 1) { return true; }
+            u32 bt = this.l->exprs.peek_type(n->first_child, ir::none());
+            if this.is_ref_ty(bt) || this.is_ptr_ty(bt) { bt = this.l->m->types[usize(bt)].data; };
+            if this.is_struct_ty(bt) {
+                u32 si = 0;
+                while si < this.l->structs_len { if this.l->structs[usize(si)].ir_ty == bt { break; }; si = si + 1; };
+                u32 k = 0;
+                while k < this.l->fields_len {
+                    if this.l->fields[usize(k)].owner == si && view_eq(this.l->fields[usize(k)].name, n->text) {
+                        return text_is_safe_type(this.l->fields[usize(k)].type_text);
+                    };
+                    k = k + 1;
+                };
+            };
+            return false;
+        };
+        if n->kind == ast::NodeKind::Cast {
+            ast::AstNode* tn = u->get(n->first_child);
+            if tn != null { return text_is_safe_type(tn->text); }
+            return false;
+        };
+        if n->kind == ast::NodeKind::Unary {
+            libAether::TL::String::View op = trim_sv(n->text);
+            if view_eq_cstr(op, "!") || view_eq_cstr(op, "&") || view_eq_cstr(op, "*") { return false; }
+            return this.safe_expr(n->first_child, depth + 1);
+        };
+        if n->kind == ast::NodeKind::Binary {
+            libAether::TL::String::View op = trim_sv(n->text);
+            if view_eq_cstr(op, "?:") {
+                ast::AstNode* cn = u->get(n->first_child);
+                if cn == null { return false; }
+                u32 then_id = cn->next_sibling;
+                ast::AstNode* tn = u->get(then_id);
+                u32 else_id = 0;
+                if tn != null { else_id = tn->next_sibling; }
+                return this.safe_expr(n->first_child, depth + 1) || this.safe_expr(then_id, depth + 1) || this.safe_expr(else_id, depth + 1);
+            };
+            if view_eq_cstr(op, "==") || view_eq_cstr(op, "!=") || view_eq_cstr(op, "<") || view_eq_cstr(op, "<=") || view_eq_cstr(op, ">") || view_eq_cstr(op, ">=") || view_eq_cstr(op, "&&") || view_eq_cstr(op, "||") { return false; }
+            ast::AstNode* l = u->get(n->first_child);
+            u32 r = 0;
+            if l != null { r = l->next_sibling; }
+            return this.safe_expr(n->first_child, depth + 1) || this.safe_expr(r, depth + 1);
+        };
+        if n->kind == ast::NodeKind::Call {
+            ast::AstNode* callee = u->get(n->first_child);
+            if callee == null { return false; }
+            if callee->kind == ast::NodeKind::Ident || callee->kind == ast::NodeKind::Path {
+                u32 fi = this.l->exprs.find_func(callee->text);
+                if !ir::is_none(fi) {
+                    ast::AstNode* fn = u->get(this.l->funcs[usize(fi)].node);
+                    if fn != null { return text_is_safe_type(fn->text2); }
+                };
+                return false;
+            };
+            if callee->kind == ast::NodeKind::Member {
+                if view_eq_cstr(callee->text, "wrapping_add") || view_eq_cstr(callee->text, "wrapping_sub") || view_eq_cstr(callee->text, "saturating_add") || view_eq_cstr(callee->text, "saturating_sub") {
+                    return this.safe_expr(callee->first_child, depth + 1);
+                };
+                u32 bt = this.l->exprs.peek_type(callee->first_child, ir::none());
+                if this.is_ref_ty(bt) || this.is_ptr_ty(bt) { bt = this.l->m->types[usize(bt)].data; }
+                if this.is_struct_ty(bt) {
+                    u32 si = 0;
+                    while si < this.l->structs_len { if this.l->structs[usize(si)].ir_ty == bt { break; }; si = si + 1; };
+                    u32 m = this.l->exprs.find_method(si, callee->text);
+                    if !ir::is_none(m) {
+                        ast::AstNode* fn = u->get(this.l->funcs[usize(m)].node);
+                        if fn != null { return text_is_safe_type(fn->text2); }
+                    };
+                };
+            };
+            return false;
+        };
+        return false;
+    };
+
+    bool place_append_proj(ir::IrPlace& p, ir::IrProjection pr) {
+        using this;
+        u32 idx = (*this.l->m).add_projection(*this.l->a, pr);
+        if ir::is_none(idx) { return false; };
+        if p.projs.count == 0 { p.projs.off = idx; p.projs.count = 1; return true; };
+        if p.projs.off + p.projs.count == idx {
+            p.projs.count = p.projs.count + 1;
+            return true;
+        };
+        // Lowering an index expression can append its own projections between the
+        // base projections and this one. Places need a contiguous slice, so copy
+        // the existing projections plus this one to a fresh contiguous range.
+        u32 old_off = p.projs.off;
+        u32 old_count = p.projs.count;
+        u32 first = ir::none();
+        u32 i = 0;
+        while i < old_count {
+            ir::IrProjection oldp = this.l->m->projections[usize(old_off + i)];
+            u32 nidx = (*this.l->m).add_projection(*this.l->a, oldp);
+            if ir::is_none(nidx) { return false; };
+            if i == 0 { first = nidx; };
+            i = i + 1;
+        };
+        ir::IrProjection copy_last = pr;
+        u32 lidx = (*this.l->m).add_projection(*this.l->a, copy_last);
+        if ir::is_none(lidx) { return false; };
+        p.projs.off = first;
+        p.projs.count = old_count + 1;
+        return true;
+    };
+
+    u32 place_type_of(ir::IrPlace p) {
+        using this;
+        u32 t = ir::none();
+        if p.base_kind == ir::PlaceBase::PB_Local {
+            ir::IrFunction f = this.l->m->functions[usize(this.l->cur_fn)];
+            if p.base < f.locals.count {
+                u32 at = f.locals.off + p.base;
+                if at < this.l->m->locals_len { t = this.l->m->locals[usize(at)].type; };
+            };
+        } else if p.base_kind == ir::PlaceBase::PB_Global {
+            if p.base < this.l->m->globals_len { t = this.l->m->globals[usize(p.base)].type; }
+        };
+        u32 i = 0;
+        while i < p.projs.count && !ir::is_none(t) {
+            if p.projs.off + i >= this.l->m->projections_len { return ir::none(); };
+            ir::IrProjection pr = this.l->m->projections[usize(p.projs.off + i)];
+            if pr.kind == ir::ProjKind::PJ_Deref {
+                if !this.is_ptr_ty(t) && !this.is_ref_ty(t) { return ir::none(); }
+                t = this.l->m->types[usize(t)].data;
+            } else if pr.kind == ir::ProjKind::PJ_Field {
+                if this.is_ref_ty(t) || this.is_ptr_ty(t) {
+                    t = this.l->m->types[usize(t)].data;
+                };
+                if this.is_struct_ty(t) {
+                    ir::IrType st = this.l->m->types[usize(t)];
+                    if pr.index >= st.fields.count { return ir::none(); };
+                    u32 at = st.fields.off + pr.index;
+                    if at >= this.l->m->fields_len { return ir::none(); };
+                    t = this.l->m->fields[usize(at)].type;
+                } else if t < this.l->m->types_len && this.l->m->types[usize(t)].kind == ir::TypeKind::TK_Tuple {
+                    ir::IrType tt = this.l->m->types[usize(t)];
+                    if pr.index >= tt.refs.count { return ir::none(); };
+                    u32 at = tt.refs.off + pr.index;
+                    if at >= this.l->m->refs_len { return ir::none(); };
+                    t = this.l->m->refs[usize(at)];
+                } else if t < this.l->m->types_len && this.l->m->types[usize(t)].kind == ir::TypeKind::TK_Array {
+                    ir::IrType at = this.l->m->types[usize(t)];
+                    if at.length == 0 {
+                        if pr.index == 0 { t = this.type_ptr_of(at.data); }
+                        else if pr.index == 1 { t = this.ensure_simple_type(ir::TypeKind::TK_U64); }
+                        else { return ir::none(); };
+                    } else if pr.index == 0 {
+                        // fixed array backing field: keep array type for indexing
+                    } else { return ir::none(); };
+                } else { return ir::none(); };
+            } else if pr.kind == ir::ProjKind::PJ_IndexLocal {
+                if t < this.l->m->types_len && this.l->m->types[usize(t)].kind == ir::TypeKind::TK_Array {
+                    t = this.l->m->types[usize(t)].data;
+                } else if this.is_ptr_ty(t) || this.is_ref_ty(t) {
+                    t = this.l->m->types[usize(t)].data;
+                } else { return ir::none(); };
+            } else if pr.kind == ir::ProjKind::PJ_AsVariant {
+                if t >= this.l->m->types_len || this.l->m->types[usize(t)].kind != ir::TypeKind::TK_Enum { return ir::none(); }
+                ir::IrType et = this.l->m->types[usize(t)];
+                if pr.index >= et.variants.count { return ir::none(); }
+                u32 at = et.variants.off + pr.index;
+                if at >= this.l->m->variants_len { return ir::none(); }
+                t = this.l->m->variants[usize(at)].payload_type;
+                if ir::is_none(t) { return ir::none(); }
+            } else { return ir::none(); };
+            i = i + 1;
+        };
+        return t;
+    };
+
+    i32 struct_field_index(u32 struct_ty, libAether::TL::String::View name) {
+        using this;
+        ir::IrType st = this.l->m->types[usize(struct_ty)];
+        u32 i = 0;
+        while i < st.fields.count {
+            u32 at = st.fields.off + i;
+            if at < this.l->m->fields_len {
+                u32 ns = this.l->m->fields[usize(at)].name;
+                if !ir::is_none(ns) && ns < this.l->m->strings_len {
+                    if view_eq((*this.l->m).str_view(ns), name) { return i32(i); };
+                };
+            };
+            i = i + 1;
+        };
+        return -1;
+    };
+
+    u32 index_local_for(Val iv, source::Span sp) {
+        using this;
+        if !this.is_int_ty(iv.ty) {
+            this.l->err_unsup(sp, libAether::v0::str::from_cstr("non-integer index"));
+            return ir::none();
+        };
+        ir::IrPlace ip;
+        if extract_place(iv, ip) && ip.base_kind == ir::PlaceBase::PB_Local && ip.projs.count == 0 {
+            return ip.base;
+        };
+        u32 li = this.l->add_temp(iv.ty, sp);
+        ir::IrInst a0 = ir::inst_empty(ir::InstKind::IK_Assign);
+        a0.place = ir::place_local(li);
+        a0.rvalue = ir::rvalue_use(iv.op);
+        this.l->emit_raw(this.l->cur_block, a0, sp);
+        return li;
+    };
+
+    bool var_like_struct_idx(u32 ty, u32& out_si) {
+        using this;
+        if !this.is_struct_ty(ty) { return false; }
+        u32 i = 0;
+        while i < this.l->structs_len {
+            if this.l->structs[usize(i)].ir_ty == ty {
+                libAether::TL::String::View nm = last_segment(this.l->structs[usize(i)].name);
+                if view_eq_cstr(trim_sv(nm), "Var") || view_eq_cstr(trim_sv(nm), "SendableVar") {
+                    out_si = i;
+                    return true;
+                };
+                return false;
+            };
+            i = i + 1;
+        };
+        return false;
+    };
+
+    bool is_var_like_ty(u32 ty) {
+        using this;
+        u32 si = 0;
+        return this.var_like_struct_idx(ty, si);
+    };
+
+    Val call_var_ext(libAether::TL::String::View cname, Val* args, u32 np, u32 ret, source::Span sp) {
+        using this;
+        u32 fi = ir::none();
+        u32 k0 = 0;
+        while k0 < this.l->m->functions_len {
+            ir::IrFunction ef0 = this.l->m->functions[usize(k0)];
+            if ef0.signature.extern_c && view_eq((*this.l->m).str_view(ef0.name), cname) {
+                fi = k0;
+                ret = ef0.signature.result;
+                break;
+            };
+            k0 = k0 + 1;
+        };
+        if ir::is_none(fi) {
+            u32 nmid = (*this.l->m).str_intern(*this.l->a, cname);
+            fi = (*this.l->m).fn_new(*this.l->a, nmid, ret);
+            u32 i0 = 0;
+            while i0 < np {
+                (*this.l->m).fn_add_param(*this.l->a, fi, args[usize(i0)].ty);
+                i0 = i0 + 1;
+            };
+            ir::IrFunction ff = this.l->m->functions[usize(fi)];
+            ff.signature.extern_c = true;
+            this.l->m->functions[usize(fi)] = ff;
+        };
+        u32 aoff = this.l->m->operands_len;
+        u32 i = 0;
+        while i < np {
+            (*this.l->m).add_operand(*this.l->a, args[usize(i)].op);
+            i = i + 1;
+        };
+        ir::IrInst ci = ir::inst_empty(ir::InstKind::IK_Call);
+        ci.callee = fi;
+        ci.args = ir::list_make(aoff, np);
+        let is_unit = false;
+        if ret < this.l->m->types_len {
+            if this.l->m->types[usize(ret)].kind == ir::TypeKind::TK_Unit { is_unit = true; };
+        };
+        if is_unit {
+            ci.place = ir::place_none();
+            u32 succ0 = this.l->new_block(this.l->cur_fn);
+            ci.successor = succ0;
+            this.l->emit_raw(this.l->cur_block, ci, sp);
+            this.l->cur_block = succ0;
+            this.l->cur_term = false;
+            Val uv;
+            uv.ty = ret;
+            uv.op = ir::operand_const((*this.l->m).add_value(*this.l->a, ir::value_int(this.ensure_simple_type(ir::TypeKind::TK_U64), 0)));
+            return uv;
+        };
+        u32 tmp = this.l->add_temp(ret, sp);
+        ci.place = ir::place_local(tmp);
+        u32 succ1 = this.l->new_block(this.l->cur_fn);
+        ci.successor = succ1;
+        this.l->emit_raw(this.l->cur_block, ci, sp);
+        this.l->cur_block = succ1;
+        this.l->cur_term = false;
+        Val rv;
+        rv.op = ir::operand_copy(ir::place_local(tmp));
+        rv.ty = ret;
+        return rv;
+    };
+
+    Val var_cstr_val(libAether::TL::String::View text) {
+        using this;
+        u32 c8 = this.ensure_simple_type(ir::TypeKind::TK_C8);
+        u32 pty = this.type_ptr_of(c8);
+        u32 sid = (*this.l->m).str_intern(*this.l->a, text);
+        u32 vi = (*this.l->m).add_value(*this.l->a, ir::value_string(pty, sid));
+        Val sv;
+        sv.op = ir::operand_const(vi);
+        sv.ty = pty;
+        return sv;
+    };
+
+    u32 var_tcode_of(u32 ty, libAether::TL::String::View& tname) {
+        using this;
+        if ir::is_none(ty) || ty >= this.l->m->types_len { tname = libAether::v0::str::from_cstr(""); return 0; };
+        ir::TypeKind k = this.l->m->types[usize(ty)].kind;
+        if k == ir::TypeKind::TK_U8 { tname = libAether::v0::str::from_cstr("u8"); return 1; };
+        if k == ir::TypeKind::TK_I8 { tname = libAether::v0::str::from_cstr("i8"); return 2; };
+        if k == ir::TypeKind::TK_U16 { tname = libAether::v0::str::from_cstr("u16"); return 3; };
+        if k == ir::TypeKind::TK_I16 { tname = libAether::v0::str::from_cstr("i16"); return 4; };
+        if k == ir::TypeKind::TK_U32 { tname = libAether::v0::str::from_cstr("u32"); return 5; };
+        if k == ir::TypeKind::TK_I32 { tname = libAether::v0::str::from_cstr("i32"); return 6; };
+        if k == ir::TypeKind::TK_C16 { tname = libAether::v0::str::from_cstr("c16"); return 3; };
+        if k == ir::TypeKind::TK_C32 { tname = libAether::v0::str::from_cstr("c32"); return 5; };
+        if k == ir::TypeKind::TK_U64 { tname = libAether::v0::str::from_cstr("u64"); return 7; };
+        if k == ir::TypeKind::TK_I64 { tname = libAether::v0::str::from_cstr("i64"); return 8; };
+        if k == ir::TypeKind::TK_Bool { tname = libAether::v0::str::from_cstr("bool"); return 9; };
+        if k == ir::TypeKind::TK_F32 { tname = libAether::v0::str::from_cstr("f32"); return 10; };
+        if k == ir::TypeKind::TK_F64 { tname = libAether::v0::str::from_cstr("f64"); return 11; };
+        if k == ir::TypeKind::TK_C8 { tname = libAether::v0::str::from_cstr("c8"); return 2; };
+        if k == ir::TypeKind::TK_Ptr {
+            u32 dt = this.l->m->types[usize(ty)].data;
+            if dt < this.l->m->types_len && this.l->m->types[usize(dt)].kind == ir::TypeKind::TK_C8 {
+                tname = libAether::v0::str::from_cstr("c8*");
+            } else {
+                tname = libAether::v0::str::from_cstr("ptr");
+            };
+            return 12;
+        };
+        if k == ir::TypeKind::TK_Struct {
+            u32 si = 0;
+            while si < this.l->structs_len {
+                if this.l->structs[usize(si)].ir_ty == ty { tname = this.l->structs[usize(si)].name; return 0; };
+                si = si + 1;
+            };
+        };
+        if k == ir::TypeKind::TK_Array && this.l->m->types[usize(ty)].length == 0 {
+            tname = libAether::v0::str::from_cstr("slice");
+            return 0;
+        };
+        tname = libAether::v0::str::from_cstr("");
+        return 0;
+    };
+
+    Val var_id_from_val(Val vv, source::Span sp) {
+        using this;
+        ir::IrPlace vp;
+        if !extract_place(vv, vp) {
+            u32 t = this.l->add_temp(vv.ty, sp);
+            ir::IrInst a0 = ir::inst_empty(ir::InstKind::IK_Assign);
+            a0.place = ir::place_local(t);
+            a0.rvalue = ir::rvalue_use(vv.op);
+            this.l->emit_raw(this.l->cur_block, a0, sp);
+            vp = ir::place_local(t);
+        };
+        this.place_append_proj(vp, ir::projection_field(0));
+        Val idv;
+        idv.op = ir::operand_copy(vp);
+        idv.ty = this.ensure_simple_type(ir::TypeKind::TK_U64);
+        return idv;
+    };
+
+    Val var_make_from_id(u32 var_ty, Val idv, source::Span sp) {
+        using this;
+        Val* vals = libAether::v0::alloc::arena_alloc_type<Val>(*this.l->a, 2);
+        if vals == null { return idv; };
+        vals[0] = idv;
+        return this.l->exprs.make_aggregate_temp(var_ty, ir::none(), vals, 1, sp);
+    };
+
+    u64 ir_type_size(u32 ty) {
+        using this;
+        u64 sz = 1; u64 al = 1;
+        this.l->exprs.type_layout_bytes(ty, sz, al, 0);
+        return sz;
+    };
+
+    Val var_box_value(Val src, u32 var_ty, source::Span sp) {
+        using this;
+        u32 u64t = this.ensure_simple_type(ir::TypeKind::TK_U64);
+        Val* args = libAether::v0::alloc::arena_alloc_type<Val>(*this.l->a, 4);
+        if args == null { return src; };
+        libAether::TL::String::View tn = libAether::v0::str::from_cstr("");
+        u32 tc = this.var_tcode_of(src.ty, tn);
+        if this.l->var_box_tname_use && this.l->var_box_tname.length > 0 && tc >= 1 && tc <= 12 { tn = this.l->var_box_tname; };
+        if tc >= 1 && tc <= 8 {
+            let is_u = (tc == 1 || tc == 3 || tc == 5 || tc == 7);
+            libAether::TL::String::View cname = libAether::v0::str::from_cstr("catpp_var_from_int_t");
+            if is_u { cname = libAether::v0::str::from_cstr("catpp_var_from_uint_t"); };
+            Val xv;
+            if is_u { xv = this.l->exprs.lower_cast(u64t, src, sp); }
+            else { xv = this.l->exprs.lower_cast(this.ensure_simple_type(ir::TypeKind::TK_I64), src, sp); };
+            args[0] = xv;
+            args[1] = this.l->const_int_val(this.ensure_simple_type(ir::TypeKind::TK_I32), i64(tc));
+            args[2] = this.var_cstr_val(tn);
+            Val idv = this.call_var_ext(cname, args, 3, u64t, sp);
+            return this.var_make_from_id(var_ty, idv, sp);
+        };
+        if tc == 10 || tc == 11 {
+            Val xv = this.l->exprs.lower_cast(this.ensure_simple_type(ir::TypeKind::TK_F64), src, sp);
+            args[0] = xv;
+            args[1] = this.l->const_int_val(this.ensure_simple_type(ir::TypeKind::TK_I32), i64(tc));
+            args[2] = this.var_cstr_val(tn);
+            Val idv = this.call_var_ext(libAether::v0::str::from_cstr("catpp_var_from_float_t"), args, 3, u64t, sp);
+            return this.var_make_from_id(var_ty, idv, sp);
+        };
+        if tc == 9 {
+            Val xv = this.l->exprs.lower_cast(this.ensure_simple_type(ir::TypeKind::TK_I32), src, sp);
+            args[0] = xv;
+            args[1] = this.var_cstr_val(tn);
+            Val idv = this.call_var_ext(libAether::v0::str::from_cstr("catpp_var_from_bool_t"), args, 2, u64t, sp);
+            return this.var_make_from_id(var_ty, idv, sp);
+        };
+        if tc == 12 {
+            Val xv = src;
+            let is_c8ptr = false;
+            if src.ty < this.l->m->types_len && this.l->m->types[usize(src.ty)].kind == ir::TypeKind::TK_Ptr {
+                u32 dt = this.l->m->types[usize(src.ty)].data;
+                if dt < this.l->m->types_len && this.l->m->types[usize(dt)].kind == ir::TypeKind::TK_C8 { is_c8ptr = true; };
+            };
+            if !is_c8ptr {
+                u32 c8t = this.ensure_simple_type(ir::TypeKind::TK_C8);
+                xv = this.l->exprs.lower_cast(this.type_ptr_of(c8t), src, sp);
+                tn = libAether::v0::str::from_cstr("c8*");
+            };
+            args[0] = xv;
+            args[1] = this.l->const_int_val(this.ensure_simple_type(ir::TypeKind::TK_I32), 12);
+            args[2] = this.var_cstr_val(tn);
+            Val idv = this.call_var_ext(libAether::v0::str::from_cstr("catpp_var_from_cstr_t"), args, 3, u64t, sp);
+            return this.var_make_from_id(var_ty, idv, sp);
+        };
+        if src.ty < this.l->m->types_len && this.l->m->types[usize(src.ty)].kind == ir::TypeKind::TK_Struct {
+            i32 vdf = this.struct_field_index(src.ty, libAether::v0::str::from_cstr("data"));
+            i32 vlf = this.struct_field_index(src.ty, libAether::v0::str::from_cstr("length"));
+            if vdf >= 0 && vlf >= 0 {
+                u32 vt = this.l->add_temp(src.ty, sp);
+                ir::IrInst va0 = ir::inst_empty(ir::InstKind::IK_Assign);
+                va0.place = ir::place_local(vt);
+                va0.rvalue = ir::rvalue_use(src.op);
+                this.l->emit_raw(this.l->cur_block, va0, sp);
+                ir::IrPlace vp0 = ir::place_local(vt);
+                ir::IrPlace vdp = vp0;
+                this.place_append_proj(vdp, ir::projection_field(u32(vdf)));
+                ir::IrPlace vlp = vp0;
+                this.place_append_proj(vlp, ir::projection_field(u32(vlf)));
+                Val pdv;
+                pdv.op = ir::operand_copy(vdp);
+                pdv.ty = this.place_type_of(vdp);
+                Val plv;
+                plv.op = ir::operand_copy(vlp);
+                plv.ty = this.place_type_of(vlp);
+                u32 c8p = this.type_ptr_of(this.ensure_simple_type(ir::TypeKind::TK_C8));
+                if pdv.ty != c8p { pdv = this.l->exprs.lower_cast(c8p, pdv, sp); };
+                if plv.ty != u64t { plv = this.l->exprs.lower_cast(u64t, plv, sp); };
+                args[0] = pdv;
+                args[1] = plv;
+                args[2] = this.var_cstr_val(libAether::v0::str::from_cstr("String::View"));
+                Val vid = this.call_var_ext(libAether::v0::str::from_cstr("catpp_var_from_view_t"), args, 3, u64t, sp);
+                return this.var_make_from_id(var_ty, vid, sp);
+            };
+        };
+        u32 tmp = this.l->add_temp(src.ty, sp);
+        ir::IrInst a0 = ir::inst_empty(ir::InstKind::IK_Assign);
+        a0.place = ir::place_local(tmp);
+        a0.rvalue = ir::rvalue_use(src.op);
+        this.l->emit_raw(this.l->cur_block, a0, sp);
+        ir::IrPlace tp = ir::place_local(tmp);
+        ir::IrRvalue rr = ir::rvalue_empty(ir::RvalueKind::RK_Ref);
+        rr.a = ir::operand_copy(tp);
+        rr.ref_mode = ir::RefMode::RM_Shared;
+        Val refv = this.l->make_temp_assign(this.type_ref_of(src.ty, false), rr, sp);
+        u32 unitp = this.type_ptr_of(this.ensure_simple_type(ir::TypeKind::TK_Unit));
+        Val pv = this.l->exprs.lower_cast(unitp, refv, sp);
+        libAether::TL::String::View dtn = libAether::v0::str::from_cstr("value");
+        if src.ty < this.l->m->types_len && (this.l->m->types[usize(src.ty)].kind == ir::TypeKind::TK_Struct || (this.l->m->types[usize(src.ty)].kind == ir::TypeKind::TK_Array && this.l->m->types[usize(src.ty)].length == 0)) {
+            u32 si = 0;
+            this.var_tcode_of(src.ty, dtn);
+        };
+        args[0] = pv;
+        args[1] = this.l->const_int_val(u64t, i64(this.ir_type_size(src.ty)));
+        args[2] = this.var_cstr_val(dtn);
+        args[3] = this.var_cstr_val(dtn);
+        Val idv = this.call_var_ext(libAether::v0::str::from_cstr("catpp_var_from_obj"), args, 4, u64t, sp);
+        return this.var_make_from_id(var_ty, idv, sp);
+    };
+
+    Val var_unbox_value(Val vv, u32 target, source::Span sp) {
+        using this;
+        u32 u64t = this.ensure_simple_type(ir::TypeKind::TK_U64);
+        Val idv = this.var_id_from_val(vv, sp);
+        Val* args = libAether::v0::alloc::arena_alloc_type<Val>(*this.l->a, 4);
+        if args == null { return vv; };
+        libAether::TL::String::View tn = libAether::v0::str::from_cstr("");
+        u32 tc = this.var_tcode_of(target, tn);
+        if tc >= 1 && tc <= 9 {
+            args[0] = idv;
+            args[1] = this.l->const_int_val(this.ensure_simple_type(ir::TypeKind::TK_I32), i64(tc));
+            Val iv = this.call_var_ext(libAether::v0::str::from_cstr("catpp_var_unwrap_i64"), args, 2, this.ensure_simple_type(ir::TypeKind::TK_I64), sp);
+            return this.l->exprs.lower_cast(target, iv, sp);
+        };
+        if tc == 10 || tc == 11 {
+            args[0] = idv;
+            args[1] = this.l->const_int_val(this.ensure_simple_type(ir::TypeKind::TK_I32), i64(tc));
+            Val fv = this.call_var_ext(libAether::v0::str::from_cstr("catpp_var_unwrap_f64"), args, 2, this.ensure_simple_type(ir::TypeKind::TK_F64), sp);
+            return this.l->exprs.lower_cast(target, fv, sp);
+        };
+        if tc == 12 {
+            args[0] = idv;
+            Val pv = this.call_var_ext(libAether::v0::str::from_cstr("catpp_var_unwrap_str"), args, 1, this.type_ptr_of(this.ensure_simple_type(ir::TypeKind::TK_C8)), sp);
+            if target != pv.ty { return this.l->exprs.lower_cast(target, pv, sp); };
+            return pv;
+        };
+        let target_obj = target < this.l->m->types_len && (this.l->m->types[usize(target)].kind == ir::TypeKind::TK_Struct || (this.l->m->types[usize(target)].kind == ir::TypeKind::TK_Array && this.l->m->types[usize(target)].length == 0));
+        if target_obj {
+            i32 dfld = -1;
+            i32 lfld = -1;
+            if this.l->m->types[usize(target)].kind == ir::TypeKind::TK_Struct {
+                dfld = this.struct_field_index(target, libAether::v0::str::from_cstr("data"));
+                lfld = this.struct_field_index(target, libAether::v0::str::from_cstr("length"));
+            };
+            if dfld >= 0 && lfld >= 0 {
+                args[0] = idv;
+                Val pd = this.call_var_ext(libAether::v0::str::from_cstr("catpp_var_str_data"), args, 1, this.type_ptr_of(this.ensure_simple_type(ir::TypeKind::TK_C8)), sp);
+                Val pl = this.call_var_ext(libAether::v0::str::from_cstr("catpp_var_str_len"), args, 1, u64t, sp);
+                ir::IrType tt = this.l->m->types[usize(target)];
+                Val* vals = libAether::v0::alloc::arena_alloc_type<Val>(*this.l->a, usize(tt.fields.count) + 1);
+                if vals == null { return vv; };
+                u32 i = 0;
+                while i < tt.fields.count {
+                    u32 ft = this.l->m->fields[usize(tt.fields.off + i)].type;
+                    vals[usize(i)] = this.l->exprs.zero_const(ft, sp);
+                    i = i + 1;
+                };
+                u32 dtf = this.l->m->fields[usize(tt.fields.off + u32(dfld))].type;
+                u32 ltf = this.l->m->fields[usize(tt.fields.off + u32(lfld))].type;
+                vals[usize(dfld)] = pd;
+                if pd.ty != dtf { vals[usize(dfld)] = this.l->exprs.lower_cast(dtf, pd, sp); };
+                vals[usize(lfld)] = pl;
+                if pl.ty != ltf { vals[usize(lfld)] = this.l->exprs.lower_cast(ltf, pl, sp); };
+                return this.l->exprs.make_aggregate_temp(target, ir::none(), vals, tt.fields.count, sp);
+            };
+            args[0] = idv;
+            args[1] = this.l->const_int_val(u64t, i64(this.ir_type_size(target)));
+            args[2] = this.var_cstr_val(tn);
+            Val opv = this.call_var_ext(libAether::v0::str::from_cstr("catpp_var_unwrap_obj"), args, 3, this.type_ptr_of(this.ensure_simple_type(ir::TypeKind::TK_Unit)), sp);
+            Val tp = this.l->exprs.lower_cast(this.type_ptr_of(target), opv, sp);
+            ir::IrPlace pp;
+            if !extract_place(tp, pp) {
+                u32 t = this.l->add_temp(tp.ty, sp);
+                ir::IrInst ta = ir::inst_empty(ir::InstKind::IK_Assign);
+                ta.place = ir::place_local(t);
+                ta.rvalue = ir::rvalue_use(tp.op);
+                this.l->emit_raw(this.l->cur_block, ta, sp);
+                pp = ir::place_local(t);
+            };
+            this.place_append_proj(pp, ir::projection_deref());
+            Val ov;
+            ov.op = ir::operand_copy(pp);
+            ov.ty = target;
+            return ov;
+        };
+        return this.l->exprs.lower_cast(target, idv, sp);
+    };
+
+    u32 var_type_for_table_path(libAether::TL::String::View text) {
+        using this;
+        libAether::TL::String::View pre = empty_sv();
+        libAether::TL::String::View last = empty_sv();
+        if !split_last_path(text, pre, last) { return ir::none(); };
+        libAether::TL::String::View p1 = last_segment(pre);
+        u32 si = 0;
+        if !this.find_struct_by_name(p1, si) { return ir::none(); };
+        return this.l->structs[usize(si)].ir_ty;
+    };
+
+    Val lower_var_table(u32 var_ty, source::Span sp) {
+        using this;
+        u32 u64t = this.ensure_simple_type(ir::TypeKind::TK_U64);
+        Val* noargs = null;
+        Val idv = this.call_var_ext(libAether::v0::str::from_cstr("catpp_var_new_table"), noargs, 0, u64t, sp);
+        return this.var_make_from_id(var_ty, idv, sp);
+    };
+
+    Val lower_var_get_key(Val varv, u32 var_ty, Val keyv, source::Span sp) {
+        using this;
+        u32 u64t = this.ensure_simple_type(ir::TypeKind::TK_U64);
+        Val* args = libAether::v0::alloc::arena_alloc_type<Val>(*this.l->a, 3);
+        if args == null { return varv; };
+        args[0] = this.var_id_from_val(varv, sp);
+        args[1] = keyv;
+        Val idv = this.call_var_ext(libAether::v0::str::from_cstr("catpp_var_get"), args, 2, u64t, sp);
+        return this.var_make_from_id(var_ty, idv, sp);
+    };
+
+    void var_set_key(Val varv, Val keyv, Val child, source::Span sp) {
+        using this;
+        Val* args = libAether::v0::alloc::arena_alloc_type<Val>(*this.l->a, 4);
+        if args == null { return; };
+        args[0] = this.var_id_from_val(varv, sp);
+        args[1] = keyv;
+        args[2] = this.var_id_from_val(child, sp);
+        this.call_var_ext(libAether::v0::str::from_cstr("catpp_var_set"), args, 3, this.ensure_simple_type(ir::TypeKind::TK_Unit), sp);
+    };
+
+    u32 find_result_ty_for(ast::AstUnit* u, libAether::TL::String::View targ, source::Span sp) {
+        using this;
+        libAether::TL::String::View txt = join2(*this.l->a, libAether::v0::str::from_cstr("libAether::TL::Result<"), libAether::v0::str::from_cstr(", libAether::TL::VarError>"), targ);
+        return this.resolve_type_text(u, txt, sp);
+    };
+
+    u32 result_enum_si(u32 rty) {
+        using this;
+        u32 i = 0;
+        while i < this.l->structs_len {
+            if this.l->structs[usize(i)].ir_ty == rty { return i; };
+            i = i + 1;
+        };
+        return ir::none();
+    };
+
+    Val make_enum_empty_variant(u32 enum_ty, u32 si, libAether::TL::String::View vname, source::Span sp) {
+        using this;
+        i32 vi = this.find_variant_index(si, vname);
+        if vi < 0 { return this.l->exprs.zero_const(enum_ty, sp); };
+        u32 vord = this.enum_variant_ordinal(si, u32(vi));
+        return this.l->exprs.make_aggregate_temp(enum_ty, vord, null, 0, sp);
+    };
+
+    Val make_result_success(u32 rty, u32 rsi, Val val, source::Span sp) {
+        using this;
+        i32 vi = this.find_variant_index(rsi, libAether::v0::str::from_cstr("Value"));
+        if vi < 0 { vi = this.find_variant_index(rsi, libAether::v0::str::from_cstr("Success")); }
+        if vi < 0 { vi = this.find_variant_index(rsi, libAether::v0::str::from_cstr("Ok")); }
+        if vi < 0 { return val; };
+        u32 payload = this.l->variants[usize(vi)].payload_ty;
+        u32 vord = this.enum_variant_ordinal(rsi, u32(vi));
+        if ir::is_none(payload) { return this.l->exprs.make_aggregate_temp(rty, vord, null, 0, sp); };
+        ir::IrType pst = this.l->m->types[usize(payload)];
+        Val* pvals = libAether::v0::alloc::arena_alloc_type<Val>(*this.l->a, usize(pst.fields.count) + 1);
+        if pvals == null { return val; };
+        u32 i = 1;
+        while i < pst.fields.count {
+            u32 ft = this.l->m->fields[usize(pst.fields.off + i)].type;
+            pvals[usize(i)] = this.l->exprs.zero_const(ft, sp);
+            i = i + 1;
+        };
+        if pst.fields.count > 0 {
+            u32 ft0 = this.l->m->fields[usize(pst.fields.off)].type;
+            if val.ty != ft0 { val = this.l->exprs.implicit_convert(val, ft0, sp); };
+            pvals[0] = val;
+        };
+        Val pv = this.l->exprs.make_aggregate_temp(payload, ir::none(), pvals, pst.fields.count, sp);
+        Val* outer = libAether::v0::alloc::arena_alloc_type<Val>(*this.l->a, 2);
+        if outer == null { return pv; };
+        outer[0] = pv;
+        return this.l->exprs.make_aggregate_temp(rty, vord, outer, 1, sp);
+    };
+
+    Val make_result_error_varerror(u32 rty, u32 rsi, libAether::TL::String::View which, source::Span sp) {
+        using this;
+        u32 esi = 0;
+        if !this.find_enum_by_name(libAether::v0::str::from_cstr("VarError"), false, esi) { return this.l->const_int_val(this.ensure_simple_type(ir::TypeKind::TK_I32), 0); };
+        Val ev = this.make_enum_empty_variant(this.l->structs[usize(esi)].ir_ty, esi, which, sp);
+        i32 vi = this.find_variant_index(rsi, libAether::v0::str::from_cstr("Error"));
+        if vi < 0 { return ev; };
+        u32 payload = this.l->variants[usize(vi)].payload_ty;
+        u32 vord = this.enum_variant_ordinal(rsi, u32(vi));
+        if ir::is_none(payload) { return this.l->exprs.make_aggregate_temp(rty, vord, null, 0, sp); };
+        ir::IrType pst = this.l->m->types[usize(payload)];
+        Val* pvals = libAether::v0::alloc::arena_alloc_type<Val>(*this.l->a, usize(pst.fields.count) + 1);
+        if pvals == null { return ev; };
+        u32 i = 1;
+        while i < pst.fields.count {
+            u32 ft = this.l->m->fields[usize(pst.fields.off + i)].type;
+            pvals[usize(i)] = this.l->exprs.zero_const(ft, sp);
+            i = i + 1;
+        };
+        if pst.fields.count > 0 {
+            u32 ft0 = this.l->m->fields[usize(pst.fields.off)].type;
+            if ev.ty != ft0 { ev = this.l->exprs.implicit_convert(ev, ft0, sp); };
+            pvals[0] = ev;
+        };
+        Val pv = this.l->exprs.make_aggregate_temp(payload, ir::none(), pvals, pst.fields.count, sp);
+        Val* outer = libAether::v0::alloc::arena_alloc_type<Val>(*this.l->a, 2);
+        if outer == null { return pv; };
+        outer[0] = pv;
+        return this.l->exprs.make_aggregate_temp(rty, vord, outer, 1, sp);
+    };
+
+    void result_assign_and_goto(u32 tmp, Val rv, u32 endb, source::Span sp) {
+        using this;
+        ir::IrInst a0 = ir::inst_empty(ir::InstKind::IK_Assign);
+        a0.place = ir::place_local(tmp);
+        a0.rvalue = ir::rvalue_use(rv.op);
+        this.l->emit_raw(this.l->cur_block, a0, sp);
+        this.l->emit_goto(endb, sp);
+    };
+
+    bool var_tname_from_ast(ast::AstUnit* u, u32 id, libAether::TL::String::View& out) {
+        using this;
+        ast::AstNode* n = u->get(id);
+        if n == null { return false; };
+        if n->kind == ast::NodeKind::Call {
+            ast::AstNode* cal = u->get(n->first_child);
+            if cal != null && (cal->kind == ast::NodeKind::Ident || cal->kind == ast::NodeKind::Path) {
+                if this.is_known_type_name(cal->text) {
+                    libAether::TL::String::View t = trim_sv(cal->text);
+                    if !view_eq_cstr(t, "usize") && !view_eq_cstr(t, "isize") { return false; };
+                    out = t;
+                    return true;
+                };
+            };
+            return false;
+        };
+        if n->kind == ast::NodeKind::Cast {
+            ast::AstNode* tn = u->get(n->first_child);
+            if tn != null && tn->text.length > 0 {
+                out = trim_sv(tn->text);
+                return true;
+            };
+        };
+        return false;
+    };
+
+    Val lower_var_as(ast::AstUnit* u, ast::AstNode* callee, Val varv, source::Span sp) {
+        using this;
+        libAether::TL::String::View targ = empty_sv();
+        u32 tc = callee->next_sibling;
+        while tc != 0 {
+            ast::AstNode* tan = u->get(tc);
+            if tan == null { break; };
+            if tan->kind == ast::NodeKind::TypeArg && tan->text.length > 0 { targ = trim_sv(tan->text); break; };
+            tc = tan->next_sibling;
+        };
+        if targ.length == 0 {
+            this.l->err_unsup(sp, libAether::v0::str::from_cstr("as<T>() needs a type argument"));
+            return varv;
+        };
+        u32 target_ty = this.resolve_type_text(u, targ, sp);
+        if this.l->failed { return varv; };
+        u32 rty = this.find_result_ty_for(u, targ, sp);
+        if this.l->failed || ir::is_none(rty) { return varv; };
+        u32 rsi = this.result_enum_si(rty);
+        if ir::is_none(rsi) { return varv; };
+        u32 u64t = this.ensure_simple_type(ir::TypeKind::TK_U64);
+        u32 i32t = this.ensure_simple_type(ir::TypeKind::TK_I32);
+        let bty = this.ensure_simple_type(ir::TypeKind::TK_Bool);
+        Val idv = this.var_id_from_val(varv, sp);
+        Val* ka = libAether::v0::alloc::arena_alloc_type<Val>(*this.l->a, 2);
+        if ka == null { return varv; };
+        ka[0] = idv;
+        Val kv = this.call_var_ext(libAether::v0::str::from_cstr("catpp_var_kind"), ka, 1, i32t, sp);
+        u32 rtmp = this.l->add_temp(rty, sp);
+
+        u32 b_empty = this.l->new_block(this.l->cur_fn);
+        u32 b_next1 = this.l->new_block(this.l->cur_fn);
+        u32 b_missing = this.l->new_block(this.l->cur_fn);
+        u32 b_next2 = this.l->new_block(this.l->cur_fn);
+        u32 b_end = this.l->new_block(this.l->cur_fn);
+        Val z0 = this.l->const_int_val(kv.ty, 0);
+        ir::IrRvalue c0 = ir::rvalue_binary(ir::RvalueKind::RK_Eq, kv.op, z0.op);
+        Val cb0 = this.l->make_temp_assign(bty, c0, sp);
+        this.l->emit_branch(cb0.op, b_empty, b_next1, sp);
+        this.l->cur_term = true;
+
+        this.l->cur_block = b_empty; this.l->cur_term = false;
+        Val e_empty = this.make_result_error_varerror(rty, rsi, libAether::v0::str::from_cstr("Empty"), sp);
+        this.result_assign_and_goto(rtmp, e_empty, b_end, sp);
+
+        this.l->cur_block = b_next1; this.l->cur_term = false;
+        Val z7 = this.l->const_int_val(kv.ty, 7);
+        ir::IrRvalue c7 = ir::rvalue_binary(ir::RvalueKind::RK_Eq, kv.op, z7.op);
+        Val cb7 = this.l->make_temp_assign(bty, c7, sp);
+        this.l->emit_branch(cb7.op, b_missing, b_next2, sp);
+        this.l->cur_term = true;
+
+        this.l->cur_block = b_missing; this.l->cur_term = false;
+        Val e_miss = this.make_result_error_varerror(rty, rsi, libAether::v0::str::from_cstr("Missing"), sp);
+        this.result_assign_and_goto(rtmp, e_miss, b_end, sp);
+
+        this.l->cur_block = b_next2; this.l->cur_term = false;
+        Val* aa = libAether::v0::alloc::arena_alloc_type<Val>(*this.l->a, 4);
+        if aa == null { return varv; };
+        libAether::TL::String::View tname = libAether::v0::str::from_cstr("");
+        u32 vtc = this.var_tcode_of(target_ty, tname);
+        Val ok_var;
+        aa[0] = idv;
+        aa[1] = this.l->const_int_val(i32t, i64(vtc));
+        if vtc >= 1 && vtc <= 9 {
+            u32 out = this.l->add_temp(this.ensure_simple_type(ir::TypeKind::TK_I64), sp);
+            ir::IrPlace op = ir::place_local(out);
+            ir::IrRvalue rr = ir::rvalue_empty(ir::RvalueKind::RK_Ref);
+            rr.a = ir::operand_copy(op);
+            rr.ref_mode = ir::RefMode::RM_Mut;
+            Val rv = this.l->make_temp_assign(this.type_ref_of(this.ensure_simple_type(ir::TypeKind::TK_I64), true), rr, sp);
+            aa[2] = this.l->exprs.lower_cast(this.type_ptr_of(this.ensure_simple_type(ir::TypeKind::TK_I64)), rv, sp);
+            ok_var = this.call_var_ext(libAether::v0::str::from_cstr("catpp_var_as_i64"), aa, 3, i32t, sp);
+            Val ov;
+            ov.op = ir::operand_copy(ir::place_local(out));
+            ov.ty = this.ensure_simple_type(ir::TypeKind::TK_I64);
+            u32 b_succ = this.l->new_block(this.l->cur_fn);
+            u32 b_fail2 = this.l->new_block(this.l->cur_fn);
+            Val nz = this.l->const_int_val(i32t, 0);
+            ir::IrRvalue cnz = ir::rvalue_binary(ir::RvalueKind::RK_Ne, ok_var.op, nz.op);
+            Val cbok = this.l->make_temp_assign(bty, cnz, sp);
+            this.l->emit_branch(cbok.op, b_succ, b_fail2, sp);
+            this.l->cur_term = true;
+            this.l->cur_block = b_succ; this.l->cur_term = false;
+            Val sv = this.l->exprs.lower_cast(target_ty, ov, sp);
+            Val succ = this.make_result_success(rty, rsi, sv, sp);
+            this.result_assign_and_goto(rtmp, succ, b_end, sp);
+            this.l->cur_block = b_fail2; this.l->cur_term = false;
+            Val ew = this.make_result_error_varerror(rty, rsi, libAether::v0::str::from_cstr("WrongType"), sp);
+            this.result_assign_and_goto(rtmp, ew, b_end, sp);
+        } else if vtc == 10 || vtc == 11 {
+            u32 out = this.l->add_temp(this.ensure_simple_type(ir::TypeKind::TK_F64), sp);
+            ir::IrPlace op = ir::place_local(out);
+            ir::IrRvalue rr = ir::rvalue_empty(ir::RvalueKind::RK_Ref);
+            rr.a = ir::operand_copy(op);
+            rr.ref_mode = ir::RefMode::RM_Mut;
+            Val rv = this.l->make_temp_assign(this.type_ref_of(this.ensure_simple_type(ir::TypeKind::TK_F64), true), rr, sp);
+            aa[2] = this.l->exprs.lower_cast(this.type_ptr_of(this.ensure_simple_type(ir::TypeKind::TK_F64)), rv, sp);
+            ok_var = this.call_var_ext(libAether::v0::str::from_cstr("catpp_var_as_f64"), aa, 3, i32t, sp);
+            Val ov;
+            ov.op = ir::operand_copy(ir::place_local(out));
+            ov.ty = this.ensure_simple_type(ir::TypeKind::TK_F64);
+            u32 b_succ = this.l->new_block(this.l->cur_fn);
+            u32 b_fail2 = this.l->new_block(this.l->cur_fn);
+            Val nz = this.l->const_int_val(i32t, 0);
+            ir::IrRvalue cnz = ir::rvalue_binary(ir::RvalueKind::RK_Ne, ok_var.op, nz.op);
+            Val cbok = this.l->make_temp_assign(bty, cnz, sp);
+            this.l->emit_branch(cbok.op, b_succ, b_fail2, sp);
+            this.l->cur_term = true;
+            this.l->cur_block = b_succ; this.l->cur_term = false;
+            Val sv = this.l->exprs.lower_cast(target_ty, ov, sp);
+            Val succ = this.make_result_success(rty, rsi, sv, sp);
+            this.result_assign_and_goto(rtmp, succ, b_end, sp);
+            this.l->cur_block = b_fail2; this.l->cur_term = false;
+            Val ew = this.make_result_error_varerror(rty, rsi, libAether::v0::str::from_cstr("WrongType"), sp);
+            this.result_assign_and_goto(rtmp, ew, b_end, sp);
+        } else {
+            let is_str_ptr = false;
+            if vtc == 12 { is_str_ptr = true; };
+            let is_view_struct = false;
+            if target_ty < this.l->m->types_len && this.l->m->types[usize(target_ty)].kind == ir::TypeKind::TK_Struct {
+                if this.struct_field_index(target_ty, libAether::v0::str::from_cstr("data")) >= 0 {
+                    if this.struct_field_index(target_ty, libAether::v0::str::from_cstr("length")) >= 0 { is_view_struct = true; };
+                };
+            };
+            if is_str_ptr || is_view_struct {
+                Val z4 = this.l->const_int_val(kv.ty, 4);
+                ir::IrRvalue c4 = ir::rvalue_binary(ir::RvalueKind::RK_Eq, kv.op, z4.op);
+                Val cb4 = this.l->make_temp_assign(bty, c4, sp);
+                u32 b_s = this.l->new_block(this.l->cur_fn);
+                u32 b_f = this.l->new_block(this.l->cur_fn);
+                this.l->emit_branch(cb4.op, b_s, b_f, sp);
+                this.l->cur_term = true;
+                this.l->cur_block = b_s; this.l->cur_term = false;
+                Val uv = this.var_unbox_value(varv, target_ty, sp);
+                Val succ = this.make_result_success(rty, rsi, uv, sp);
+                this.result_assign_and_goto(rtmp, succ, b_end, sp);
+                this.l->cur_block = b_f; this.l->cur_term = false;
+                Val ew = this.make_result_error_varerror(rty, rsi, libAether::v0::str::from_cstr("WrongType"), sp);
+                this.result_assign_and_goto(rtmp, ew, b_end, sp);
+            } else {
+                Val z8 = this.l->const_int_val(kv.ty, 8);
+                ir::IrRvalue c8 = ir::rvalue_binary(ir::RvalueKind::RK_Eq, kv.op, z8.op);
+                Val cb8 = this.l->make_temp_assign(bty, c8, sp);
+                u32 b_s = this.l->new_block(this.l->cur_fn);
+                u32 b_f = this.l->new_block(this.l->cur_fn);
+                u32 b_z = this.l->new_block(this.l->cur_fn);
+                this.l->emit_branch(cb8.op, b_s, b_f, sp);
+                this.l->cur_term = true;
+                this.l->cur_block = b_f; this.l->cur_term = false;
+                this.l->emit_goto(b_z, sp);
+                this.l->cur_block = b_s; this.l->cur_term = false;
+                Val uv = this.var_unbox_value(varv, target_ty, sp);
+                Val succ = this.make_result_success(rty, rsi, uv, sp);
+                this.result_assign_and_goto(rtmp, succ, b_end, sp);
+                this.l->cur_block = b_z; this.l->cur_term = false;
+                Val ew = this.make_result_error_varerror(rty, rsi, libAether::v0::str::from_cstr("WrongType"), sp);
+                this.result_assign_and_goto(rtmp, ew, b_end, sp);
+            };
+        };
+        this.l->cur_block = b_end; this.l->cur_term = false;
+        Val rv;
+        rv.op = ir::operand_copy(ir::place_local(rtmp));
+        rv.ty = rty;
+        return rv;
+    };
+
+    u32 find_var_view_ty() {
+        using this;
+        u32 si = 0;
+        if this.find_struct_by_name(libAether::v0::str::from_cstr("libAether::TL::String::View"), si) { return this.l->structs[usize(si)].ir_ty; };
+        if this.find_struct_by_name(libAether::v0::str::from_cstr("View"), si) { return this.l->structs[usize(si)].ir_ty; };
+        return ir::none();
+    };
+
+    Val make_view_from_cstr(Val pv, source::Span sp) {
+        using this;
+        u32 vty = this.find_var_view_ty();
+        if ir::is_none(vty) { return pv; };
+        ir::IrType vt = this.l->m->types[usize(vty)];
+        u32 u64t = this.ensure_simple_type(ir::TypeKind::TK_U64);
+        Val* la = libAether::v0::alloc::arena_alloc_type<Val>(*this.l->a, 2);
+        if la == null { return pv; };
+        la[0] = pv;
+        Val lenv = this.call_var_ext(libAether::v0::str::from_cstr("strlen"), la, 1, u64t, sp);
+        Val* vals = libAether::v0::alloc::arena_alloc_type<Val>(*this.l->a, usize(vt.fields.count) + 1);
+        if vals == null { return pv; };
+        u32 i = 0;
+        while i < vt.fields.count {
+            u32 ft = this.l->m->fields[usize(vt.fields.off + i)].type;
+            vals[usize(i)] = this.l->exprs.zero_const(ft, sp);
+            i = i + 1;
+        };
+        i32 dfld = this.struct_field_index(vty, libAether::v0::str::from_cstr("data"));
+        i32 lfld = this.struct_field_index(vty, libAether::v0::str::from_cstr("length"));
+        if dfld >= 0 {
+            u32 ft = this.l->m->fields[usize(vt.fields.off + u32(dfld))].type;
+            if pv.ty != ft { pv = this.l->exprs.lower_cast(ft, pv, sp); };
+            vals[usize(dfld)] = pv;
+        };
+        if lfld >= 0 {
+            u32 ft = this.l->m->fields[usize(vt.fields.off + u32(lfld))].type;
+            if lenv.ty != ft { lenv = this.l->exprs.lower_cast(ft, lenv, sp); };
+            vals[usize(lfld)] = lenv;
+        };
+        return this.l->exprs.make_aggregate_temp(vty, ir::none(), vals, vt.fields.count, sp);
+    };
+
+    Val lower_var_method_call(ast::AstUnit* u, u32 id, ast::AstNode* callee, u32 bt, source::Span sp) {
+        using this;
+        Val recv = this.l->exprs.lower_expr(callee->first_child, bt);
+        if this.l->failed { return recv; };
+        libAether::TL::String::View name = trim_sv(callee->text);
+        u32 u64t = this.ensure_simple_type(ir::TypeKind::TK_U64);
+        u32 i32t = this.ensure_simple_type(ir::TypeKind::TK_I32);
+        let bty = this.ensure_simple_type(ir::TypeKind::TK_Bool);
+        if view_eq_cstr(name, "as") {
+            return this.lower_var_as(u, callee, recv, sp);
+        };
+        Val idv = this.var_id_from_val(recv, sp);
+        Val* a = libAether::v0::alloc::arena_alloc_type<Val>(*this.l->a, 4);
+        if a == null { return recv; };
+        if view_eq_cstr(name, "is_table") || view_eq_cstr(name, "is_empty") || view_eq_cstr(name, "is_missing") {
+            a[0] = idv;
+            Val kv = this.call_var_ext(libAether::v0::str::from_cstr("catpp_var_kind"), a, 1, i32t, sp);
+            i64 wantk = 5;
+            if view_eq_cstr(name, "is_empty") { wantk = 0; };
+            if view_eq_cstr(name, "is_missing") { wantk = 7; };
+            Val kc = this.l->const_int_val(kv.ty, wantk);
+            ir::IrRvalue er = ir::rvalue_binary(ir::RvalueKind::RK_Eq, kv.op, kc.op);
+            return this.l->make_temp_assign(bty, er, sp);
+        };
+        if view_eq_cstr(name, "type_name") {
+            a[0] = idv;
+            Val pv = this.call_var_ext(libAether::v0::str::from_cstr("catpp_var_type_name"), a, 1, this.type_ptr_of(this.ensure_simple_type(ir::TypeKind::TK_C8)), sp);
+            return this.make_view_from_cstr(pv, sp);
+        };
+        if view_eq_cstr(name, "to_string") {
+            u32 out = this.l->add_temp(u64t, sp);
+            ir::IrPlace op = ir::place_local(out);
+            ir::IrRvalue rr = ir::rvalue_empty(ir::RvalueKind::RK_Ref);
+            rr.a = ir::operand_copy(op);
+            rr.ref_mode = ir::RefMode::RM_Mut;
+            Val rv = this.l->make_temp_assign(this.type_ref_of(u64t, true), rr, sp);
+            a[0] = idv;
+            a[1] = this.l->exprs.lower_cast(this.type_ptr_of(u64t), rv, sp);
+            Val pv = this.call_var_ext(libAether::v0::str::from_cstr("catpp_var_text"), a, 2, this.type_ptr_of(this.ensure_simple_type(ir::TypeKind::TK_C8)), sp);
+            u32 vty = this.find_var_view_ty();
+            if ir::is_none(vty) { return pv; };
+            ir::IrType vt = this.l->m->types[usize(vty)];
+            Val* vals = libAether::v0::alloc::arena_alloc_type<Val>(*this.l->a, usize(vt.fields.count) + 1);
+            if vals == null { return pv; };
+            u32 i = 0;
+            while i < vt.fields.count {
+                u32 ft = this.l->m->fields[usize(vt.fields.off + i)].type;
+                vals[usize(i)] = this.l->exprs.zero_const(ft, sp);
+                i = i + 1;
+            };
+            i32 dfld = this.struct_field_index(vty, libAether::v0::str::from_cstr("data"));
+            i32 lfld = this.struct_field_index(vty, libAether::v0::str::from_cstr("length"));
+            if dfld >= 0 {
+                u32 ft = this.l->m->fields[usize(vt.fields.off + u32(dfld))].type;
+                if pv.ty != ft { pv = this.l->exprs.lower_cast(ft, pv, sp); };
+                vals[usize(dfld)] = pv;
+            };
+            if lfld >= 0 {
+                u32 ft = this.l->m->fields[usize(vt.fields.off + u32(lfld))].type;
+                Val lv;
+                lv.op = ir::operand_copy(ir::place_local(out));
+                lv.ty = u64t;
+                if lv.ty != ft { lv = this.l->exprs.lower_cast(ft, lv, sp); };
+                vals[usize(lfld)] = lv;
+            };
+            return this.l->exprs.make_aggregate_temp(vty, ir::none(), vals, vt.fields.count, sp);
+        };
+        if view_eq_cstr(name, "eq") || view_eq_cstr(name, "operator==") || view_eq_cstr(name, "operator!=") {
+            u32 argid = callee->next_sibling;
+            while argid != 0 {
+                ast::AstNode* an = u->get(argid);
+                if an == null { break; };
+                if an->kind != ast::NodeKind::TypeArg { break; };
+                argid = an->next_sibling;
+            };
+            if argid == 0 {
+                this.l->err_unsup(sp, libAether::v0::str::from_cstr("Var.eq without argument"));
+                return recv;
+            };
+            Val av = this.l->exprs.lower_expr(argid, bt);
+            if this.l->failed { return recv; };
+            if this.is_var_like_ty(av.ty) { av = this.l->exprs.implicit_convert(av, bt, sp); };
+            a[0] = idv;
+            a[1] = this.var_id_from_val(av, sp);
+            Val ev = this.call_var_ext(libAether::v0::str::from_cstr("catpp_var_eq"), a, 2, i32t, sp);
+            Val z = this.l->const_int_val(i32t, 0);
+            ir::RvalueKind rk = ir::RvalueKind::RK_Ne;
+            if view_eq_cstr(name, "operator!=") { rk = ir::RvalueKind::RK_Eq; };
+            ir::IrRvalue er = ir::rvalue_binary(rk, ev.op, z.op);
+            return this.l->make_temp_assign(bty, er, sp);
+        };
+        this.l->err_unsup(sp, join2(*this.l->a, libAether::v0::str::from_cstr("Var method `"), name, libAether::v0::str::from_cstr("`")));
+        return recv;
+    };
+
+    u32 struct_index_of_ty(u32 ty) {
+        using this;
+        u32 i = 0;
+        while i < this.l->structs_len {
+            if this.l->structs[usize(i)].ir_ty == ty { return i; };
+            i = i + 1;
+        };
+        return ir::none();
+    };
+
+    Val emit_op_method_call(u32 fi, u32 base_id, bool has_bval, Val bval, Val* extras, u32 nextra, source::Span sp) {
+        using this;
+        FuncEnt fe = this.l->funcs[usize(fi)];
+        ir::IrFunction tf = this.l->m->functions[usize(fe.ir_fn)];
+        u32 nparams = u32(tf.signature.params.count);
+        if nparams < 1 || nparams != 1 + nextra { this.l->err_unsup(sp, libAether::v0::str::from_cstr("operator method argument count")); return this.l->const_int_val(this.ensure_simple_type(ir::TypeKind::TK_I32), 0); };
+        u32 pty0 = this.l->m->refs[usize(tf.signature.params.off)];
+        ir::IrOperand recv;
+        if has_bval {
+            if bval.ty == pty0 {
+                recv = bval.op;
+            } else if this.is_struct_ty(pty0) && (this.is_ref_ty(bval.ty) || this.is_ptr_ty(bval.ty)) && this.l->m->types[usize(bval.ty)].data == pty0 {
+                ir::IrPlace bvp;
+                if !extract_place(bval, bvp) { this.l->err_unsup(sp, libAether::v0::str::from_cstr("operator method receiver temporary")); return this.l->const_int_val(this.ensure_simple_type(ir::TypeKind::TK_I32), 0); };
+                this.place_append_proj(bvp, ir::projection_deref());
+                recv = ir::operand_copy(bvp);
+            } else if this.is_ref_ty(pty0) && this.is_ref_ty(bval.ty) && this.l->m->types[usize(pty0)].data == this.l->m->types[usize(bval.ty)].data {
+                ir::IrPlace bvp;
+                if !extract_place(bval, bvp) { this.l->err_unsup(sp, libAether::v0::str::from_cstr("operator method receiver temporary")); return this.l->const_int_val(this.ensure_simple_type(ir::TypeKind::TK_I32), 0); };
+                this.place_append_proj(bvp, ir::projection_deref());
+                ir::IrRvalue rr = ir::rvalue_empty(ir::RvalueKind::RK_Ref);
+                rr.a = ir::operand_copy(bvp);
+                if this.l->m->types[usize(pty0)].ref_mut { rr.ref_mode = ir::RefMode::RM_Mut; } else { rr.ref_mode = ir::RefMode::RM_Shared; };
+                Val rv = this.l->make_temp_assign(pty0, rr, sp);
+                recv = rv.op;
+            } else if this.is_ptr_ty(pty0) && this.is_ptr_ty(bval.ty) && this.l->m->types[usize(pty0)].data == this.l->m->types[usize(bval.ty)].data {
+                recv = bval.op;
+            } else if this.is_ref_ty(pty0) && this.is_struct_ty(bval.ty) && this.l->m->types[usize(pty0)].data == bval.ty {
+                u32 tmp = this.l->add_temp(bval.ty, sp);
+                ir::IrInst ta = ir::inst_empty(ir::InstKind::IK_Assign);
+                ta.place = ir::place_local(tmp);
+                ta.rvalue = ir::rvalue_use(bval.op);
+                this.l->emit_raw(this.l->cur_block, ta, sp);
+                ir::IrPlace tp = ir::place_local(tmp);
+                ir::IrRvalue rr = ir::rvalue_empty(ir::RvalueKind::RK_Ref);
+                rr.a = ir::operand_copy(tp);
+                if this.l->m->types[usize(pty0)].ref_mut { rr.ref_mode = ir::RefMode::RM_Mut; } else { rr.ref_mode = ir::RefMode::RM_Shared; };
+                Val rv = this.l->make_temp_assign(pty0, rr, sp);
+                recv = rv.op;
+            } else {
+                this.l->err_unsup(sp, libAether::v0::str::from_cstr("operator method receiver type"));
+                return this.l->const_int_val(this.ensure_simple_type(ir::TypeKind::TK_I32), 0);
+            };
+        } else {
+            ir::IrPlace bp;
+            u32 bt = ir::none();
+            if this.lower_place(base_id, bp, bt) {
+                if bt == pty0 {
+                    recv = ir::operand_copy(bp);
+                } else if this.is_struct_ty(bt) && this.is_ref_ty(pty0) && this.l->m->types[usize(pty0)].data == bt {
+                    ir::IrRvalue rr = ir::rvalue_empty(ir::RvalueKind::RK_Ref);
+                    rr.a = ir::operand_copy(bp);
+                    if this.l->m->types[usize(pty0)].ref_mut { rr.ref_mode = ir::RefMode::RM_Mut; } else { rr.ref_mode = ir::RefMode::RM_Shared; };
+                    Val rv = this.l->make_temp_assign(pty0, rr, sp);
+                    recv = rv.op;
+                } else {
+                    this.l->err_unsup(sp, libAether::v0::str::from_cstr("operator method receiver type (value)"));
+                    return this.l->const_int_val(this.ensure_simple_type(ir::TypeKind::TK_I32), 0);
+                };
+            } else {
+                Val bv = this.l->exprs.lower_expr(base_id, ir::none());
+                if this.l->failed { return bv; };
+                if bv.ty == pty0 { recv = bv.op; }
+                else if this.is_ref_ty(pty0) && this.is_struct_ty(bv.ty) && this.l->m->types[usize(pty0)].data == bv.ty {
+                    u32 tmp = this.l->add_temp(bv.ty, sp);
+                    ir::IrInst ta = ir::inst_empty(ir::InstKind::IK_Assign);
+                    ta.place = ir::place_local(tmp);
+                    ta.rvalue = ir::rvalue_use(bv.op);
+                    this.l->emit_raw(this.l->cur_block, ta, sp);
+                    ir::IrPlace tp = ir::place_local(tmp);
+                    ir::IrRvalue rr = ir::rvalue_empty(ir::RvalueKind::RK_Ref);
+                    rr.a = ir::operand_copy(tp);
+                    if this.l->m->types[usize(pty0)].ref_mut { rr.ref_mode = ir::RefMode::RM_Mut; } else { rr.ref_mode = ir::RefMode::RM_Shared; };
+                    Val rv = this.l->make_temp_assign(pty0, rr, sp);
+                    recv = rv.op;
+                } else {
+                    this.l->err_unsup(sp, libAether::v0::str::from_cstr("operator method receiver temporary"));
+                    return this.l->const_int_val(this.ensure_simple_type(ir::TypeKind::TK_I32), 0);
+                };
+            };
+        };
+        u32 aoff = this.l->m->operands_len;
+        (*this.l->m).add_operand(*this.l->a, recv);
+        u32 ei = 0;
+        while ei < nextra {
+            (*this.l->m).add_operand(*this.l->a, extras[usize(ei)].op);
+            ei = ei + 1;
+        };
+        u32 rty = tf.signature.result;
+        u32 tmp = this.l->add_temp(rty, sp);
+        u32 succ = this.l->new_block(this.l->cur_fn);
+        ir::IrInst ci = ir::inst_empty(ir::InstKind::IK_Call);
+        ci.callee = fe.ir_fn;
+        ci.args = ir::list_make(aoff, 1 + nextra);
+        ci.place = ir::place_local(tmp);
+        ci.successor = succ;
+        this.l->emit_raw(this.l->cur_block, ci, sp);
+        this.l->cur_term = true;
+        this.l->cur_block = succ;
+        this.l->cur_term = false;
+        Val res;
+        res.op = ir::operand_copy(ir::place_local(tmp));
+        res.ty = rty;
+        return res;
+    };
+
+    Val lower_op_arrow_final(u32 base_id, source::Span sp) {
+        using this;
+        Val cur;
+        let has_cur = false;
+        u32 d = 0;
+        while d < 8 {
+            u32 bt = ir::none();
+            if has_cur {
+                bt = cur.ty;
+                if this.is_ref_ty(bt) || this.is_ptr_ty(bt) { bt = this.l->m->types[usize(bt)].data; };
+            } else {
+                bt = this.l->exprs.peek_type(base_id, ir::none());
+                if this.is_ref_ty(bt) || this.is_ptr_ty(bt) { bt = this.l->m->types[usize(bt)].data; };
+            };
+            if !this.is_struct_ty(bt) { break; };
+            u32 si = this.struct_index_of_ty(bt);
+            if ir::is_none(si) { break; };
+            u32 mfi = this.l->exprs.find_method(si, libAether::v0::str::from_cstr("operator->"));
+            if ir::is_none(mfi) { break; };
+            Val rv = this.emit_op_method_call(mfi, base_id, has_cur, cur, null, 0, sp);
+            if this.l->failed { return rv; };
+            if this.is_ptr_ty(rv.ty) { return rv; };
+            if this.is_ref_ty(rv.ty) {
+                u32 ud = this.l->m->types[usize(rv.ty)].data;
+                if this.is_struct_ty(ud) {
+                    u32 usi = this.struct_index_of_ty(ud);
+                    if !ir::is_none(usi) && !ir::is_none(this.l->exprs.find_method(usi, libAether::v0::str::from_cstr("operator->"))) {
+                        cur = rv; has_cur = true; d = d + 1; continue;
+                    };
+                };
+                return rv;
+            };
+            if this.is_struct_ty(rv.ty) {
+                u32 rsi = this.struct_index_of_ty(rv.ty);
+                if !ir::is_none(rsi) && !ir::is_none(this.l->exprs.find_method(rsi, libAether::v0::str::from_cstr("operator->"))) {
+                    cur = rv; has_cur = true; d = d + 1; continue;
+                };
+            };
+            return rv;
+        };
+        Val bad;
+        bad.ty = ir::none();
+        return bad;
+    };
+
+    Val lower_op_dot_call(u32 base_id, libAether::TL::String::View name, u32 si, source::Span sp) {
+        using this;
+        u32 mfi = this.l->exprs.find_method(si, libAether::v0::str::from_cstr("operator."));
+        if ir::is_none(mfi) { Val b; b.ty = ir::none(); return b; };
+        Val* extra = libAether::v0::alloc::arena_alloc_type<Val>(*this.l->a, 2);
+        if extra == null { Val b; b.ty = ir::none(); return b; };
+        extra[0] = this.var_cstr_val(name);
+        return this.emit_op_method_call(mfi, base_id, false, extra[0], extra, 1, sp);
+    };
+
+    bool lower_place(u32 id, ir::IrPlace& out_place, u32& out_ty) {
+        using this;
+        ast::AstUnit* u = this.l->unit;
+        ast::AstNode* n = u->get(id);
+        if n == null { return false; };
+        if n->kind == ast::NodeKind::Call {
+            Val cv = this.l->exprs.lower_expr(id, ir::none());
+            if this.l->failed { return false; };
+            if this.is_ref_ty(cv.ty) && extract_place(cv, out_place) {
+                this.place_append_proj(out_place, ir::projection_deref());
+                out_ty = this.l->m->types[usize(cv.ty)].data;
+                return true;
+            };
+            return false;
+        };
+        if n->kind == ast::NodeKind::Path {
+            i32 pgi = this.find_global(n->text);
+            if pgi >= 0 {
+                out_place = ir::place_global(this.l->globals[usize(pgi)].ir_global);
+                out_ty = this.l->globals[usize(pgi)].ir_ty;
+                return true;
+            };
+        };
+        if n->kind == ast::NodeKind::Ident || n->kind == ast::NodeKind::This {
+            libAether::TL::String::View nm = n->text;
+            if n->kind == ast::NodeKind::This { nm = libAether::v0::str::from_cstr("this"); };
+            if view_eq_cstr(nm, "#res") {
+                out_place = ir::place_local(0);
+                out_ty = this.l->result_ty;
+                if this.l->res_is_err {
+                    i32 rei = this.l->exprs.enum_idx_by_type(this.l->result_ty);
+                    if rei >= 0 {
+                        i32 rev = this.l->exprs.enum_variant_named(u32(rei), "Error");
+                        if rev < 0 { rev = this.l->exprs.enum_variant_named(u32(rei), "Err"); };
+                        if rev >= 0 {
+                            this.place_append_proj(out_place, ir::projection_variant(this.enum_variant_ordinal(u32(rei), u32(rev))));
+                            out_ty = this.place_type_of(out_place);
+                            i32 efld = this.struct_field_index(out_ty, libAether::v0::str::from_cstr("err"));
+                            if efld >= 0 {
+                                this.place_append_proj(out_place, ir::projection_field(u32(efld)));
+                                out_ty = this.place_type_of(out_place);
+                            };
+                        };
+                    };
+                };
+                return true;
+            };
+            i32 li = this.find_local(nm);
+            if li >= 0 {
+                out_place = ir::place_local(this.l->locals[usize(li)].local);
+                out_ty = this.l->locals[usize(li)].ty;
+                if this.is_ref_ty(out_ty) {
+                    this.place_append_proj(out_place, ir::projection_deref());
+                    out_ty = this.l->m->types[usize(out_ty)].data;
+                };
+                return true;
+            };
+            i32 gi = this.find_global(nm);
+            if gi >= 0 {
+                out_place = ir::place_global(this.l->globals[usize(gi)].ir_global);
+                out_ty = this.l->globals[usize(gi)].ir_ty;
+                return true;
+            };
+            if this.l->in_inv_expr {
+                i32 fldi = this.struct_field_index(this.l->inv_expr_data_ty, nm);
+                if fldi >= 0 {
+                    out_place = this.l->inv_expr_place;
+                    this.place_append_proj(out_place, ir::projection_field(u32(fldi)));
+                    out_ty = this.place_type_of(out_place);
+                    return true;
+                };
+            };
+            // Unqualified field access in a method (`using this;`).
+            u32 cfi2 = 0;
+            while cfi2 < this.l->funcs_len {
+                if this.l->funcs[usize(cfi2)].ir_fn == this.l->cur_fn && this.l->funcs[usize(cfi2)].owner > 0 {
+                    u32 osi = this.l->funcs[usize(cfi2)].owner - 1;
+                    if osi < this.l->structs_len {
+                        u32 oty = this.l->structs[usize(osi)].ir_ty;
+                        if this.l->funcs[usize(cfi2)].variant_idx > 0 && this.l->structs[usize(osi)].is_enum {
+                            u32 vg = this.l->funcs[usize(cfi2)].variant_idx - 1;
+                            if vg < this.l->variants_len && !ir::is_none(this.l->variants[usize(vg)].payload_ty) { oty = this.l->variants[usize(vg)].payload_ty; }
+                        };
+                        i32 fld = this.struct_field_index(oty, nm);
+                        if fld >= 0 {
+                            i32 selfi = this.find_local(libAether::v0::str::from_cstr("this"));
+                            if selfi >= 0 {
+                                out_place = ir::place_local(this.l->locals[usize(selfi)].local);
+                                if this.is_ref_ty(this.l->locals[usize(selfi)].ty) || this.is_ptr_ty(this.l->locals[usize(selfi)].ty) {
+                                    this.place_append_proj(out_place, ir::projection_deref());
+                                };
+                                this.place_append_proj(out_place, ir::projection_field(u32(fld)));
+                                out_ty = this.place_type_of(out_place);
+                                return true;
+                            };
+                        };
+                    };
+                    break;
+                };
+                cfi2 = cfi2 + 1;
+            };
+            this.l->err_unsup(n->span, libAether::v0::str::from_cstr("variable that is not a local or global"));
+            return false;
+        };
+        if n->kind == ast::NodeKind::Unary {
+            libAether::TL::String::View op = trim_sv(n->text);
+            if view_eq_cstr(op, "*") && n->first_child != 0 {
+                ast::AstNode* bn = u->get(n->first_child);
+                ir::IrPlace bp;
+                u32 bt = ir::none();
+                bool has_place = false;
+                if bn != null && (bn->kind == ast::NodeKind::Ident || bn->kind == ast::NodeKind::This || bn->kind == ast::NodeKind::Member || bn->kind == ast::NodeKind::Index || bn->kind == ast::NodeKind::Unary) {
+                    has_place = this.lower_place(n->first_child, bp, bt);
+                };
+                if !has_place {
+                    Val bv = this.l->exprs.lower_expr(n->first_child, ir::none());
+                    if this.l->failed { return false; }
+                    if !extract_place(bv, bp) || bv.ty < this.l->m->types_len {
+                        if !extract_place(bv, bp) {
+                            this.l->err_unsup(n->span, libAether::v0::str::from_cstr("dereference of a temporary value"));
+                            return false;
+                        };
+                    };
+                    bt = bv.ty;
+                };
+                if !this.is_ptr_ty(bt) && !this.is_ref_ty(bt) {
+                    let was_ref = false;
+                    if bn != null && bn->kind == ast::NodeKind::This { was_ref = true; };
+                    if bn != null && bn->kind == ast::NodeKind::Ident {
+                        i32 bli = this.find_local(bn->text);
+                        if bli >= 0 && this.is_ref_ty(this.l->locals[usize(bli)].ty) { was_ref = true; };
+                    };
+                    if was_ref {
+                        out_place = bp;
+                        out_ty = this.place_type_of(bp);
+                        return true;
+                    };
+                    this.l->err_unsup(n->span, libAether::v0::str::from_cstr("dereference of a non-pointer value"));
+                    return false;
+                };
+                this.place_append_proj(bp, ir::projection_deref());
+                out_place = bp;
+                out_ty = this.place_type_of(bp);
+                return true;
+            };
+            this.l->err_unsup(n->span, libAether::v0::str::from_cstr("this assignment target"));
+            return false;
+        };
+        if n->kind == ast::NodeKind::Index {
+            u32 base = n->first_child;
+            ast::AstNode* bn = u->get(base);
+            if bn == null { return false; }
+            u32 idx_id = bn->next_sibling;
+            if idx_id == 0 {
+                this.l->err_unsup(n->span, libAether::v0::str::from_cstr("index without an index value"));
+                return false;
+            };
+            ir::IrPlace bp;
+            u32 bt = ir::none();
+            bool has_place = false;
+            if (bn->kind == ast::NodeKind::Ident || bn->kind == ast::NodeKind::This || bn->kind == ast::NodeKind::Member || bn->kind == ast::NodeKind::Index || bn->kind == ast::NodeKind::Unary) {
+                has_place = this.lower_place(base, bp, bt);
+            };
+            if !has_place {
+                Val bv = this.l->exprs.lower_expr(base, ir::none());
+                if this.l->failed { return false; }
+                if !extract_place(bv, bp) {
+                    if this.is_ptr_ty(bv.ty) || this.is_ref_ty(bv.ty) {
+                        u32 tmp = this.l->add_temp(bv.ty, n->span);
+                        ir::IrInst ta = ir::inst_empty(ir::InstKind::IK_Assign);
+                        ta.place = ir::place_local(tmp);
+                        ta.rvalue = ir::rvalue_use(bv.op);
+                        this.l->emit_raw(this.l->cur_block, ta, n->span);
+                        bp = ir::place_local(tmp);
+                    } else {
+                        this.l->err_unsup(n->span, libAether::v0::str::from_cstr("index of a temporary value"));
+                        return false;
+                    };
+                };
+                bt = bv.ty;
+            };
+            let is_ptr_index = bt < this.l->m->types_len && (this.l->m->types[usize(bt)].kind == ir::TypeKind::TK_Ptr || this.l->m->types[usize(bt)].kind == ir::TypeKind::TK_Ref);
+            if this.is_var_like_ty(bt) {
+                Val bv;
+                bv.op = ir::operand_copy(bp);
+                bv.ty = bt;
+                Val keyv;
+                ast::AstNode* ix = u->get(idx_id);
+                if ix != null && ix->kind == ast::NodeKind::StringLit {
+                    keyv = this.var_cstr_val(ix->text2);
+                } else {
+                    keyv = this.l->exprs.lower_expr(idx_id, this.type_ptr_of(this.ensure_simple_type(ir::TypeKind::TK_C8)));
+                };
+                if this.l->failed { return false; };
+                Val gv = this.lower_var_get_key(bv, bt, keyv, n->span);
+                if !extract_place(gv, out_place) { return false; };
+                out_ty = bt;
+                return true;
+            };
+            if bt < this.l->m->types_len && this.l->m->types[usize(bt)].kind == ir::TypeKind::TK_Tuple {
+                ast::AstNode* ix = u->get(idx_id);
+                if ix == null || ix->kind != ast::NodeKind::IntLit {
+                    this.l->err_unsup(n->span, libAether::v0::str::from_cstr("non-literal tuple index"));
+                    return false;
+                };
+                ir::IrType tt = this.l->m->types[usize(bt)];
+                u32 ti = u32(ix->payload);
+                if ti >= tt.refs.count {
+                    this.l->err_unsup(n->span, libAether::v0::str::from_cstr("tuple index"));
+                    return false;
+                };
+                this.place_append_proj(bp, ir::projection_field(ti));
+                out_place = bp;
+                out_ty = this.place_type_of(bp);
+                return true;
+            };
+            let is_arr_value = bt < this.l->m->types_len && this.l->m->types[usize(bt)].kind == ir::TypeKind::TK_Array;
+            if !is_ptr_index && !is_arr_value {
+                this.l->err_unsup(n->span, libAether::v0::str::from_cstr("index of a non-array value"));
+                return false;
+            };
+            let safe_arr_check = is_arr_value && !this.l->checked_index && (this.l->hard_safe_depth > 0 || (this.l->safe_depth > 0 && !this.l->release));
+            let checked_arr = is_arr_value && this.l->checked_index;
+            ir::IrPlace arr_len_place;
+            let has_arr_len_place = false;
+            if (safe_arr_check || checked_arr) && bt < this.l->m->types_len && this.l->m->types[usize(bt)].length == 0 {
+                arr_len_place = bp;
+                this.place_append_proj(arr_len_place, ir::projection_field(1));
+                has_arr_len_place = true;
+            };
+            if is_arr_value { this.place_append_proj(bp, ir::projection_field(0)); };
+            Val iv = this.l->exprs.lower_expr(idx_id, ir::none());
+            if this.l->failed { return false; }
+            u32 ilocal = this.index_local_for(iv, n->span);
+            if ir::is_none(ilocal) || this.l->failed { return false; }
+            if checked_arr {
+                u32 u64t = this.ensure_simple_type(ir::TypeKind::TK_U64);
+                Val idxv;
+                idxv.op = ir::operand_copy(ir::place_local(ilocal));
+                idxv.ty = iv.ty;
+                if idxv.ty != u64t { idxv = this.l->exprs.lower_cast(u64t, idxv, n->span); };
+                if this.l->failed { return false; };
+                Val lenv;
+                if has_arr_len_place {
+                    lenv.op = ir::operand_copy(arr_len_place);
+                    lenv.ty = u64t;
+                } else {
+                    if bt < this.l->m->types_len {
+                        lenv = this.l->const_int_val(u64t, i64(this.l->m->types[usize(bt)].length));
+                    } else {
+                        lenv = this.l->const_int_val(u64t, 0);
+                    };
+                };
+                this.l->ck_idx = idxv.op;
+                this.l->ck_len = lenv.op;
+                this.l->ck_idx_ty = u64t;
+                this.l->ck_ready = true;
+            };
+            if safe_arr_check {
+                // Safe indexing traps on out-of-bounds instead of touching memory.
+                u32 u64t = this.ensure_simple_type(ir::TypeKind::TK_U64);
+                u32 bty = this.ensure_simple_type(ir::TypeKind::TK_Bool);
+                Val idxv;
+                idxv.op = ir::operand_copy(ir::place_local(ilocal));
+                idxv.ty = iv.ty;
+                if idxv.ty != u64t { idxv = this.l->exprs.lower_cast(u64t, idxv, n->span); };
+                if this.l->failed { return false; }
+                Val lenv;
+                if has_arr_len_place {
+                    lenv.op = ir::operand_copy(arr_len_place);
+                    lenv.ty = u64t;
+                } else {
+                    lenv = this.l->const_int_val(u64t, i64(this.l->m->types[usize(bt)].length));
+                };
+                ir::IrRvalue cmpr = ir::rvalue_binary(ir::RvalueKind::RK_Lt, idxv.op, lenv.op);
+                Val condv = this.l->make_temp_assign(bty, cmpr, n->span);
+                u32 ok_b = this.l->new_block(this.l->cur_fn);
+                u32 fail_b = this.l->new_block(this.l->cur_fn);
+                ir::IrInst ci = ir::inst_empty(ir::InstKind::IK_Check);
+                ci.cond = condv.op;
+                ci.check_kind = ir::CheckKind::CK_Overflow;
+                ci.clause = ir::none();
+                ci.msg = (*this.l->m).str_intern(*this.l->a, libAether::v0::str::from_cstr("index out of bounds"));
+                ci.true_block = ok_b;
+                ci.false_block = fail_b;
+                this.l->emit_raw(this.l->cur_block, ci, n->span);
+                this.l->cur_term = true;
+                this.l->cur_block = fail_b;
+                this.l->cur_term = false;
+                this.l->exprs.emit_trap(this.l->cur_block, libAether::v0::str::from_cstr("index out of bounds"), libAether::v0::str::from_cstr("index out of bounds"), n->span);
+                this.l->cur_term = true;
+                this.l->cur_block = ok_b;
+                this.l->cur_term = false;
+            };
+            ir::IrProjection ixp;
+            ixp.kind = ir::ProjKind::PJ_IndexLocal;
+            ixp.index = 0;
+            ixp.local = ilocal;
+            this.place_append_proj(bp, ixp);
+            out_place = bp;
+            out_ty = this.place_type_of(bp);
+            return true;
+        };
+        if n->kind == ast::NodeKind::Member {
+            u32 base = n->first_child;
+            if base == 0 { this.l->err_unsup(n->span, libAether::v0::str::from_cstr("member expression without base")); return false; };
+            ast::AstNode* bn = u->get(base);
+            if bn == null { return false; }
+            ir::IrPlace bp;
+            u32 bt = ir::none();
+            bool has_place = false;
+            if bn->kind == ast::NodeKind::Ident || bn->kind == ast::NodeKind::This || bn->kind == ast::NodeKind::Member || bn->kind == ast::NodeKind::Index || bn->kind == ast::NodeKind::Unary {
+                has_place = this.lower_place(base, bp, bt);
+            };
+            if !has_place {
+                Val bv = this.l->exprs.lower_expr(base, ir::none());
+                if this.l->failed { return false; }
+                if !extract_place(bv, bp) {
+                    this.l->err_unsup(n->span, libAether::v0::str::from_cstr("member access on a value without a place"));
+                    return false;
+                };
+                bt = bv.ty;
+            };
+            if this.is_ref_ty(bt) || this.is_ptr_ty(bt) {
+                this.place_append_proj(bp, ir::projection_deref());
+                bt = this.l->m->types[usize(bt)].data;
+            };
+            let arrow = u64(n->payload) == 1u64;
+            if arrow && this.is_struct_ty(bt) && this.struct_field_index(bt, n->text) < 0 {
+                u32 asi = this.struct_index_of_ty(bt);
+                if !ir::is_none(asi) && !ir::is_none(this.l->exprs.find_method(asi, libAether::v0::str::from_cstr("operator->"))) {
+                    Val av = this.lower_op_arrow_final(base, n->span);
+                    if this.l->failed { return false; };
+                    if ir::is_none(av.ty) || (!this.is_ptr_ty(av.ty) && !this.is_ref_ty(av.ty)) {
+                        this.l->err_unsup(n->span, libAether::v0::str::from_cstr("operator-> chain without pointer"));
+                        return false;
+                    };
+                    u32 tmp = this.l->add_temp(av.ty, n->span);
+                    ir::IrInst ta = ir::inst_empty(ir::InstKind::IK_Assign);
+                    ta.place = ir::place_local(tmp);
+                    ta.rvalue = ir::rvalue_use(av.op);
+                    this.l->emit_raw(this.l->cur_block, ta, n->span);
+                    bp = ir::place_local(tmp);
+                    this.place_append_proj(bp, ir::projection_deref());
+                    bt = this.l->m->types[usize(av.ty)].data;
+                };
+            };
+            if this.is_var_like_ty(bt) && !view_eq_cstr(trim_sv(n->text), "id") {
+                Val bv;
+                bv.op = ir::operand_copy(bp);
+                bv.ty = bt;
+                Val keyv = this.var_cstr_val(n->text);
+                Val gv = this.lower_var_get_key(bv, bt, keyv, n->span);
+                if !extract_place(gv, out_place) { return false; };
+                out_ty = bt;
+                return true;
+            };
+            if bt < this.l->m->types_len && this.l->m->types[usize(bt)].kind == ir::TypeKind::TK_Enum {
+                // Field of an enum struct variant: valid after a matching switch case.
+                libAether::TL::String::View bname = place_base_name(u, base);
+                let found_v = i32(-1);
+                usize ci = this.l->enum_cases_len;
+                while ci > 0 {
+                    ci = ci - 1;
+                    if view_eq(this.l->enum_cases[usize(ci)].base_name, bname) && this.l->enum_cases[usize(ci)].enum_ty == bt {
+                        found_v = i32(this.l->enum_cases[usize(ci)].variant_idx);
+                        break;
+                    };
+                };
+                if found_v < 0 {
+                    // Fallback: find the variant that carries this field.
+                    i32 bei = this.l->exprs.enum_idx_by_type(bt);
+                    if bei >= 0 {
+                        u32 gvi = 0;
+                        while gvi < this.l->variants_len {
+                            if this.l->variants[usize(gvi)].owner == u32(bei) && !ir::is_none(this.l->variants[usize(gvi)].payload_ty) {
+                                u32 pay = this.l->variants[usize(gvi)].payload_ty;
+                                i32 ffi = this.struct_field_index(pay, n->text);
+                                if ffi >= 0 {
+                                    found_v = i32(this.enum_variant_ordinal(u32(bei), gvi));
+                                    break;
+                                };
+                            };
+                            gvi = gvi + 1;
+                        };
+                    };
+                };
+                if found_v < 0 {
+                    this.l->err_unsup(n->span, libAether::v0::str::from_cstr("field access on an enum value without an active variant"));
+                    return false;
+                };
+                this.place_append_proj(bp, ir::projection_variant(u32(found_v)));
+                bt = this.place_type_of(bp);
+                if ir::is_none(bt) {
+                    this.l->err_unsup(n->span, libAether::v0::str::from_cstr("field access on a variant without fields"));
+                    return false;
+                };
+            };
+            if bt < this.l->m->types_len && this.l->m->types[usize(bt)].kind == ir::TypeKind::TK_Tuple {
+                i32 ti = parse_member_index(n->text);
+                ir::IrType tt = this.l->m->types[usize(bt)];
+                if ti < 0 || u32(ti) >= tt.refs.count {
+                    this.l->err_unsup(n->span, libAether::v0::str::from_cstr("tuple index"));
+                    return false;
+                };
+                this.place_append_proj(bp, ir::projection_field(u32(ti)));
+                out_place = bp;
+                out_ty = this.place_type_of(bp);
+                return true;
+            };
+            if this.is_slice_ty(bt) {
+                libAether::TL::String::View mnm = trim_sv(n->text);
+                if view_eq_cstr(mnm, "data") {
+                    this.place_append_proj(bp, ir::projection_field(0));
+                    out_place = bp;
+                    out_ty = this.place_type_of(bp);
+                    return true;
+                };
+                if view_eq_cstr(mnm, "length") {
+                    this.place_append_proj(bp, ir::projection_field(1));
+                    out_place = bp;
+                    out_ty = this.place_type_of(bp);
+                    return true;
+                };
+                this.l->err_unsup(n->span, join2(*this.l->a, libAether::v0::str::from_cstr("slice member `"), mnm, libAether::v0::str::from_cstr("`")));
+                return false;
+            };
+            if bt < this.l->m->types_len && this.l->m->types[usize(bt)].kind == ir::TypeKind::TK_Array && this.l->m->types[usize(bt)].length > 0 && view_eq_cstr(trim_sv(n->text), "length") {
+                u32 u64ty = this.ensure_simple_type(ir::TypeKind::TK_U64);
+                u32 ltmp = this.l->add_temp(u64ty, n->span);
+                ir::IrInst la = ir::inst_empty(ir::InstKind::IK_Assign);
+                la.place = ir::place_local(ltmp);
+                la.rvalue = ir::rvalue_use(ir::operand_const((*this.l->m).add_value(*this.l->a, ir::value_int(u64ty, i64(this.l->m->types[usize(bt)].length)))));
+                this.l->emit_raw(this.l->cur_block, la, n->span);
+                out_place = ir::place_local(ltmp);
+                out_ty = u64ty;
+                return true;
+            };
+            if !this.is_struct_ty(bt) {
+                this.l->err_invalid(n->span, libAether::v0::str::from_cstr("member access on a non-struct type"));
+                return false;
+            };
+            i32 fi = this.struct_field_index(bt, n->text);
+            if fi < 0 {
+                u32 osi = this.struct_index_of_ty(bt);
+                if !ir::is_none(osi) && !ir::is_none(this.l->exprs.find_method(osi, libAether::v0::str::from_cstr("operator."))) {
+                    Val dv = this.lower_op_dot_call(base, n->text, osi, n->span);
+                    if this.l->failed { return false; };
+                    if this.is_ref_ty(dv.ty) && extract_place(dv, out_place) {
+                        this.place_append_proj(out_place, ir::projection_deref());
+                        out_ty = this.l->m->types[usize(dv.ty)].data;
+                        return true;
+                    };
+                    this.l->err_unsup(n->span, libAether::v0::str::from_cstr("operator. result without a reference"));
+                    return false;
+                };
+                libAether::TL::String::View msg = join2(*this.l->a, libAether::v0::str::from_cstr("field `"), n->text, libAether::v0::str::from_cstr("`"));
+                this.l->err_unsup(n->span, msg);
+                return false;
+            };
+            this.place_append_proj(bp, ir::projection_field(u32(fi)));
+            out_place = bp;
+            out_ty = this.place_type_of(bp);
+            return true;
+        };
+        libAether::TL::String::View msg = libAether::v0::str::from_cstr("this assignment target");
+        this.l->err_unsup(n->span, msg);
+        return false;
+    };
+
+};
+
+};
+

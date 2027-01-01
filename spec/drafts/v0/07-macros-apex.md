@@ -8,7 +8,7 @@ APEX. Details are `[proposed]` / `[open]`.
 ## Context
 
 APEX means Aether Parsing Expression. It is a typed, PEG-like pattern system.
-See `C:\Claude-Memory\projects\apex-spec.md`. It can describe patterns and
+See `spec/apex-spec.md`. It can describe patterns and
 structured text with typed slots, forward references, lazy repetition and
 `where` constraints. A future standalone Aether/APEX library is planned.
 

@@ -5,13 +5,20 @@ set -e
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-CATPP_BIN="${CATPP:-./build/catpp.exe}"
-if [ ! -f "$CATPP_BIN" ]; then
+if [ ! -f build/catpp.exe ]; then
     bash build.sh
 fi
 
+TRACE_FLAGS=()
+for arg in "$@"; do
+    case "$arg" in
+        --progress|--progress=json|--profile|--profile=json) TRACE_FLAGS+=("$arg") ;;
+        *) echo "lsp/build.sh: unknown option: $arg" >&2; exit 2 ;;
+    esac
+done
+
 mkdir -p build/lsp
-"$CATPP_BIN" lsp/src/main.xpp -g AetherC --emit-single -o build/lsp/main.c
-"${CC:-gcc}" -std=c11 -fno-asynchronous-unwind-tables -fno-stack-protector -fno-ident -pipe \
+./build/catpp.exe check --emit c --use-c --single "${TRACE_FLAGS[@]}" -o build/lsp/main.c lsp/src/main.xpp
+gcc -std=c11 -fno-asynchronous-unwind-tables -fno-stack-protector -fno-ident -pipe \
     build/lsp/main.c lsp/support.c -o build/xpp-lsp.exe
 echo "built build/xpp-lsp.exe"

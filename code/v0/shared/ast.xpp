@@ -18,7 +18,7 @@
 //   extension          text = name; children: function (value = section)
 //   extend             text = target type; children: ident/path (extension names)
 //   function           text = name, text2 = return type text,
-//                      value = 0 plain, 1 require, 2 provide, 3 define
+//                      value = 0 plain, 1 required, 2 provided, 3 defined
 //                      children: type_param*, param*, block?
 //   param              text = name, text2 = type text ("..." for variadic)
 //   type_param         text = name, text2 = constraint text ("type" or a type)
@@ -132,7 +132,12 @@ pub enum NodeKind {
     Capture,
     TraitApply,
     Contract,
-    Suspend
+    Suspend,
+    Export,
+    Discard,
+    Defer,
+    DeferGroup,
+    Where
 };
 
 pub enum struct FoldedValue {
@@ -170,10 +175,22 @@ pub struct NodeFlags {
     bool is_paren;
     bool is_override;
     bool is_default_variant;
+    // A block whose `return` yields the block's value.
+    bool is_block_used;
+    // Synthetic foreach break count was adjusted for the wrapping switch.
+    bool foreach_break_adjusted;
     // Transient analysis markers; never serialized to the cache.
     bool proc_ast_done;
     bool proc_op_walk;
     bool proc_op_lower;
+    bool checked_index_proven;
+    // This member's `where` condition is false for the current instantiation.
+    bool where_absent;
+    // Marked safe by an enclosing `safe { ... }` declaration block.
+    bool safe_decl;
+    // Item hints: `#packed` on a struct and the presence of a `#` hint.
+    bool is_packed;
+    bool is_hint;
     // Raw layer code: 0 = no layer, N+1 = layer N (wraps modulo 256).
     u8 layer;
 };
@@ -224,14 +241,7 @@ pub struct AstUnit {
         public:
     bool push(libAether::v0::alloc::Arena& a, AstNode node) {
         using this;
-        AstNode* p = nodes;
-        usize l = len;
-        usize c = cap;
-        if !libAether::v0::vec::append<AstNode>(a, &p, l, c, node, 128) { return false; };
-        nodes = p;
-        len = l;
-        cap = c;
-        return true;
+        return libAether::v0::vec::append<AstNode>(a, &nodes, len, cap, node, 128);
     };
 
     void init() {
@@ -375,6 +385,16 @@ pub struct AstUnit {
         if n != null { n->flags.is_safe = true; };
     };
 
+    void set_safe_decl(u32 id) {
+        AstNode* n = this.get(id);
+        if n != null { n->flags.safe_decl = true; };
+    };
+
+    void set_packed(u32 id) {
+        AstNode* n = this.get(id);
+        if n != null { n->flags.is_packed = true; };
+    };
+
     void set_proof(u32 id) {
         AstNode* n = this.get(id);
         if n != null { n->flags.is_proof = true; };
@@ -383,7 +403,7 @@ pub struct AstUnit {
     void set_layer(u32 id, u32 layer) {
         AstNode* n = this.get(id);
         if n != null {
-            if layer > 0 { n->flags.layer = u8((layer + 1) % 256); } else { n->flags.layer = 0; };
+            if layer > 0 { n->flags.layer = u8((layer + 1) % 256)!; } else { n->flags.layer = 0; };
         };
     };
 
@@ -515,9 +535,15 @@ pub NodeFlags node_flags_empty() {
         .is_paren = false,
         .is_override = false,
         .is_default_variant = false,
+        .is_block_used = false,
+        .foreach_break_adjusted = false,
+        .safe_decl = false,
         .proc_ast_done = false,
         .proc_op_walk = false,
         .proc_op_lower = false,
+        .checked_index_proven = false,
+        .is_packed = false,
+        .is_hint = false,
         .layer = 0
     };
 };
@@ -584,5 +610,214 @@ pub u8 ast_diag_apply(AstUnit& u, u32 target, u32 code, u8 sev) {
         guard = guard + 1;
     };
     return sev;
+};
+
+// Finds the first `return` expression under a block/branch, without entering
+// nested functions or lambdas.
+pub u32 ast_find_return_expr(AstUnit& u, u32 id, u32 depth) {
+    if id == 0 || depth > 64 { return 0; };
+    AstNode* n = u.get(id);
+    if n == null { return 0; };
+    if n->kind == NodeKind::Return { return n->first_child; };
+    if n->kind == NodeKind::Function || n->kind == NodeKind::Lambda { return 0; };
+    u32 ch = n->first_child;
+    while ch != 0 {
+        AstNode* c = u.get(ch);
+        if c == null { return 0; };
+        u32 r = ast_find_return_expr(u, ch, depth + 1);
+        if r != 0 { return r; };
+        ch = c->next_sibling;
+    };
+    return 0;
+};
+
+// Adjusts break counts in a foreach body copied under a synthetic switch so
+// breaks that targeted the foreach loop also leave that switch.
+pub void ast_adjust_foreach_breaks(AstUnit& u, u32 id, u32 depth) {
+    if id == 0 { return; };
+    AstNode* n = u.get(id);
+    if n == null { return; };
+    if n->kind == NodeKind::Break {
+        if n->flags.foreach_break_adjusted { return; };
+        u64 cnt = n->payload;
+        if cnt == 0 { cnt = 1; };
+        if cnt > u64(depth) { n->payload = cnt + 1; };
+        n->flags.foreach_break_adjusted = true;
+        return;
+    };
+    let is_loop = n->kind == NodeKind::While || n->kind == NodeKind::For || n->kind == NodeKind::Switch;
+    u32 nd = depth;
+    if is_loop { nd = nd + 1; };
+    u32 ch = n->first_child;
+    while ch != 0 {
+        AstNode* c = u.get(ch);
+        if c == null { return; };
+        ast_adjust_foreach_breaks(u, ch, nd);
+        ch = c->next_sibling;
+    };
+};
+
+// Builds `{ let it = y.iter(); while true { let opt = it.next();
+// switch opt { Some: { let x = opt.value; body }; None: { break(2); }; }; }; }`.
+pub u32 ast_build_foreach_iter_block(AstUnit& u, libAether::v0::alloc::Arena& a, u32 id, source::Span sp, libAether::TL::String::View vname, u32 iterable_id, u32 body_id) {
+    text::TextBuf itb;
+    itb.str(a, "__fe_it_");
+    itb.add_u32(a, id);
+    libAether::TL::String::View itn = itb.view();
+    text::TextBuf opb;
+    opb.str(a, "__fe_opt_");
+    opb.add_u32(a, id);
+    libAether::TL::String::View opn = opb.view();
+    libAether::TL::String::View empty = libAether::v0::str::from_cstr("");
+    libAether::TL::String::View some_n = libAether::v0::str::from_cstr("Value");
+    libAether::TL::String::View none_n = libAether::v0::str::from_cstr("Empty");
+    libAether::TL::String::View field_n = libAether::v0::str::from_cstr("val");
+    // Pick the variant and payload names of the program's `Option` type
+    // (`Some`/`None` or amendment 005 `Value`/`Empty`).
+    let scan_i = 1;
+    while scan_i <= u.len {
+        ast::AstNode* en = u.get(u32(scan_i));
+        if en != null && en->kind == NodeKind::EnumStruct {
+            libAether::TL::String::View nm = en->text;
+            libAether::TL::String::View tail = nm;
+            let k = nm.length;
+            while k > 1 {
+                if u8(nm.data[k - 1])! == 58 && u8(nm.data[k - 2])! == 58 {
+                    tail = libAether::v0::str::slice(nm, k, nm.length);
+                    break;
+                };
+                k = k - 1;
+            };
+            if libAether::v0::str::eq(tail, libAether::v0::str::from_cstr("Option")) {
+                u32 vch = en->first_child;
+                while vch != 0 {
+                    ast::AstNode* vn = u.get(vch);
+                    if vn == null { break; };
+                    if vn->kind == NodeKind::Variant {
+                        if libAether::v0::str::eq(vn->text, libAether::v0::str::from_cstr("Value")) {
+                            some_n = libAether::v0::str::from_cstr("Value");
+                            none_n = libAether::v0::str::from_cstr("Empty");
+                        } else if libAether::v0::str::eq(vn->text, libAether::v0::str::from_cstr("Some")) {
+                            some_n = libAether::v0::str::from_cstr("Some");
+                            none_n = libAether::v0::str::from_cstr("None");
+                        };
+                        if libAether::v0::str::eq(vn->text, some_n) && vn->first_child != 0 {
+                            ast::AstNode* fn0 = u.get(vn->first_child);
+                            if fn0 != null && fn0->kind == NodeKind::Field { field_n = fn0->text; };
+                        };
+                    };
+                    vch = vn->next_sibling;
+                };
+                break;
+            };
+        };
+        scan_i = scan_i + 1;
+    };
+    u32 blk = u.new_node(a, NodeKind::Block, sp, empty, empty);
+    u32 letit = u.new_node(a, NodeKind::Let, sp, itn, empty);
+    u32 callee_it = u.new_node(a, NodeKind::Member, sp, libAether::v0::str::from_cstr("iter"), empty);
+    u.append(callee_it, iterable_id);
+    u32 call_it = u.new_node(a, NodeKind::Call, sp, empty, empty);
+    u.append(call_it, callee_it);
+    u.append(letit, call_it);
+    u.append(blk, letit);
+    u32 cond = u.new_node(a, NodeKind::BoolLit, sp, libAether::v0::str::from_cstr("true"), empty);
+    u.set_payload(cond, 1);
+    u32 wh = u.new_node(a, NodeKind::While, sp, empty, empty);
+    u.append(wh, cond);
+    u32 wbody = u.new_node(a, NodeKind::Block, sp, empty, empty);
+    u32 letopt = u.new_node(a, NodeKind::Let, sp, opn, empty);
+    u32 itid = u.new_node(a, NodeKind::Ident, sp, itn, empty);
+    u32 callee_nx = u.new_node(a, NodeKind::Member, sp, libAether::v0::str::from_cstr("next"), empty);
+    u.append(callee_nx, itid);
+    u32 call_nx = u.new_node(a, NodeKind::Call, sp, empty, empty);
+    u.append(call_nx, callee_nx);
+    u.append(letopt, call_nx);
+    u.append(wbody, letopt);
+    u32 sw = u.new_node(a, NodeKind::Switch, sp, empty, empty);
+    u32 optid = u.new_node(a, NodeKind::Ident, sp, opn, empty);
+    u.append(sw, optid);
+    u32 cs = u.new_node(a, NodeKind::Case, sp, some_n, empty);
+    u32 some = u.new_node(a, NodeKind::Block, sp, empty, empty);
+    u32 letx = u.new_node(a, NodeKind::Let, sp, vname, empty);
+    u32 optid2 = u.new_node(a, NodeKind::Ident, sp, opn, empty);
+    u32 valf = u.new_node(a, NodeKind::Member, sp, field_n, empty);
+    u.append(valf, optid2);
+    u.append(letx, valf);
+    u.append(some, letx);
+    if body_id != 0 {
+        ast_adjust_foreach_breaks(u, body_id, 0);
+        u.append(some, body_id);
+    };
+    u.append(cs, some);
+    u.append(sw, cs);
+    u32 cn = u.new_node(a, NodeKind::Case, sp, none_n, empty);
+    u32 none = u.new_node(a, NodeKind::Block, sp, empty, empty);
+    u32 br = u.new_node(a, NodeKind::Break, sp, empty, empty);
+    u.set_payload(br, 2);
+    u.append(none, br);
+    u.append(cn, none);
+    u.append(sw, cn);
+    u.append(wbody, sw);
+    u.append(wh, wbody);
+    u.append(blk, wh);
+    return blk;
+};
+
+// Builds `{ let arr = y; u64 i = 0; while i < arr.length {
+// let x = arr[i]; i = i + 1; body }; }`.
+pub u32 ast_build_foreach_array_block(AstUnit& u, libAether::v0::alloc::Arena& a, u32 id, source::Span sp, libAether::TL::String::View vname, u32 iterable_id, u32 body_id) {
+    text::TextBuf arb;
+    arb.str(a, "__fe_arr_");
+    arb.add_u32(a, id);
+    libAether::TL::String::View arn = arb.view();
+    text::TextBuf ixb;
+    ixb.str(a, "__fe_idx_");
+    ixb.add_u32(a, id);
+    libAether::TL::String::View ixn = ixb.view();
+    libAether::TL::String::View empty = libAether::v0::str::from_cstr("");
+    u32 blk = u.new_node(a, NodeKind::Block, sp, empty, empty);
+    u32 letarr = u.new_node(a, NodeKind::Let, sp, arn, empty);
+    u.append(letarr, iterable_id);
+    u.append(blk, letarr);
+    u32 leti = u.new_node(a, NodeKind::Let, sp, ixn, libAether::v0::str::from_cstr("u64"));
+    u32 zero = u.new_node(a, NodeKind::IntLit, sp, libAether::v0::str::from_cstr("0"), empty);
+    u.set_payload(zero, 0);
+    u.append(leti, zero);
+    u.append(blk, leti);
+    u32 cond = u.new_node(a, NodeKind::Binary, sp, libAether::v0::str::from_cstr("<"), empty);
+    u32 ixl = u.new_node(a, NodeKind::Ident, sp, ixn, empty);
+    u32 arrlen = u.new_node(a, NodeKind::Member, sp, libAether::v0::str::from_cstr("length"), empty);
+    u32 arri = u.new_node(a, NodeKind::Ident, sp, arn, empty);
+    u.append(arrlen, arri);
+    u.append(cond, ixl);
+    u.append(cond, arrlen);
+    u32 wh = u.new_node(a, NodeKind::While, sp, empty, empty);
+    u.append(wh, cond);
+    u32 wbody = u.new_node(a, NodeKind::Block, sp, empty, empty);
+    u32 letx = u.new_node(a, NodeKind::Let, sp, vname, empty);
+    u32 idxn = u.new_node(a, NodeKind::Index, sp, empty, empty);
+    u.set_payload(idxn, 1);
+    u32 arrb = u.new_node(a, NodeKind::Ident, sp, arn, empty);
+    u32 idxi = u.new_node(a, NodeKind::Ident, sp, ixn, empty);
+    u.append(idxn, arrb);
+    u.append(idxn, idxi);
+    u.append(letx, idxn);
+    u.append(wbody, letx);
+    u32 asn = u.new_node(a, NodeKind::Assign, sp, libAether::v0::str::from_cstr("="), empty);
+    u32 tgt = u.new_node(a, NodeKind::Ident, sp, ixn, empty);
+    u32 inc = u.new_node(a, NodeKind::Binary, sp, libAether::v0::str::from_cstr("+"), empty);
+    u32 ixv = u.new_node(a, NodeKind::Ident, sp, ixn, empty);
+    u32 one = u.new_node(a, NodeKind::IntLit, sp, libAether::v0::str::from_cstr("1"), empty);
+    u.set_payload(one, 1);
+    u.append(inc, ixv);
+    u.append(inc, one);
+    u.append(asn, tgt);
+    u.append(asn, inc);
+    u.append(wbody, asn);
+    if body_id != 0 { u.append(wbody, body_id); };
+    u.append(wh, wbody);
+    u.append(blk, wh);
+    return blk;
 };
 };

@@ -21,7 +21,7 @@ libAether::TL::String::View selection_range(libAether::v0::alloc::Arena& a, quer
     return b.view();
 };
 
-void append_completion_symbol(libAether::v0::alloc::Arena& a, text::TextBuf& b, query::Doc& d, query::Symbol& s, bool& first, usize& count) {
+void append_completion_symbol(Workspace& ws, libAether::v0::alloc::Arena& a, text::TextBuf& b, query::Doc& d, query::Symbol& s, bool& first, usize& count) {
     if count >= usize(MAX_ITEMS) { return; };
     if !first { b.putc(a, ','); };
     first = false;
@@ -61,9 +61,10 @@ void append_completion_symbol(libAether::v0::alloc::Arena& a, text::TextBuf& b, 
             };
         };
     };
-    if s.doc.length > 0 {
+    let sdoc = symbol_doc_fallback(ws, d, s);
+    if sdoc.length > 0 {
         jw.str(a, b, ",\"documentation\":{\"kind\":\"markdown\",\"value\":");
-        jw.sv(a, b, s.doc);
+        jw.sv(a, b, sdoc);
         jw.str(a, b, "}");
     };
     if s.readonly {
@@ -98,7 +99,7 @@ libAether::TL::String::View owner_before(libAether::TL::String::View before, u32
     while end > 0 && (before.data[end - 1] == 32 || before.data[end - 1] == 9) { end = end - 1; };
     let start = end;
     while start > 0 {
-        let c = u8(before.data[start - 1]);
+        let c = u8(before.data[start - 1])!;
         if (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 { start = start - 1; }
         else { break; };
     };
@@ -114,11 +115,15 @@ bool starts_prefix(libAether::TL::String::View s, libAether::TL::String::View p)
 };
 
 bool is_keyword_name(libAether::TL::String::View s) {
-    return token::token_is_keyword(s) || seqc(s, "trait");
+    return token::token_is_keyword(s) || seqc(s, "trait") || seqc(s, "where") || seqc(s, "operator");
 };
 
 bool is_decl_keyword(libAether::TL::String::View s) {
     return is_keyword_name(s);
+};
+
+bool is_block_trait_keyword(libAether::TL::String::View s) {
+    return seqc(s, "public") || seqc(s, "required") || seqc(s, "provided") || seqc(s, "defined");
 };
 
 libAether::TL::String::View keyword_table(u32 idx) {
@@ -147,7 +152,7 @@ libAether::TL::String::View keyword_table(u32 idx) {
     if idx == 22 { return csv("by"); }
     if idx == 23 { return csv("module"); }
     if idx == 24 { return csv("namespace"); }
-    if idx == 25 { return csv("define"); }
+    if idx == 25 { return csv("export"); }
     if idx == 26 { return csv("import"); }
     if idx == 27 { return csv("use"); }
     if idx == 28 { return csv("as"); }
@@ -159,8 +164,8 @@ libAether::TL::String::View keyword_table(u32 idx) {
     if idx == 34 { return csv("private"); }
     if idx == 35 { return csv("pub"); }
     if idx == 36 { return csv("discard"); }
-    if idx == 37 { return csv("require"); }
-    if idx == 38 { return csv("provide"); }
+    if idx == 37 { return csv("required"); }
+    if idx == 38 { return csv("provided"); }
     if idx == 39 { return csv("lax"); }
     if idx == 40 { return csv("true"); }
     if idx == 41 { return csv("false"); }
@@ -173,17 +178,99 @@ libAether::TL::String::View keyword_table(u32 idx) {
     if idx == 48 { return csv("alignof"); }
     if idx == 49 { return csv("typeof"); }
     if idx == 50 { return csv("emit"); }
+    if idx == 51 { return csv("defined"); }
+    if idx == 52 { return csv("where"); }
+    if idx == 53 { return csv("defer"); }
+    if idx == 54 { return csv("safe"); }
     return esv();
 };
 
-void emit_completion_for_owner(Workspace& s, libAether::v0::alloc::Arena& a, libAether::TL::String::View owner_qname, libAether::TL::String::View prefix, text::TextBuf& b, bool& first, usize& count) {
+libAether::TL::String::View hint_name(u32 idx) {
+    if idx == 0 { return csv("#packed"); }
+    if idx == 1 { return csv("#test"); }
+    if idx == 2 { return csv("#pure"); }
+    if idx == 3 { return csv("#reads"); }
+    return csv("#res");
+};
+
+libAether::TL::String::View hint_detail(u32 idx) {
+    if idx == 0 { return csv("item hint: pack a struct without padding"); }
+    if idx == 1 { return csv("item hint: mark a function as a test"); }
+    if idx == 2 { return csv("item hint: extern(\"C\") function is pure"); }
+    if idx == 3 { return csv("item hint: files a test reads"); }
+    return csv("compiler name: contract result value");
+};
+
+libAether::TL::String::View core_builtin_name(u32 idx) {
+    if idx == 0 { return csv("trap"); }
+    if idx == 1 { return csv("assert"); }
+    if idx == 2 { return csv("todo"); }
+    return csv("unreachable");
+};
+
+libAether::TL::String::View core_builtin_detail(u32 idx) {
+    if idx == 0 { return csv("Aether::Core function: always traps"); }
+    if idx == 1 { return csv("Aether::Core function: trap when condition is false"); }
+    if idx == 2 { return csv("Aether::Core function: traps and warns that it remains"); }
+    return csv("Aether::Core function: traps unless proven unreachable");
+};
+
+libAether::TL::String::View core_builtin_snippet(u32 idx) {
+    if idx == 0 { return csv("trap(\"${1:msg}\")$0"); }
+    if idx == 1 { return csv("assert(${1:cond}, \"${2:msg}\")$0"); }
+    if idx == 2 { return csv("todo(\"${1:msg}\")$0"); }
+    return csv("unreachable(\"${1:msg}\")$0");
+};
+
+void emit_core_builtin_completions(libAether::TL::String::View prefix, libAether::v0::alloc::Arena& a, text::TextBuf& b, bool& first, usize& count) {
+    for (u32 k = 0; k < 4; k = k + 1) {
+        let nm = core_builtin_name(k);
+        if !starts_prefix(nm, prefix) { continue; };
+        if count >= 300 { return; };
+        if !first { b.putc(a, ','); };
+        first = false;
+        count = count + 1;
+        jw.str(a, b, "{\"label\":");
+        jw.sv(a, b, nm);
+        jw.str(a, b, ",\"kind\":3,\"detail\":");
+        jw.sv(a, b, core_builtin_detail(k));
+        jw.str(a, b, ",\"sortText\":");
+        jw.sv(a, b, nm);
+        jw.str(a, b, ",\"insertText\":");
+        jw.sv(a, b, core_builtin_snippet(k));
+        jw.str(a, b, ",\"insertTextFormat\":2}");
+    };
+};
+
+void emit_completion_for_owner(Workspace& s, libAether::v0::alloc::Arena& a, libAether::TL::String::View owner_qname, libAether::TL::String::View prefix, text::TextBuf& b, bool& first, usize& count, bool pub_only) {
+    owner_qname = canonical_export_qname(s, owner_qname, 0);
     for (usize di = 0; di < s.docs.len; di = di + 1) {
         query::Doc& od = s.docs.data[di];
         for (usize i = 0; i < od.sym_count; i = i + 1) {
             query::Symbol* m = &od.syms[i];
             if !seq(m->scope, owner_qname) { continue; };
+            if pub_only && (m->flags & query::SF_PUB) == 0 { continue; };
             if m->name.length == 0 || !starts_prefix(m->name, prefix) { continue; };
-            append_completion_symbol(a, b, od, *m, first, count);
+            append_completion_symbol(s, a, b, od, *m, first, count);
+            if count >= usize(MAX_ITEMS) { return; };
+        };
+    };
+    for (usize di = 0; di < s.docs.len; di = di + 1) {
+        query::Doc& od = s.docs.data[di];
+        for (usize ei = 0; ei < od.export_count; ei = ei + 1) {
+            libAether::TL::String::View es = od.exports[ei].scope;
+            libAether::TL::String::View ep = od.exports[ei].path;
+            if !seq(canonical_export_qname(s, es, 0), owner_qname) { continue; };
+            libAether::TL::String::View alias = last_qname_seg(ep);
+            if alias.length == 0 || !starts_prefix(alias, prefix) { continue; };
+            libAether::TL::String::View target = resolve_export_target(s, s.meta, es, ep, 0);
+            if target.length == 0 { continue; };
+            SymRef tr = lookup_pub_qname(s, target, 1);
+            if !tr.ok { continue; };
+            query::Doc& td = s.docs.data[usize(tr.doc)];
+            query::Symbol& ts = td.syms[usize(tr.sym)];
+            if ts.kind != query::SK_MODULE && ts.kind != query::SK_NAMESPACE { continue; };
+            append_completion_symbol(s, a, b, td, ts, first, count);
             if count >= usize(MAX_ITEMS) { return; };
         };
     };
@@ -219,7 +306,8 @@ void emit_completion_for_owner(Workspace& s, libAether::v0::alloc::Arena& a, lib
                             for (usize xi = 0; xi < xd.sym_count; xi = xi + 1) {
                                 query::Symbol* m = &xd.syms[xi];
                                 if !seq(m->scope, es.qname) || m->name.length == 0 || !starts_prefix(m->name, prefix) { continue; };
-                                append_completion_symbol(a, b, xd, *m, first, count);
+                                if pub_only && (m->flags & query::SF_PUB) == 0 { continue; };
+                                append_completion_symbol(s, a, b, xd, *m, first, count);
                                 if count >= usize(MAX_ITEMS) { return; };
                             };
                         };
@@ -229,6 +317,36 @@ void emit_completion_for_owner(Workspace& s, libAether::v0::alloc::Arena& a, lib
             };
         };
     };
+};
+
+bool block_trait_context(query::Doc& d, u32 before_off) {
+    usize pi = query::token_lower_bound(d, before_off);
+    if pi <= 1 { return true; };
+    token::Token prev = d.tokens.items[pi - 1];
+    if prev.kind == token::TokenKind::LBrace || prev.kind == token::TokenKind::RBrace || prev.kind == token::TokenKind::Semi { return true; };
+    return false;
+};
+
+bool old_colon_section_context(query::Doc& d, u32 before_off) {
+    usize pi = query::token_lower_bound(d, before_off);
+    if pi < 2 { return false; };
+    token::Token prev = d.tokens.items[pi - 1];
+    if prev.kind != token::TokenKind::Colon { return false; };
+    token::Token lab = d.tokens.items[pi - 2];
+    if lab.kind != token::TokenKind::Ident { return false; };
+    return seqc(lab.text, "public") || seqc(lab.text, "private") || seqc(lab.text, "require") || seqc(lab.text, "provide") || seqc(lab.text, "define");
+};
+
+libAether::TL::String::View completion_chain_qname(libAether::v0::alloc::Arena& a, query::Doc& d, usize start, usize end) {
+    text::TextBuf qb;
+    qb.init();
+    let k = start;
+    while k <= end && k < d.tokens.len {
+        if k > start { qb.str(a, "::"); }
+        qb.view_add(a, d.tokens.items[k].text);
+        k = k + 2;
+    };
+    return qb.view();
 };
 
 pub libAether::TL::String::View completion_json(Workspace& s, libAether::v0::alloc::Arena& a, json::JVal params) {
@@ -241,10 +359,35 @@ pub libAether::TL::String::View completion_json(Workspace& s, libAether::v0::all
     u32 off = query::pos_offset(d.text, u32(json::jint(json::jget(posj, "line"), 0)), u32(json::jint(json::jget(posj, "character"), 0)));
     libAether::TL::String::View prefix = esv();
     let owner_end = off;
+    let hash_ctx = false;
     token::Token tk = query::token_at(d, off);
     if tk.kind == token::TokenKind::Ident && tk.span.start <= off && off <= tk.span.end {
         prefix = libAether::v0::str::slice(tk.text, 0, usize(off - tk.span.start));
         owner_end = tk.span.start;
+    } else if tk.kind == token::TokenKind::HashIdent && tk.span.start <= off && off <= tk.span.end {
+        prefix = libAether::v0::str::slice(tk.text, 0, usize(off - tk.span.start));
+        hash_ctx = true;
+    };
+    if hash_ctx {
+        text::TextBuf hb;
+        hb.init();
+        jw.str(a, hb, "{\"isIncomplete\":true,\"items\":[");
+        let hf = true;
+        for (u32 hi = 0; hi < 5; hi = hi + 1) {
+            let hn = hint_name(hi);
+            if !starts_prefix(hn, prefix) { continue; };
+            if !hf { hb.putc(a, ','); };
+            hf = false;
+            jw.str(a, hb, "{\"label\":");
+            jw.sv(a, hb, hn);
+            jw.str(a, hb, ",\"kind\":14,\"detail\":");
+            jw.sv(a, hb, hint_detail(hi));
+            jw.str(a, hb, ",\"sortText\":");
+            jw.sv(a, hb, hn);
+            jw.str(a, hb, "}");
+        };
+        jw.str(a, hb, "]}");
+        return hb.view();
     };
     libAether::TL::String::View owner_text = libAether::v0::str::slice(d.text, 0, owner_end);
     u32 sep = preceding_separator(owner_text);
@@ -263,7 +406,12 @@ pub libAether::TL::String::View completion_json(Workspace& s, libAether::v0::all
                     SymRef owner = resolve_chain_range(s, d, didx, chain_start, chain_end, true);
                     if owner.ok {
                         query::Symbol& os = s.docs.data[usize(owner.doc)].syms[usize(owner.sym)];
-                        if is_named_container_kind(os.kind) { emit_completion_for_owner(s, a, os.qname, prefix, b, first, count); };
+                        if is_named_container_kind(os.kind) {
+                            libAether::TL::String::View rawq = completion_chain_qname(a, d, chain_start, chain_end);
+                            let via_export = !seq(canonical_export_qname(s, rawq, 0), rawq);
+                            let pub_only = via_export || os.kind == query::SK_MODULE || os.kind == query::SK_NAMESPACE;
+                            emit_completion_for_owner(s, a, os.qname, prefix, b, first, count, pub_only);
+                        };
                     };
                 };
             };
@@ -283,21 +431,15 @@ pub libAether::TL::String::View completion_json(Workspace& s, libAether::v0::all
                             query::Symbol& rs = rd.syms[usize(rr.sym)];
                             if rs.kind == query::SK_VARIABLE && rs.anon_c8 && sv_starts(rs.detail, "anonymous type ") { owner_q = rs.qname; }
                             else if rs.kind == query::SK_VARIABLE && rs.anon_c8 { c8_anon = true; }
-                            else if is_type_kind(rs.kind) || rs.kind == query::SK_EXTENSION || rs.kind == query::SK_TRAIT { owner_q = rs.qname; }
-                            else {
-                                let ty = symbol_type_text(rs);
-                                if ty.length > 0 {
-                                    SymRef tr = resolve_type_symbol(s, rd, rr.doc, ty);
-                                    if tr.ok { owner_q = s.docs.data[usize(tr.doc)].syms[usize(tr.sym)].qname; };
-                                };
-                            };
+                            else { owner_q = type_owner_qname(s, rd, rr.doc, rs, 0); };
                         };
                     };
                 };
                 if c8_anon {
                     let names = ["data", "length"];
                     for (usize i = 0; i < 2; i = i + 1) {
-                        let nm = csv(names[i]);
+                        // .data keeps raw pointer access; checked Result<View, u32> is not available here.
+                        let nm = csv(names.data[i]);
                         if !starts_prefix(nm, prefix) { continue; };
                         if !first { b.putc(a, ','); };
                         first = false;
@@ -306,30 +448,36 @@ pub libAether::TL::String::View completion_json(Workspace& s, libAether::v0::all
                         jw.str(a, b, ",\"kind\":10,\"detail\":\"anonymous field\"}");
                     };
                 } else if owner_q.length > 0 {
-                    emit_completion_for_owner(s, a, owner_q, prefix, b, first, count);
+                    emit_completion_for_owner(s, a, owner_q, prefix, b, first, count, false);
                 };
             };
         };
     } else {
-        for (u32 k = 0; k < 51; k = k + 1) {
-            let kw = keyword_table(k);
-            if !starts_prefix(kw, prefix) { continue; };
-            if count >= 300 { break; };
-            if !first { b.putc(a, ','); };
-            first = false;
-            count = count + 1;
-            jw.str(a, b, "{\"label\":");
-            jw.sv(a, b, kw);
-            jw.str(a, b, ",\"kind\":14,\"detail\":\"X++ keyword\",\"sortText\":");
-            jw.sv(a, b, kw);
-            jw.str(a, b, "}");
+        let trait_ok = block_trait_context(d, u32(owner_end));
+        let old_colon = old_colon_section_context(d, u32(owner_end));
+        if !old_colon {
+            for (u32 k = 0; k < 55; k = k + 1) {
+                let kw = keyword_table(k);
+                if !starts_prefix(kw, prefix) { continue; };
+                if (is_block_trait_keyword(kw) && !trait_ok) { continue; };
+                if count >= 300 { break; };
+                if !first { b.putc(a, ','); };
+                first = false;
+                count = count + 1;
+                jw.str(a, b, "{\"label\":");
+                jw.sv(a, b, kw);
+                jw.str(a, b, ",\"kind\":14,\"detail\":\"X++ keyword\",\"sortText\":");
+                jw.sv(a, b, kw);
+                jw.str(a, b, "}");
+            };
+            emit_core_builtin_completions(prefix, a, b, first, count);
         };
         for (usize di = 0; di < s.docs.len; di = di + 1) {
             query::Doc& od = s.docs.data[di];
             for (usize i = 0; i < od.sym_count; i = i + 1) {
                 query::Symbol* sym = &od.syms[i];
                 if !starts_prefix(sym->name, prefix) { continue; };
-                append_completion_symbol(a, b, od, *sym, first, count);
+                append_completion_symbol(s, a, b, od, *sym, first, count);
                 if count >= usize(MAX_ITEMS) { break; };
             };
             if count >= 300 { break; };

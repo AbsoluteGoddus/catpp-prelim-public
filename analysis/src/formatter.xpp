@@ -30,7 +30,7 @@ bool is_control_kw(libAether::TL::String::View t) {
     if util::seqc(t, "if") || util::seqc(t, "for") || util::seqc(t, "while") || util::seqc(t, "switch") || util::seqc(t, "match") || util::seqc(t, "catch") { return true; };
     return false;
 };
-bool is_builtin_type(libAether::TL::String::View t) {
+bool fmt_is_builtin_type(libAether::TL::String::View t) {
     if util::seqc(t, "u8") || util::seqc(t, "u16") || util::seqc(t, "u32") || util::seqc(t, "u64") { return true; };
     if util::seqc(t, "i8") || util::seqc(t, "i16") || util::seqc(t, "i32") || util::seqc(t, "i64") { return true; };
     if util::seqc(t, "f32") || util::seqc(t, "f64") || util::seqc(t, "bool") || util::seqc(t, "c8") || util::seqc(t, "void") || util::seqc(t, "usize") || util::seqc(t, "let") || util::seqc(t, "type") || util::seqc(t, "str") { return true; };
@@ -38,13 +38,13 @@ bool is_builtin_type(libAether::TL::String::View t) {
 };
 bool starts_upper(libAether::TL::String::View t) {
     if t.length == 0 { return false; };
-    let c = u8(t.data[0]);
+    let c = u8(t.data[0])!;
     return c >= 65 && c <= 90;
 };
 bool is_type_like(libAether::TL::String::View t) {
-    if is_builtin_type(t) { return true; };
+    if fmt_is_builtin_type(t) { return true; };
     if starts_upper(t) { return true; };
-    if util::seqc(t, "pub") || util::seqc(t, "comptime") || util::seqc(t, "struct") || util::seqc(t, "class") || util::seqc(t, "enum") || util::seqc(t, "trait") || util::seqc(t, "module") || util::seqc(t, "namespace") || util::seqc(t, "extend") || util::seqc(t, "extension") { return true; };
+    if util::seqc(t, "pub") || util::seqc(t, "comptime") || util::seqc(t, "required") || util::seqc(t, "provided") || util::seqc(t, "defined") || util::seqc(t, "struct") || util::seqc(t, "class") || util::seqc(t, "enum") || util::seqc(t, "trait") || util::seqc(t, "module") || util::seqc(t, "namespace") || util::seqc(t, "extend") || util::seqc(t, "extension") { return true; };
     return false;
 };
 bool is_unary_pos(token::TokenKind pk, libAether::TL::String::View pt, bool hp) {
@@ -116,6 +116,137 @@ pub void fmt_flush(libAether::v0::alloc::Arena& a, FmtCtx& c) {
     c.at_line_start = true;
 };
 
+bool fmt_is_doc_comment(libAether::TL::String::View chunk) {
+    return chunk.length >= 3 && chunk.data[0] == '/' && chunk.data[1] == '*' && chunk.data[2] == '*';
+};
+
+bool fmt_doc_has_newline(libAether::TL::String::View chunk) {
+    for (usize i = 0; i < chunk.length; i = i + 1) {
+        if (chunk.data[i] == 10 || chunk.data[i] == 13) { return true; };
+    };
+    return false;
+};
+
+bool fmt_one_line_doc_valid(libAether::TL::String::View chunk) {
+    if fmt_doc_has_newline(chunk) { return false; };
+    if chunk.length < 7 { return false; };
+    if chunk.data[0] != '/' || chunk.data[1] != '*' || chunk.data[2] != '*' { return false; };
+    if chunk.data[chunk.length - 2] != '*' || chunk.data[chunk.length - 1] != '/' { return false; };
+    if chunk.data[3] != ' ' { return false; };
+    if chunk.data[chunk.length - 3] != ' ' { return false; };
+    let any = false;
+    for (usize i = 4; i + 3 < chunk.length; i = i + 1) {
+        if (chunk.data[i] != ' ' && chunk.data[i] != '\t') { any = true; break; };
+    };
+    return any;
+};
+
+void fmt_doc_put_indent(libAether::v0::alloc::Arena& a, text::TextBuf& b, i32 ind) {
+    let n = ind * 4;
+    if n < 0 { n = 0; };
+    for (i32 i = 0; i < n; i = i + 1) { b.putc(a, ' '); };
+};
+
+// Returns a slice with leading and trailing spaces/tabs/CR removed.
+libAether::TL::String::View fmt_doc_trim(libAether::TL::String::View s) {
+    let st = usize(0);
+    let en = s.length;
+    while st < en && (s.data[st] == ' ' || s.data[st] == '\t' || s.data[st] == 13) { st = st + 1; };
+    while en > st && (s.data[en - 1] == ' ' || s.data[en - 1] == '\t' || s.data[en - 1] == 13) { en = en - 1; };
+    return libAether::v0::str::slice(s, st, en);
+};
+
+// Build the canonical multi-line doc comment at indentation `ind`:
+//   /**
+//    * text
+//    */
+pub libAether::TL::String::View fmt_norm_doc(libAether::v0::alloc::Arena& a, libAether::TL::String::View chunk, i32 ind) {
+    libAether::v0::vec::Vec<libAether::TL::String::View> lines;
+    lines.init();
+    let closed = chunk.length >= 5 && chunk.data[chunk.length - 2] == '*' && chunk.data[chunk.length - 1] == '/';
+    if !closed || chunk.length < 5 { return chunk; };
+    // Split the chunk into lines. The first line starts with `/**`; the last
+    // line ends with `*/`.
+    let pos = usize(0);
+    let line_no = u32(0);
+    let total_lines = u32(1);
+    for (usize q = 0; q < chunk.length; q = q + 1) {
+        if (chunk.data[q] == 10) { total_lines = total_lines + 1; };
+    };
+    while pos <= chunk.length {
+        let nl = usize(chunk.length);
+        for (usize q = pos; q < chunk.length; q = q + 1) {
+            if (chunk.data[q] == 10) { nl = q; break; };
+        };
+        let raw = libAether::v0::str::slice(chunk, pos, nl);
+        let is_first = line_no == 0;
+        let is_last = line_no + 1 == total_lines;
+        let content = raw;
+        if is_first && is_last {
+            // Single line: strip `/**` and `*/`.
+            content = libAether::v0::str::slice(raw, 3, raw.length);
+            if content.length >= 2 && content.data[content.length - 2] == '*' && content.data[content.length - 1] == '/' {
+                content = libAether::v0::str::slice(content, 0, content.length - 2);
+            };
+            content = fmt_doc_trim(content);
+            if content.length > 0 && content.data[0] == '*' {
+                content = libAether::v0::str::slice(content, 1, content.length);
+                content = fmt_doc_trim(content);
+            };
+        } else if is_first {
+            content = libAether::v0::str::slice(raw, 3, raw.length);
+            content = fmt_doc_trim(content);
+            if content.length > 0 && content.data[0] == '*' {
+                content = libAether::v0::str::slice(content, 1, content.length);
+                content = fmt_doc_trim(content);
+            };
+        } else if is_last {
+            content = fmt_doc_trim(raw);
+            if content.length >= 2 && content.data[content.length - 2] == '*' && content.data[content.length - 1] == '/' {
+                content = libAether::v0::str::slice(content, 0, content.length - 2);
+            };
+            content = fmt_doc_trim(content);
+            if content.length > 0 && content.data[0] == '*' {
+                content = libAether::v0::str::slice(content, 1, content.length);
+                content = fmt_doc_trim(content);
+            };
+        } else {
+            content = fmt_doc_trim(raw);
+            if content.length > 0 && content.data[0] == '*' {
+                content = libAether::v0::str::slice(content, 1, content.length);
+                // Keep the rest of the indented body text; strip one space after the star.
+                if content.length > 0 && content.data[0] == ' ' { content = libAether::v0::str::slice(content, 1, content.length); };
+            };
+            content = fmt_doc_trim(content);
+        };
+        lines.push(a, content);
+        line_no = line_no + 1;
+        if nl >= chunk.length { break; };
+        pos = nl + 1;
+    };
+    // Drop empty opening and closing content lines; keep interior blank lines.
+    let ls = usize(0);
+    let le = lines.len;
+    while ls < le && lines.data[ls].length == 0 { ls = ls + 1; };
+    while le > ls && lines.data[le - 1].length == 0 { le = le - 1; };
+    text::TextBuf b;
+    b.init();
+    fmt_doc_put_indent(a, b, ind);
+    b.str(a, "/**\n");
+    for (usize i = ls; i < le; i = i + 1) {
+        fmt_doc_put_indent(a, b, ind);
+        b.str(a, " *");
+        if (lines.data[i].length > 0) {
+            b.putc(a, ' ');
+            b.view_add(a, lines.data[i]);
+        };
+        b.putc(a, '\n');
+    };
+    fmt_doc_put_indent(a, b, ind);
+    b.str(a, " */");
+    return b.view();
+};
+
 // Emit a verbatim comment chunk on its own line(s).
 pub void fmt_comment(libAether::v0::alloc::Arena& a, FmtCtx& c, libAether::TL::String::View chunk) {
     fmt_flush(a, c);
@@ -125,9 +256,18 @@ pub void fmt_comment(libAether::v0::alloc::Arena& a, FmtCtx& c, libAether::TL::S
     };
     let ind = c.depth;
     if ind < 0 { ind = 0; };
-    fmt_flush_indent(a, c.out, ind);
-    // Keep the chunk bytes exactly; continuation lines keep their own spacing.
-    c.out.view_add(a, chunk);
+    if fmt_is_doc_comment(chunk) {
+        if fmt_one_line_doc_valid(chunk) {
+            fmt_flush_indent(a, c.out, ind);
+            c.out.view_add(a, chunk);
+        } else {
+            c.out.view_add(a, fmt_norm_doc(a, chunk, ind));
+        };
+    } else {
+        fmt_flush_indent(a, c.out, ind);
+        // Keep the chunk bytes exactly; continuation lines keep their own spacing.
+        c.out.view_add(a, chunk);
+    };
     c.out.putc(a, '\n');
     c.at_line_start = true;
     c.last_blank = false;
@@ -138,7 +278,7 @@ pub void fmt_leading(libAether::v0::alloc::Arena& a, FmtCtx& c, libAether::TL::S
     let i = usize(0);
     let nl = u32(0);
     while i < lead.length {
-        let ch = u8(lead.data[i]);
+        let ch = u8(lead.data[i])!;
         if ch == 10 {
             nl = nl + 1;
             if nl >= 2 { c.blank_before = true; };
@@ -148,7 +288,7 @@ pub void fmt_leading(libAether::v0::alloc::Arena& a, FmtCtx& c, libAether::TL::S
         } else if ch == 47 && i + 1 < lead.length && lead.data[i + 1] == 47 {
             // Line comment: copy to end of line.
             let s = i;
-            while i < lead.length && u8(lead.data[i]) != 10 && u8(lead.data[i]) != 13 { i = i + 1; };
+            while i < lead.length && u8(lead.data[i])! != 10 && u8(lead.data[i])! != 13 { i = i + 1; };
             fmt_comment(a, c, libAether::v0::str::slice(lead, s, i));
             nl = u32(0);
         } else if ch == 47 && i + 1 < lead.length && lead.data[i + 1] == 42 {
@@ -156,7 +296,7 @@ pub void fmt_leading(libAether::v0::alloc::Arena& a, FmtCtx& c, libAether::TL::S
             let s = i;
             i = i + 2;
             while i + 1 < lead.length {
-                if u8(lead.data[i]) == 42 && u8(lead.data[i + 1]) == 47 { i = i + 2; break; };
+                if u8(lead.data[i])! == 42 && u8(lead.data[i + 1])! == 47 { i = i + 2; break; };
                 i = i + 1;
             };
             let chunk = libAether::v0::str::slice(lead, s, i);
@@ -194,18 +334,215 @@ libAether::TL::String::View fmt_tok_text(token::Token& tt) {
     return tt.text;
 };
 
+u32 fmt_label_kind_at(libAether::TL::String::View text, usize i, usize& after) {
+    if i >= text.length { return 0; };
+    let c = u8(text.data[i])!;
+    if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95) { return 0; };
+    let j = i + 1;
+    while j < text.length {
+        let q = u8(text.data[j])!;
+        if !((q >= 65 && q <= 90) || (q >= 97 && q <= 122) || (q >= 48 && q <= 57) || q == 95) { break; };
+        j = j + 1;
+    };
+    let w = libAether::v0::str::slice(text, i, j);
+    let kind = u32(0);
+    if util::seqc(w, "public") { kind = 1; }
+    else if util::seqc(w, "private") { kind = 2; }
+    else if util::seqc(w, "require") { kind = 3; }
+    else if util::seqc(w, "provide") { kind = 4; }
+    else if util::seqc(w, "define") { kind = 5; };
+    if kind == 0 { return 0; };
+    let k = j;
+    while k < text.length && (u8(text.data[k])! == 32 || u8(text.data[k])! == 9) { k = k + 1; };
+    if k >= text.length || u8(text.data[k])! != 58 { return 0; };
+    if k + 1 < text.length && u8(text.data[k + 1])! == 58 { return 0; };
+    after = k + 1;
+    return kind;
+};
+
+u32 fmt_colon_section_end(libAether::TL::String::View text, usize from, u32 base_depth) {
+    let i = from;
+    let depth = base_depth;
+    while i < text.length {
+        let ch = u8(text.data[i])!;
+        if ch == 47 && i + 1 < text.length && u8(text.data[i + 1])! == 47 {
+            i = i + 2;
+            while i < text.length && u8(text.data[i])! != 10 { i = i + 1; };
+            continue;
+        };
+        if ch == 47 && i + 1 < text.length && u8(text.data[i + 1])! == 42 {
+            i = i + 2;
+            while i + 1 < text.length && !(u8(text.data[i])! == 42 && u8(text.data[i + 1])! == 47) { i = i + 1; };
+            if i + 1 < text.length { i = i + 2; };
+            continue;
+        };
+        if ch == 34 || ch == 39 {
+            let q = ch;
+            i = i + 1;
+            while i < text.length {
+                if u8(text.data[i])! == 92 { i = i + 2; continue; };
+                if u8(text.data[i])! == q { i = i + 1; break; };
+                i = i + 1;
+            };
+            continue;
+        };
+        if ch == 123 {
+            depth = depth + 1;
+            i = i + 1;
+            continue;
+        };
+        if ch == 125 {
+            if depth == base_depth { return u32(i); };
+            if depth > 0 { depth = depth - 1; };
+            i = i + 1;
+            continue;
+        };
+        if depth == base_depth {
+            let after = usize(0);
+            if fmt_label_kind_at(text, i, after) != 0 { return u32(i); };
+        };
+        i = i + 1;
+    };
+    return u32(text.length);
+};
+
+// Rewrite old colon section labels (`public:`, `require:`, `provide:`,
+// `define:`, `private:`) to block-trait form (`public { ... };`, `required {
+// ... };`, `provided { ... };`, `defined { ... };`; `private:` is dropped).
+pub libAether::TL::String::View rewrite_colon_labels(libAether::v0::alloc::Arena& a, libAether::TL::String::View text) {
+    let cap = usize(256);
+    u32* starts = libAether::v0::alloc::arena_alloc_type<u32>(a, cap);
+    u32* ends = libAether::v0::alloc::arena_alloc_type<u32>(a, cap);
+    u32* kinds = libAether::v0::alloc::arena_alloc_type<u32>(a, cap);
+    u32* depths = libAether::v0::alloc::arena_alloc_type<u32>(a, cap);
+    if starts == null || ends == null || kinds == null || depths == null { return text; };
+    let nr = usize(0);
+    let i = usize(0);
+    let depth = u32(0);
+    while i < text.length {
+        let ch = u8(text.data[i])!;
+        if ch == 47 && i + 1 < text.length && u8(text.data[i + 1])! == 47 {
+            i = i + 2;
+            while i < text.length && u8(text.data[i])! != 10 { i = i + 1; };
+            continue;
+        };
+        if ch == 47 && i + 1 < text.length && u8(text.data[i + 1])! == 42 {
+            i = i + 2;
+            while i + 1 < text.length && !(u8(text.data[i])! == 42 && u8(text.data[i + 1])! == 47) { i = i + 1; };
+            if i + 1 < text.length { i = i + 2; };
+            continue;
+        };
+        if ch == 34 || ch == 39 {
+            let q = ch;
+            i = i + 1;
+            while i < text.length {
+                if u8(text.data[i])! == 92 { i = i + 2; continue; };
+                if u8(text.data[i])! == q { i = i + 1; break; };
+                i = i + 1;
+            };
+            continue;
+        };
+        if ch == 123 { depth = depth + 1; i = i + 1; continue; };
+        if ch == 125 { if depth > 0 { depth = depth - 1; }; i = i + 1; continue; };
+        let after = usize(0);
+        let kind = fmt_label_kind_at(text, i, after);
+        if kind != 0 {
+            if nr < cap {
+                starts[nr] = u32(i);
+                ends[nr] = u32(after);
+                kinds[nr] = kind;
+                depths[nr] = depth;
+                nr = nr + 1;
+            };
+            i = after;
+            continue;
+        };
+        i = i + 1;
+    };
+    if nr == 0 { return text; };
+    libAether::TL::String::View* reps = libAether::v0::alloc::arena_alloc_type<libAether::TL::String::View>(a, cap);
+    u32* ins_p = libAether::v0::alloc::arena_alloc_type<u32>(a, cap);
+    if reps == null || ins_p == null { return text; };
+    let ni = usize(0);
+    for (usize q = 0; q < nr; q = q + 1) {
+        let kind = kinds[q];
+        let k = usize(ends[q]);
+        while k < text.length {
+            let c = u8(text.data[k])!;
+            if c == 32 || c == 9 || c == 10 || c == 13 { k = k + 1; } else { break; };
+        };
+        let has_brace = k < text.length && u8(text.data[k])! == 123;
+        let rep = util::csv("");
+        if kind == 1 { rep = has_brace ? util::csv("public") : util::csv("public {"); }
+        else if kind == 3 { rep = has_brace ? util::csv("required") : util::csv("required {"); }
+        else if kind == 4 { rep = has_brace ? util::csv("provided") : util::csv("provided {"); }
+        else if kind == 5 { rep = has_brace ? util::csv("defined") : util::csv("defined {"); };
+        reps[q] = rep;
+        if kind != 2 && !has_brace && ni < cap {
+            ins_p[ni] = fmt_colon_section_end(text, usize(ends[q]), depths[q]);
+            ni = ni + 1;
+        };
+    };
+    text::TextBuf out;
+    out.init();
+    let pos = usize(0);
+    let li = usize(0);
+    let ii = usize(0);
+    while li < nr || ii < ni {
+        let do_ins = false;
+        if ii < ni {
+            if li >= nr { do_ins = true; }
+            else if ins_p[ii] <= starts[li] { do_ins = true; };
+        };
+        if do_ins {
+            let p = usize(ins_p[ii]);
+            if p >= pos { out.view_add(a, libAether::v0::str::slice(text, pos, p)); pos = p; };
+            out.view_add(a, util::csv("
+};
+"));
+            ii = ii + 1;
+        } else {
+            let st = usize(starts[li]);
+            let en = usize(ends[li]);
+            if st < pos { li = li + 1; continue; };
+            out.view_add(a, libAether::v0::str::slice(text, pos, st));
+            out.view_add(a, reps[li]);
+            pos = en;
+            li = li + 1;
+        };
+    };
+    if pos < text.length { out.view_add(a, libAether::v0::str::slice(text, pos, text.length)); };
+    return out.view();
+};
+
+bool fmt_formatter_directive(libAether::TL::String::View line, usize hash) {
+    let i = hash + 1;
+    while i < line.length && (u8(line.data[i])! == 32 || u8(line.data[i])! == 9) { i = i + 1; };
+    let s = i;
+    while i < line.length {
+        let c = u8(line.data[i])!;
+        if (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 { i = i + 1; } else { break; };
+    };
+    if i == s { return true; };
+    let w = libAether::v0::str::slice(line, s, i);
+    return util::seqc(w, "include") || util::seqc(w, "define") || util::seqc(w, "undef") || util::seqc(w, "if") || util::seqc(w, "ifdef") || util::seqc(w, "ifndef") || util::seqc(w, "else") || util::seqc(w, "elif") || util::seqc(w, "endif") || util::seqc(w, "pragma") || util::seqc(w, "error") || util::seqc(w, "line") || util::seqc(w, "warning");
+};
+
 pub libAether::TL::String::View format_text(libAether::v0::alloc::Arena& a, libAether::TL::String::View text, libAether::TL::String::View path) {
     // Normalize CRLF/CR to LF so output is stable and idempotent.
     text::TextBuf nb;
     nb.init();
     for (usize i = 0; i < text.length; i = i + 1) {
-        if u8(text.data[i]) != 13 { nb.putc(a, text.data[i]); };
+        if u8(text.data[i])! != 13 { nb.putc(a, text.data[i]); };
     };
     libAether::TL::String::View norm = util::dup_sv(a, nb.view());
     text = norm;
+    text = rewrite_colon_labels(a, text);
+    norm = util::dup_sv(a, text);
+    text = norm;
     // Sanitize preprocessor lines (#...) so the lexer does not see them, and
     // remember them so they can be copied verbatim.
-    c8* clean = util::cstr_dup(a, text);
+    c8* clean = util::fmt_cstr_dup(a, text);
     u8* cb = (u8*)clean;
     libAether::v0::vec::Vec<u32> raw_s;
     raw_s.init();
@@ -214,16 +551,16 @@ pub libAether::TL::String::View format_text(libAether::v0::alloc::Arena& a, libA
     let li = usize(0);
     while li <= text.length {
         let le = li;
-        while le < text.length && u8(text.data[le]) != 10 { le = le + 1; };
+        while le < text.length && u8(text.data[le])! != 10 { le = le + 1; };
         let k = li;
-        while k < le && (u8(text.data[k]) == 32 || u8(text.data[k]) == 9) { k = k + 1; };
-        if k < le && u8(text.data[k]) == 35 {
+        while k < le && (u8(text.data[k])! == 32 || u8(text.data[k])! == 9) { k = k + 1; };
+        if k < le && u8(text.data[k])! == 35 && fmt_formatter_directive(text, k) {
             // Raw line (strip trailing CR from the emitted slice).
             let re = le;
-            while re > li && u8(text.data[re - 1]) == 13 { re = re - 1; };
+            while re > li && u8(text.data[re - 1])! == 13 { re = re - 1; };
             raw_s.push(a, u32(li));
             raw_e.push(a, u32(re));
-            for (usize q = li; q < le; q = q + 1) { cb[q] = u8(32); };
+            for (usize q = li; q < le; q = q + 1) { cb[q] = u8(32)!; };
         };
         if le >= text.length { break; };
         li = le + 1;
@@ -234,7 +571,7 @@ pub libAether::TL::String::View format_text(libAether::v0::alloc::Arena& a, libA
     sm.init();
     diag::DiagList diags;
     diags.init();
-    u32 fid = sm.add_file(a, util::cstr_dup(a, path), clean_view);
+    u32 fid = sm.add_file(a, util::fmt_cstr_dup(a, path), clean_view);
     token::TokenList tl = lexer::lex_file(sm, a, fid, diags);
 
     FmtCtx c;
@@ -291,7 +628,7 @@ pub libAether::TL::String::View format_text(libAether::v0::alloc::Arena& a, libA
             let is_inline = false;
             let decl_prev = false;
             if c.have_prev && c.prev_kind == token::TokenKind::Ident {
-                if util::seqc(c.prev_text, "module") || util::seqc(c.prev_text, "namespace") || util::seqc(c.prev_text, "struct") || util::seqc(c.prev_text, "class") || util::seqc(c.prev_text, "enum") || util::seqc(c.prev_text, "trait") || util::seqc(c.prev_text, "extension") || util::seqc(c.prev_text, "extend") || util::seqc(c.prev_text, "else") || util::seqc(c.prev_text, "do") || util::seqc(c.prev_text, "comptime") { decl_prev = true; };
+                if util::seqc(c.prev_text, "module") || util::seqc(c.prev_text, "namespace") || util::seqc(c.prev_text, "struct") || util::seqc(c.prev_text, "class") || util::seqc(c.prev_text, "enum") || util::seqc(c.prev_text, "trait") || util::seqc(c.prev_text, "extension") || util::seqc(c.prev_text, "extend") || util::seqc(c.prev_text, "else") || util::seqc(c.prev_text, "do") || util::seqc(c.prev_text, "comptime") || util::seqc(c.prev_text, "public") || util::seqc(c.prev_text, "required") || util::seqc(c.prev_text, "provided") || util::seqc(c.prev_text, "defined") { decl_prev = true; };
             };
             if c.have_prev && (c.prev_kind == token::TokenKind::RParen || c.prev_kind == token::TokenKind::Gt) { decl_prev = true; };
             let pp_assign = prevprev_assign || prevprev_is_return;
@@ -422,6 +759,7 @@ pub libAether::TL::String::View format_text(libAether::v0::alloc::Arena& a, libA
         if k == token::TokenKind::LBracket {
             let space_before = true;
             if c.have_prev && (c.prev_kind == token::TokenKind::Ident || c.prev_kind == token::TokenKind::RParen || c.prev_kind == token::TokenKind::RBracket) { space_before = false; };
+            if c.have_prev && c.prev_kind == token::TokenKind::Ident && token::token_is_keyword(c.prev_text) { space_before = true; };
             if c.glue_next { space_before = false; };
             fmt_put_piece(a, c, t, !space_before);
             c.glue_next = true;
@@ -473,7 +811,7 @@ pub libAether::TL::String::View format_text(libAether::v0::alloc::Arena& a, libA
         };
         if k == token::TokenKind::Lt {
             let gen = false;
-            if c.have_prev && (c.prev_kind == token::TokenKind::Ident && (starts_upper(c.prev_text) || is_builtin_type(c.prev_text))) { gen = true; };
+            if c.have_prev && (c.prev_kind == token::TokenKind::Ident && (starts_upper(c.prev_text) || fmt_is_builtin_type(c.prev_text))) { gen = true; };
             if c.have_prev && (c.prev_kind == token::TokenKind::Gt || c.prev_kind == token::TokenKind::ColonColon) { gen = true; };
             if !c.have_prev { gen = false; };
             if gen {
@@ -515,9 +853,10 @@ pub libAether::TL::String::View format_text(libAether::v0::alloc::Arena& a, libA
                 if c.depth > 0 { c.line_ind = c.depth - 1; };
             };
             let glue = false;
-            if c.glue_next { fmt_put_piece(a, c, t, true); }
+            if c.glue_next && !(c.have_prev && util::seqc(c.prev_text, "operator")) { fmt_put_piece(a, c, t, true); }
             else {
-                // After "operator", glue symbolic operator names.
+                // After "operator", glue symbolic operator names only. A conversion
+                // target such as `operator bool` or `operator T` needs a space.
                 fmt_put_piece(a, c, t, false);
             };
             // Track whether next token gets glued.
@@ -537,15 +876,23 @@ pub libAether::TL::String::View format_text(libAether::v0::alloc::Arena& a, libA
         let pt = c.prev_text;
         let hp = c.have_prev;
         if k == token::TokenKind::Bang || k == token::TokenKind::Tilde {
-            fmt_put_piece(a, c, t, false);
-            c.glue_next = true;
-            c.force_space = false;
+            if c.have_prev && util::seqc(pt, "operator") {
+                fmt_put_piece(a, c, t, true);
+                c.glue_next = false; c.force_space = false;
+            } else {
+                fmt_put_piece(a, c, t, false);
+                c.glue_next = true;
+                c.force_space = false;
+            };
         } else if k == token::TokenKind::Question {
             fmt_put_piece(a, c, t, false);
             c.glue_next = false; c.force_space = true;
         } else if k == token::TokenKind::Minus || k == token::TokenKind::Plus {
             let un = is_unary_pos(pk, pt, hp);
-            if un {
+            if hp && util::seqc(pt, "operator") {
+                fmt_put_piece(a, c, t, true);
+                c.glue_next = false; c.force_space = false;
+            } else if un {
                 fmt_put_piece(a, c, t, false);
                 c.glue_next = true; c.force_space = false;
             } else {
@@ -571,8 +918,8 @@ pub libAether::TL::String::View format_text(libAether::v0::alloc::Arena& a, libA
             };
         } else if k == token::TokenKind::Amp {
             let ref_type = false;
-            if hp && c.prev_kind == token::TokenKind::Ident && is_type_like(pt) && next_kind == token::TokenKind::Ident { ref_type = true; };
-            if hp && c.prev_kind == token::TokenKind::Gt && next_kind == token::TokenKind::Ident { ref_type = true; };
+            if hp && c.prev_kind == token::TokenKind::Ident && is_type_like(pt) && (next_kind == token::TokenKind::Ident || next_kind == token::TokenKind::LParen) { ref_type = true; };
+            if hp && c.prev_kind == token::TokenKind::Gt && (next_kind == token::TokenKind::Ident || next_kind == token::TokenKind::LParen) { ref_type = true; };
             if util::seqc(pt, "operator") {
                 fmt_put_piece(a, c, t, true);
                 c.glue_next = false; c.force_space = false;

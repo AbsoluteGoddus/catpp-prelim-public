@@ -26,7 +26,7 @@ restore() {
 trap restore EXIT
 
 run_build() {
-    CATPP_CACHE_DIR="$CACHE" CATPP_BUILD_TIMING=1 "$CATPP" code/v0/main.xpp -g AetherC --build -o "$EXE" >/dev/null 2>"$LOG"
+    CATPP_CACHE_DIR="$CACHE" CATPP_BUILD_TIMING=1 "$CATPP" build --use-c -o "$EXE" code/v0/main.xpp >/dev/null 2>"$LOG"
     LINE="$(grep '^catpp_timing_ms:' "$LOG" | tail -n 1)"
     gcc="$(printf '%s\n' "$LINE" | sed -n 's/.* gcc=\([0-9]*\).*/\1/p')"
     link="$(printf '%s\n' "$LINE" | sed -n 's/.* link=\([0-9]*\).*/\1/p')"

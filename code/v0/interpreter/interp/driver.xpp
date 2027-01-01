@@ -11,10 +11,10 @@ pub i64 run(ast::AstUnit& unit, source::SourceManager& sm, libAether::v0::alloc:
     if one == null { return 1; };
     *one = unit;
     usize before = diags.len;
-    process::Program prog = process::analyze(one, 1, sm, a, diags, false);
+    process::Program prog = process::analyze(one, 1, sm, a, diags, false, false);
     let had_error = false;
     for (usize di = before; di < diags.len; di = di + 1) {
-        if diags.items[di].severity == u8(1) { had_error = true; };
+        if diags.items[di].severity == u8(1)! { had_error = true; };
     };
     if had_error { return 1; };
     return run_with_program(prog, one, 1, sm, a, argc, argv, diags);
@@ -52,6 +52,7 @@ pub i64 run_with_program_rt(process::Program& prog, ast::AstUnit* units, usize c
         p.allocs = null;
         p.allocs_len = 0;
         p.allocs_cap = 0;
+    p.session_scope = 0;
     p.scopes = null;
     p.scopes_len = 0;
     p.scopes_cap = 0;
@@ -88,6 +89,7 @@ pub i64 run_with_program_rt(process::Program& prog, ast::AstUnit* units, usize c
     p.emits_cap = 0;
     p.gen_decl_emitted = false;
     p.cur_node = 0;
+    p.user_call_span = source::span_make(0, 0, 0);
     p.overflow_cb_node = 0;
     p.app_mid = null;
     p.app_local = null;
@@ -127,37 +129,38 @@ pub i64 run_with_program_rt(process::Program& prog, ast::AstUnit* units, usize c
     p.ref_capture_depth = 0;
     p.ref_captured = null;
     p.rt = rto;
-    policy_bind(p, rto);
+    p.checked_index = rto != null && rto->checked_index;
+    p.policy_bind(rto);
     if merged.len == 0 {
-        rt(p, a, 10005, source::span_make(0, 0, 0), "empty program");
+        p.raise_error(a, 10005, source::span_make(0, 0, 0), "empty program");
         return 1;
     };
-    scope_push(p, a);
-    register_program(p, a, prog, units, count);
-    ensure_exec_result_type(p, a);
-    ensure_apex_match_type(p, a);
-    ensure_var_type(p, a);
-    ensure_pattern_type(p, a);
-    ensure_apex_cache_stats_type(p, a);
-    init_globals_prog(p, a, prog);
+    p.scope_push(a);
+    p.register_program(a, prog, units, count);
+    p.ensure_exec_result_type(a);
+    p.ensure_apex_match_type(a);
+    p.ensure_var_type(a);
+    p.ensure_pattern_type(a);
+    p.ensure_apex_cache_stats_type(a);
+    p.init_globals_prog(a, prog);
     if p.failed { return 1; };
     // Entry point: `main` in the root module (first function named main).
     interp::FuncEntry* entry = null;
     for (usize i = 0; i < prog.len; i = i + 1) {
         process::ProcSym s = prog.syms[i];
         if s.kind == process::ProcKind::PKFunction && s.owner == 0 && s.section == process::ProcSection::PSPlain && sv_eq(s.name, "main") {
-            u32 mn = merged_node(p, s.unit, s.node);
-            entry = find_func_by_node(p, mn);
+            u32 mn = p.merged_node(s.unit, s.node);
+            entry = p.find_func_by_node(mn);
             break;
         };
     };
     if entry == null {
-        rt(p, a, 10005, source::span_make(0, 0, 0), "no `main` function");
+        p.raise_error(a, 10005, source::span_make(0, 0, 0), "no `main` function");
         return 1;
     };
-    u32 nargs = fixed_param_count(p, entry->node_id);
+    u32 nargs = p.fixed_param_count(entry->node_id);
     if nargs > 0 && p.policy_on && !policy_capability_allowed(p.policy_patterns, p.policy_patterns_len, "AllowArgv") {
-        rt(p, a, 10026, source::span_make(0, 0, 0), "argv capability is not available in this environment; allow it with make_symbol_available<libAether::Sandbox::AllowArgv>() or declare `main()` without parameters");
+        p.raise_error(a, 10026, source::span_make(0, 0, 0), "argv capability is not available in this environment; allow it with make_symbol_available<libAether::Sandbox::AllowArgv>() or declare `main()` without parameters");
         return 1;
     };
     u32* argids = null;
@@ -165,22 +168,25 @@ pub i64 run_with_program_rt(process::Program& prog, ast::AstUnit* units, usize c
     if nargs > 0 {
         argids = libAether::v0::alloc::arena_alloc_type<u32>(a, usize(nargs));
         vals = libAether::v0::alloc::arena_alloc_type<interp::Value>(a, usize(nargs));
-        if argids == null || vals == null { rt(p, a, 10007, source::span_make(0, 0, 0), "out of memory"); return 1; };
+        if argids == null || vals == null { p.raise_error(a, 10007, source::span_make(0, 0, 0), "out of memory"); return 1; };
         let str_args = false;
         if nargs == 1 && p.prog != null {
-            str_args = (*p.prog).main_param_is_str_array(a, param_type_at(p, entry->node_id, 0));
+            str_args = (*p.prog).main_param_is_str_array(a, p.param_type_at(entry->node_id, 0));
         };
         if nargs == 1 && str_args {
             vals[0] = make_argv(a, argc, argv);
         } else {
             vals[0] = val_int(i64(argc));
-            if nargs > 1 { vals[1] = make_argv(a, argc, argv); };
+            if nargs > 1 {
+                Value av = make_argv(a, argc, argv);
+                if value_is_array(av) { vals[1] = val_ptr(value_ptr(av)); } else { vals[1] = av; };
+            };
         };
     };
     p.policy_skip_entry = true;
     Value r = p.call_user(a, entry, null, argids, nargs, vals, source::span_make(0, 0, 0), null, 0);
     if p.failed { return 1; };
-    run_dtors_to(p, 0, source::span_make(0, 0, 0));
+    p.run_dtors_to(0, source::span_make(0, 0, 0));
     if p.failed { return 1; };
     if value_is_int(r) { return value_i(r); };
     return 0;
@@ -290,6 +296,7 @@ pub Interp* session_new(libAether::v0::alloc::Arena& a, process::Program& prog, 
         p.allocs = null;
         p.allocs_len = 0;
         p.allocs_cap = 0;
+    p.session_scope = 0;
     p.scopes = null;
     p.scopes_len = 0;
     p.scopes_cap = 0;
@@ -326,6 +333,7 @@ pub Interp* session_new(libAether::v0::alloc::Arena& a, process::Program& prog, 
     p.emits_cap = 0;
     p.gen_decl_emitted = false;
     p.cur_node = 0;
+    p.user_call_span = source::span_make(0, 0, 0);
     p.overflow_cb_node = 0;
     p.app_mid = null;
     p.app_local = null;
@@ -365,75 +373,20 @@ pub Interp* session_new(libAether::v0::alloc::Arena& a, process::Program& prog, 
     p.ref_capture_depth = 0;
     p.ref_captured = null;
     p.rt = rto;
-    policy_bind(p, rto);
-    scope_push(p, a);
-    register_program(p, a, prog, units, count);
-    ensure_exec_result_type(p, a);
-    ensure_apex_match_type(p, a);
-    ensure_var_type(p, a);
-    ensure_pattern_type(p, a);
-    ensure_apex_cache_stats_type(p, a);
-    init_globals_prog(p, a, prog);
+    p.policy_bind(rto);
+    p.scope_push(a);
+    p.register_program(a, prog, units, count);
+    p.ensure_exec_result_type(a);
+    p.ensure_apex_match_type(a);
+    p.ensure_var_type(a);
+    p.ensure_pattern_type(a);
+    p.ensure_apex_cache_stats_type(a);
+    p.init_globals_prog(a, prog);
+    p.scope_push(a);
+    p.session_scope = p.scopes_len - 1;
     return pp;
-};
-
-pub void session_bind(Interp& p, libAether::v0::alloc::Arena& a, libAether::TL::String::View name, Value v) {
-    bind_new(p, a, name, v);
 };
 
 // Evaluates a snippet (expression or statements) in a Session. Returns 0 on
 // success, or the runtime/diagnostic code. Output goes through p.rt limits.
-pub u32 session_eval(Interp& p, libAether::v0::alloc::Arena& a, libAether::TL::String::View text, Value& out, libAether::TL::String::View& msg) {
-    if p.rt != null { p.rt->steps = 0; };
-    out = val_void();
-    msg = sve();
-    ast::AstUnit tmp;
-    u32 block = parse_snippet(p, a, text, tmp);
-    if block == 0 { msg = p.last_exec_error; return 1007u32; };
-    u32 base = merge_snippet_unit(p, a, tmp);
-    u32 bid = base + block;
-    if nd(p, bid) == null { msg = sv("bad AST node"); return 1007u32; };
-    usize saved_len = p.diags->len;
-    bool saved_failed = p.failed;
-    u32 saved_code = p.error_code;
-    bool saved_amb = p.ambiguous;
-    p.failed = false;
-    p.error_code = 0;
-    p.ambiguous = false;
-    Value result = val_void();
-    scope_push(p, a);
-    u32 ch = c0(p, bid);
-    while ch != 0 {
-        ast::AstNode* sn = nd(p, ch);
-        if sn == null { break; };
-        if sn->kind == ast::NodeKind::Return {
-            u32 ex = c0(p, ch);
-            if ex != 0 { result = eval_expr(p, a, ex); } else { result = val_void(); };
-            break;
-        };
-        if is_expr_kind(sn->kind) {
-            result = eval_expr(p, a, ch);
-            if p.failed { break; };
-        } else {
-            Ctl cr = exec_stmt(p, a, ch);
-            if p.failed { break; };
-            if cr.kind == CtlKind::Return { result = cr.ret; break; };
-            if cr.kind == CtlKind::Break || cr.kind == CtlKind::Continue { break; };
-        };
-        ch = sib(p, ch);
-    };
-    scope_pop(p);
-    u32 code = 0;
-    if p.failed {
-        code = p.error_code;
-        if p.diags->len > saved_len { msg = p.diags->items[p.diags->len - 1].message; };
-        if msg.length == 0 { msg = sv("runtime error"); };
-    };
-    p.diags->len = saved_len;
-    p.failed = saved_failed;
-    p.error_code = saved_code;
-    p.ambiguous = saved_amb;
-    out = result;
-    return code;
-};
 };

@@ -314,7 +314,7 @@ pub model::DocIndex parse_doc(libAether::v0::alloc::Arena& a, libAether::TL::Str
     // Count syntax errors (severity 1).
     let syn_err = u32(0);
     for (usize i = 0; i < diags.len; i = i + 1) {
-        if diags.items[i].severity == u8(1) { syn_err = syn_err + 1; };
+        if diags.items[i].severity == u8(1)! { syn_err = syn_err + 1; };
     };
     libAether::v0::vec::Vec<model::Sym> syms;
     syms.init();
@@ -322,6 +322,8 @@ pub model::DocIndex parse_doc(libAether::v0::alloc::Arena& a, libAether::TL::Str
     raws.init();
     libAether::v0::vec::Vec<model::ExtendRec> extrecs;
     extrecs.init();
+    libAether::v0::vec::Vec<model::ExportRec> exps;
+    exps.init();
     let n = au.len;
     // Per-node scopes and outer scopes.
     libAether::TL::String::View* xs = libAether::v0::alloc::arena_alloc_type<libAether::TL::String::View>(a, n + 2);
@@ -330,7 +332,7 @@ pub model::DocIndex parse_doc(libAether::v0::alloc::Arena& a, libAether::TL::Str
     bool* in_fn = libAether::v0::alloc::arena_alloc_type<bool>(a, n + 2);
     libAether::TL::String::View* tok_scope = libAether::v0::alloc::arena_alloc_type<libAether::TL::String::View>(a, tl.len + 2);
     if xs == null || outer == null || ckind == null || in_fn == null || tok_scope == null {
-        return model::DocIndex { .path = path_dup, .text = text, .hash_hex = util::esv(), .syms = null, .sym_count = 0, .refs = null, .ref_count = 0, .includes = null, .include_count = 0, .extends = null, .extend_count = 0, .lm = lm, .syntax_errors = syn_err, .reused = false };
+        return model::DocIndex { .path = path_dup, .text = text, .hash_hex = util::esv(), .syms = null, .sym_count = 0, .refs = null, .ref_count = 0, .includes = null, .include_count = 0, .extends = null, .extend_count = 0, .exports = null, .export_count = 0, .lm = lm, .syntax_errors = syn_err, .reused = false };
     };
     for (usize i = 0; i <= n; i = i + 1) { xs[i] = util::esv(); outer[i] = util::esv(); ckind[i] = util::esv(); in_fn[i] = false; };
     for (usize i = 0; i < tl.len; i = i + 1) { tok_scope[i] = util::esv(); };
@@ -361,7 +363,7 @@ pub model::DocIndex parse_doc(libAether::v0::alloc::Arena& a, libAether::TL::Str
             } else {
                 // Path segments become module symbols.
                 let cur_scope = base;
-                let is_static_root = node->payload == u64(2);
+                let is_static_root = (node->payload & u64(2)) != 0;
                 let start_ti = token_lower_bound(tl, node->span.start);
                 let ti = start_ti;
                 libAether::v0::vec::Vec<libAether::TL::String::View> segs;
@@ -372,7 +374,7 @@ pub model::DocIndex parse_doc(libAether::v0::alloc::Arena& a, libAether::TL::Str
                     while ti + 1 < tl.len && tl.items[ti].span.start < node->span.end {
                         token::Token tt = tl.items[ti];
                         if tt.kind == token::TokenKind::LBrace || tt.kind == token::TokenKind::Semi { break; };
-                        if tt.kind == token::TokenKind::Ident && !util::seqc(tt.text, "module") {
+                        if tt.kind == token::TokenKind::Ident && !util::seqc(tt.text, "module") && !util::seqc(tt.text, "export") {
                             segs.push(a, tt.text);
                         };
                         ti = ti + 1;
@@ -403,7 +405,7 @@ pub model::DocIndex parse_doc(libAether::v0::alloc::Arena& a, libAether::TL::Str
                     cur_scope = qn;
                     first = false;
                 };
-                if is_static_root { next_scope = base; } else { next_scope = cur_scope; };
+                next_scope = cur_scope;
                 boundary = true;
                 new_ck = util::csv("module");
             };
@@ -474,19 +476,19 @@ pub model::DocIndex parse_doc(libAether::v0::alloc::Arena& a, libAether::TL::Str
             if is_tmpl {
                 libAether::TL::String::View t2 = node->text2;
                 let pi = usize(0);
-                if pi < t2.length && u8(t2.data[pi]) == 60 { pi = pi + 1; };
+                if pi < t2.length && u8(t2.data[pi])! == 60 { pi = pi + 1; };
                 while pi < t2.length {
-                    while pi < t2.length && (u8(t2.data[pi]) == 32 || u8(t2.data[pi]) == 9 || u8(t2.data[pi]) == 10 || u8(t2.data[pi]) == 44) { pi = pi + 1; };
-                    if pi >= t2.length || u8(t2.data[pi]) == 62 { break; };
+                    while pi < t2.length && (u8(t2.data[pi])! == 32 || u8(t2.data[pi])! == 9 || u8(t2.data[pi])! == 10 || u8(t2.data[pi])! == 44) { pi = pi + 1; };
+                    if pi >= t2.length || u8(t2.data[pi])! == 62 { break; };
                     let ns = pi;
                     while pi < t2.length {
-                        let cc = u8(t2.data[pi]);
+                        let cc = u8(t2.data[pi])!;
                         if (cc >= 65 && cc <= 90) || (cc >= 97 && cc <= 122) || (cc >= 48 && cc <= 57) || cc == 95 { pi = pi + 1; } else { break; };
                     };
                     libAether::TL::String::View pname = libAether::v0::str::slice(t2, ns, pi);
                     // Skip the optional ": constraint" up to the next ',' or '>'.
                     let cs = pi;
-                    while pi < t2.length && u8(t2.data[pi]) != 44 && u8(t2.data[pi]) != 62 { pi = pi + 1; };
+                    while pi < t2.length && u8(t2.data[pi])! != 44 && u8(t2.data[pi])! != 62 { pi = pi + 1; };
                     libAether::TL::String::View cons = util::sv_trim(libAether::v0::str::slice(t2, cs, pi));
                     if pname.length > 0 {
                         libAether::TL::String::View tq = model::join_qname(a, qn, pname);
@@ -509,7 +511,7 @@ pub model::DocIndex parse_doc(libAether::v0::alloc::Arena& a, libAether::TL::Str
                         };
                         syms.push(a, tp);
                     };
-                    if pi < t2.length && u8(t2.data[pi]) == 44 { pi = pi + 1; } else { if pi < t2.length && u8(t2.data[pi]) == 62 { break; }; };
+                    if pi < t2.length && u8(t2.data[pi])! == 44 { pi = pi + 1; } else { if pi < t2.length && u8(t2.data[pi])! == 62 { break; }; };
                 };
             };
             next_scope = qn;
@@ -816,6 +818,13 @@ pub model::DocIndex parse_doc(libAether::v0::alloc::Arena& a, libAether::TL::Str
                 };
                 syms.push(a, s);
             };
+        } else if k == ast::NodeKind::Export {
+            model::ExportRec er = model::ExportRec {
+                .scope = util::dup_sv(a, base),
+                .path = util::dup_sv(a, node->text),
+                .target = util::esv()
+            };
+            exps.push(a, er);
         } else if k == ast::NodeKind::Extend {
             source::Span sp = find_name_token(tl, node->span, node->text);
             text::TextBuf db;
@@ -893,6 +902,7 @@ pub model::DocIndex parse_doc(libAether::v0::alloc::Arena& a, libAether::TL::Str
         if t.kind != token::TokenKind::Ident { ti = ti + 1; continue; };
         if line_is_hash_line(text, t.span.start) { ti = ti + 1; continue; };
         if token::token_is_keyword(t.text) || token::token_is_type_keyword(t.text) { ti = ti + 1; continue; };
+        if util::seqc(t.text, "export") { ti = ti + 1; continue; };
         if decl_map_has(decl_slots, decl_cap, t.span.start, t.span.end) { ti = ti + 1; continue; };
         if ti > 0 && tl.items[ti - 1].kind == token::TokenKind::ColonColon {
             // A malformed or already consumed qualified path.
@@ -946,11 +956,11 @@ pub model::DocIndex parse_doc(libAether::v0::alloc::Arena& a, libAether::TL::Str
                     .end = segt.span.end,
                     .seg_index = u16(si),
                     .seg_count = u16(idxs.len),
-                    .flag = u8(0),
+                    .flag = u8(0)!,
                     .call = false,
                     .member = false
                 };
-                if is_last && write { r.flag = u8(1); };
+                if is_last && write { r.flag = u8(1)!; };
                 if is_last && call { r.call = true; };
                 raws.push(a, r);
             };
@@ -976,11 +986,11 @@ pub model::DocIndex parse_doc(libAether::v0::alloc::Arena& a, libAether::TL::Str
             .end = t.span.end,
             .seg_index = u16(0),
             .seg_count = u16(1),
-            .flag = u8(0),
+            .flag = u8(0)!,
             .call = call,
             .member = member
         };
-        if write { r.flag = u8(1); };
+        if write { r.flag = u8(1)!; };
         raws.push(a, r);
         ti = ti + 1;
     };
@@ -1040,6 +1050,8 @@ pub model::DocIndex parse_doc(libAether::v0::alloc::Arena& a, libAether::TL::Str
     doc.include_count = incs.len;
     doc.extends = extrecs.data;
     doc.extend_count = extrecs.len;
+    doc.exports = exps.data;
+    doc.export_count = exps.len;
     doc.lm = lm;
     doc.syntax_errors = syn_err;
     doc.reused = false;
@@ -1178,6 +1190,18 @@ pub bool save_cache(libAether::v0::alloc::Arena& a, libAether::TL::String::View 
             jw.num(a, b, i64(er->end));
             jw.str(a, b, "}");
         };
+        jw.str(a, b, "],\"exports\":[");
+        for (usize ei = 0; ei < d.export_count; ei = ei + 1) {
+            model::ExportRec* er = &d.exports[ei];
+            if ei != 0 { b.putc(a, ','); };
+            jw.str(a, b, "{\"scope\":");
+            jw.sv(a, b, er->scope);
+            jw.str(a, b, ",\"path\":");
+            jw.sv(a, b, er->path);
+            jw.str(a, b, ",\"target\":");
+            jw.sv(a, b, er->target);
+            jw.str(a, b, "}");
+        };
         jw.str(a, b, "]}");
     };
     jw.str(a, b, "]}");
@@ -1215,6 +1239,7 @@ bool load_doc_from_json(libAether::v0::alloc::Arena& a, json::JVal entry, libAet
     json::JVal jrefs = json::jget(entry, "refs");
     json::JVal jincs = json::jget(entry, "includes");
     json::JVal jexts = json::jget(entry, "extends");
+    json::JVal jexps = json::jget(entry, "exports");
     usize sn = 0;
     if jsyms.kind == json::JKind::Arr { sn = jsyms.len; };
     model::Sym* arr = libAether::v0::alloc::arena_alloc_type<model::Sym>(a, sn + 1);
@@ -1250,7 +1275,7 @@ bool load_doc_from_json(libAether::v0::alloc::Arena& a, json::JVal entry, libAet
             .end = u32(json::jint(json::jget(o, "end"), 0)),
             .seg_index = u16(json::jint(json::jget(o, "seg_index"), 0)),
             .seg_count = u16(json::jint(json::jget(o, "seg_count"), 1)),
-            .flag = u8(json::jint(json::jget(o, "flag"), 0)),
+            .flag = u8(json::jint(json::jget(o, "flag"), 0))!,
             .call = json::jbool(json::jget(o, "call"), false),
             .member = json::jbool(json::jget(o, "member"), false)
         };
@@ -1275,6 +1300,19 @@ bool load_doc_from_json(libAether::v0::alloc::Arena& a, json::JVal entry, libAet
         };
         earr[i] = er;
     };
+    usize xn = 0;
+    if jexps.kind == json::JKind::Arr { xn = jexps.len; };
+    model::ExportRec* xarr = libAether::v0::alloc::arena_alloc_type<model::ExportRec>(a, xn + 1);
+    if xarr == null { return false; };
+    for (usize i = 0; i < xn; i = i + 1) {
+        json::JVal o = jexps.items[i];
+        model::ExportRec er = model::ExportRec {
+            .scope = jsv(a, o, "scope"),
+            .path = jsv(a, o, "path"),
+            .target = jsv(a, o, "target")
+        };
+        xarr[i] = er;
+    };
     out.path = util::dup_sv(a, path);
     out.text = text;
     out.hash_hex = util::esv();
@@ -1286,6 +1324,8 @@ bool load_doc_from_json(libAether::v0::alloc::Arena& a, json::JVal entry, libAet
     out.include_count = in_n;
     out.extends = earr;
     out.extend_count = en;
+    out.exports = xarr;
+    out.export_count = xn;
     out.lm = lm;
     out.syntax_errors = u32(json::jint(json::jget(entry, "syntax_errors"), 0));
     out.reused = true;
@@ -1327,8 +1367,8 @@ pub void scan_workspace(libAether::v0::alloc::Arena& a, model::Index& idx, libAe
             let minlen = a1.length;
             if key.length < minlen { minlen = key.length; };
             for (usize k = 0; k < minlen; k = k + 1) {
-                if u8(a1.data[k]) > u8(key.data[k]) { greater = true; break; };
-                if u8(a1.data[k]) < u8(key.data[k]) { break; };
+                if u8(a1.data[k])! > u8(key.data[k])! { greater = true; break; };
+                if u8(a1.data[k])! < u8(key.data[k])! { break; };
             };
             if !greater && a1.length > key.length && minlen == key.length { greater = true; };
             if !greater { break; };

@@ -1,4 +1,4 @@
 # usage_run_without_generator
 
-Checks that `--run` without `-g` is a usage error: a message on stderr and
-exit code 2.
+Checks that the removed `--run` flag gives a usage error that names the
+replacement (`catpp run <file>`) and exits with code 2.

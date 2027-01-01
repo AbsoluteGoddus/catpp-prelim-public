@@ -1,0 +1,564 @@
+// libAether::TL::String - owned byte string with a non-owning String::View.
+// Storage grows by doubling from 64 bytes. Caller releases an owned String
+// with destroy().
+@c_include: ["../csupport.h"];
+@static_include: ["../v0/alloc.xpp", "Result.xpp"];
+pub module libAether {
+    @static_root: true;
+
+    pub module std {
+        using str = c8[];
+        using ascii = str where(str s) {
+            §1 inv "only ASCII bytes": { s.is_ascii() };
+        };
+    };
+
+    pub module TL {
+        pub extern("C") {
+            void* malloc(usize size);
+            void* realloc(void* ptr, usize size);
+            void free(void* ptr);
+            usize strlen(c8* s);
+        };
+
+        @sandbox_exempt: ["private_buffer", "null", "malloc", "realloc", "calloc"];
+        pub class String {
+            public:
+            // Non-owning pointer/length view. Fields keep the existing layout
+            // and behavior for field access.
+            pub struct View {
+                public:
+                c8* data;
+                usize length;
+
+                // Checked accessor. Returns Result<u8, u32> with R1003 on
+                // out-of-bounds access. Uses u8 like String::at so the direct
+                // C backend does not materialize two same-mangled Result types.
+                pub libAether::TL::Result<u8, u32> at(usize index) {
+                    using this;
+                    if index >= this.length { return libAether::TL::Result<u8, u32>::Error { .err = 10003u32 }; };
+                    return libAether::TL::Result<u8, u32>::Value { .val = u8(this.data[index])! };
+                };
+
+                pub libAether::TL::Result<u8, u32> operator[](usize index) {
+                    using this;
+                    if index >= this.length { return libAether::TL::Result<u8, u32>::Error { .err = 10003u32 }; };
+                    return libAether::TL::Result<u8, u32>::Value { .val = u8(this.data[index])! };
+                };
+
+                pub usize len() {
+                    using this;
+                    return this.length;
+                };
+
+                pub bool is_empty() {
+                    using this;
+                    return this.length == 0;
+                };
+
+                // Bytes [start, stop). Out-of-range bounds clamp; start > stop gives empty.
+                pub libAether::TL::String::View slice(usize start, usize stop) {
+                    using this;
+                    if stop > this.length { stop = this.length; };
+                    if start > this.length { start = this.length; };
+                    if start >= stop { return libAether::TL::String::View { .data = this.data + start, .length = 0 }; };
+                    return libAether::TL::String::View { .data = this.data + start, .length = stop - start };
+                };
+
+                pub libAether::TL::String::View view(usize start, usize stop) {
+                    using this;
+                    return this.slice(start, stop);
+                };
+
+                pub bool starts_with(libAether::TL::String::View prefix) {
+                    using this;
+                    if prefix.length > this.length { return false; };
+                    for (usize i = 0; i < prefix.length; i = i + 1) {
+                        if this.data[i] != prefix.data[i] { return false; };
+                    };
+                    return true;
+                };
+
+                pub bool starts_with(c8* text) {
+                    using this;
+                    if text == null { return this.length == 0; };
+                    usize n = strlen(text);
+                    if n > this.length { return false; };
+                    usize i = 0;
+                    while i < n {
+                        if this.data[i] != text[i] { return false; };
+                        i = i + 1;
+                    };
+                    return true;
+                };
+
+                pub bool equals(c8* text) {
+                    using this;
+                    if text == null { return this.length == 0; };
+                    usize n = strlen(text);
+                    if n != this.length { return false; };
+                    usize i = 0;
+                    while i < n {
+                        if this.data[i] != text[i] { return false; };
+                        i = i + 1;
+                    };
+                    return true;
+                };
+
+                pub bool equals(libAether::TL::String::View other) {
+                    using this;
+                    if this.length != other.length { return false; };
+                    if this.length == 0 { return true; };
+                    if this.data == other.data { return true; };
+                    usize k = 0;
+                    while k < this.length {
+                        if this.data[k] != other.data[k] { return false; };
+                        k = k + 1;
+                    };
+                    return true;
+                };
+
+                pub bool operator==(const libAether::TL::String::View& other) {
+                    using this;
+                    if this.length != other.length { return false; };
+                    usize k = 0;
+                    while k < this.length {
+                        if this.data[k] != other.data[k] { return false; };
+                        k = k + 1;
+                    };
+                    return true;
+                };
+
+                pub bool operator!=(const libAether::TL::String::View& other) {
+                    using this;
+                    if this.length != other.length { return true; };
+                    usize k = 0;
+                    while k < this.length {
+                        if this.data[k] != other.data[k] { return true; };
+                        k = k + 1;
+                    };
+                    return false;
+                };
+
+                pub bool operator==(c8* other) {
+                    using this;
+                    if other == null { return this.length == 0; };
+                    usize n = strlen(other);
+                    if n != this.length { return false; };
+                    if n == 0 { return true; };
+                    usize k = 0;
+                    while k < n {
+                        if this.data[k] != other[k] { return false; };
+                        k = k + 1;
+                    };
+                    return true;
+                };
+
+                pub bool operator!=(c8* other) {
+                    return !(this == other);
+                };
+            };
+
+            private:
+            u8* buf;
+            usize len_;
+            usize cap_;
+
+            bool reserve_impl(usize need) {
+                using this;
+                if need <= this.cap_ { return true; };
+                usize next = this.cap_;
+                if next == 0 { next = 64; };
+                while next < need { next = next * 2; };
+                u8* grown = (u8*)realloc((void*)this.buf, next);
+                if grown == null { return false; };
+                this.buf = grown;
+                this.cap_ = next;
+                return true;
+            };
+
+            bool append_bytes(c8* text, usize count) {
+                using this;
+                if text == null { return false; };
+                if count == 0 { return true; };
+                if !this.reserve_impl(this.len_ + count + 1) { return false; };
+                usize i = 0;
+                while i < count {
+                    this.buf[this.len_ + i] = u8(text[i])!;
+                    i = i + 1;
+                };
+                this.len_ = this.len_ + count;
+                this.buf[this.len_] = 0;
+                return true;
+            };
+
+            void init_empty() {
+                using this;
+                this.buf = null;
+                this.len_ = 0;
+                this.cap_ = 0;
+            };
+
+            public:
+            String() {
+                this.init_empty();
+            };
+
+            // From a C string or string literal.
+            String(c8* text) {
+                this.init_empty();
+                if text != null { this.append_cstr(text); };
+            };
+
+            // From a non-owning view (copies the bytes).
+            String(libAether::TL::String::View v) {
+                this.init_empty();
+                if v.length > 0 { this.append_bytes(v.data, v.length); };
+            };
+
+            // Deep copy constructor.
+            String(const libAether::TL::String& other) {
+                this.init_empty();
+                if other.len_ > 0 { this.append_bytes((c8*)other.buf, other.len_); };
+            };
+
+            libAether::TL::String& operator=(const libAether::TL::String& other) {
+                using this;
+                if this.buf == other.buf { return this; };
+                this.clear();
+                if other.len_ > 0 { this.append_bytes((c8*)other.buf, other.len_); };
+                return this;
+            };
+
+            libAether::TL::String copy() {
+                using this;
+                libAether::TL::String out;
+                if this.len_ > 0 { out.append_bytes((c8*)this.buf, this.len_); };
+                return out;
+            };
+
+            // Moves storage to a new String and leaves this String empty.
+            libAether::TL::String move() {
+                using this;
+                libAether::TL::String out;
+                out.buf = this.buf;
+                out.len_ = this.len_;
+                out.cap_ = this.cap_;
+                this.buf = null;
+                this.len_ = 0;
+                this.cap_ = 0;
+                return out;
+            };
+
+            void move_from(libAether::TL::String& other) {
+                using this;
+                if this.buf != null { free((void*)this.buf); };
+                this.buf = other.buf;
+                this.len_ = other.len_;
+                this.cap_ = other.cap_;
+                other.buf = null;
+                other.len_ = 0;
+                other.cap_ = 0;
+            };
+
+            usize length() {
+                using this;
+                return this.len_;
+            };
+
+            usize len() {
+                using this;
+                return this.len_;
+            };
+
+            // NUL-terminated byte pointer. Empty strings return "".
+            c8* data() {
+                using this;
+                return this.cstr();
+            };
+
+            bool is_empty() {
+                using this;
+                return this.len_ == 0;
+            };
+
+            // Non-owning view of all bytes, or of [start, stop).
+            libAether::TL::String::View view() {
+                using this;
+                if this.buf == null { return libAether::TL::String::View { .data = "", .length = 0 }; };
+                return libAether::TL::String::View { .data = (c8*)this.buf, .length = this.len_ };
+            };
+
+            libAether::TL::String::View view(usize start, usize stop) {
+                using this;
+                return this.view().slice(start, stop);
+            };
+
+            // Returns the byte at index, or 0 when index is out of range.
+            u8 byte_at(usize index) {
+                using this;
+                if index >= this.len_ { return 0; };
+                return this.buf[index];
+            };
+
+            // Checked accessors. Return Result<u8, u32> with R1003 on
+            // out-of-bounds access.
+            libAether::TL::Result<u8, u32> at(usize index) {
+                using this;
+                if index >= this.len_ { return libAether::TL::Result<u8, u32>::Error { .err = 10003u32 }; };
+                return libAether::TL::Result<u8, u32>::Value { .val = this.buf[index] };
+            };
+
+            libAether::TL::Result<u8, u32> set(usize index, u8 value) {
+                using this;
+                if index >= this.len_ { return libAether::TL::Result<u8, u32>::Error { .err = 10003u32 }; };
+                this.buf[index] = value;
+                return libAether::TL::Result<u8, u32>::Value { .val = value };
+            };
+
+            libAether::TL::Result<u8, u32> operator[](usize index) {
+                using this;
+                if index >= this.len_ { return libAether::TL::Result<u8, u32>::Error { .err = 10003u32 }; };
+                return libAether::TL::Result<u8, u32>::Value { .val = this.buf[index] };
+            };
+
+            bool reserve_capacity(usize need) {
+                using this;
+                return this.reserve_impl(need);
+            };
+
+            bool reserve(usize need) {
+                using this;
+                return this.reserve_impl(need);
+            };
+
+            bool push(u8 value) {
+                using this;
+                return this.append_byte(value);
+            };
+
+            bool append_byte(u8 value) {
+                using this;
+                if !this.reserve_impl(this.len_ + 2) { return false; };
+                this.buf[this.len_] = value;
+                this.len_ = this.len_ + 1;
+                this.buf[this.len_] = 0;
+                return true;
+            };
+
+            bool append_cstr(c8* text) {
+                using this;
+                if text == null { return false; };
+                return this.append_bytes(text, strlen(text));
+            };
+
+            bool append_range_bytes(c8* text, usize count) {
+                using this;
+                return this.append_bytes(text, count);
+            };
+
+            bool append_string(libAether::TL::String& other) {
+                using this;
+                if other.len_ == 0 { return true; };
+                return this.append_bytes((c8*)other.buf, other.len_);
+            };
+
+            bool append(libAether::TL::String& other) {
+                return this.append_string(other);
+            };
+
+            bool append(c8* text) {
+                return this.append_cstr(text);
+            };
+
+            bool append(libAether::TL::String::View v) {
+                using this;
+                if v.length == 0 { return true; };
+                return this.append_bytes(v.data, v.length);
+            };
+
+            // Appends the decimal form of value.
+            bool append_uint(u64 value) {
+                using this;
+                if value == 0 { return this.append_byte(48); };
+                u64 div = 1;
+                while div <= value / 10 {
+                    div = div * 10;
+                };
+                while div > 0 {
+                    u64 digit = (value / div) % 10;
+                    if !this.append_byte(u8(48 + digit)!) { return false; };
+                    div = div / 10;
+                };
+                return true;
+            };
+
+            bool append_range(libAether::TL::String& source, usize start, usize stop) {
+                using this;
+                if stop > source.length() { stop = source.length(); };
+                if start > stop { return true; };
+                usize i = start;
+                while i < stop {
+                    if !this.append_byte(source.byte_at(i)) { return false; };
+                    i = i + 1;
+                };
+                return true;
+            };
+
+            bool equals(libAether::TL::String& other) {
+                using this;
+                if this.len_ != other.len_ { return false; };
+                usize i = 0;
+                while i < this.len_ {
+                    if this.buf[i] != other.buf[i] { return false; };
+                    i = i + 1;
+                };
+                return true;
+            };
+
+            bool equals_cstr(c8* text) {
+                using this;
+                if text == null { return false; };
+                usize n = strlen(text);
+                if n != this.len_ { return false; };
+                usize i = 0;
+                while i < n {
+                    if this.buf[i] != u8(text[i])! { return false; };
+                    i = i + 1;
+                };
+                return true;
+            };
+
+            bool equals_view(libAether::TL::String::View other) {
+                using this;
+                return this.view() == other;
+            };
+
+            bool starts_with(libAether::TL::String::View prefix) {
+                using this;
+                return this.view().starts_with(prefix);
+            };
+
+            bool starts_with(c8* text) {
+                using this;
+                return this.view().starts_with(text);
+            };
+
+            // Lexicographic comparison: <0, 0, >0.
+            i32 compare_view(libAether::TL::String::View other) {
+                using this;
+                usize n = this.len_;
+                if other.length < n { n = other.length; };
+                usize i = 0;
+                while i < n {
+                    u8 a = this.buf[i];
+                    u8 b = u8(other.data[i])!;
+                    if a < b { return -1; };
+                    if a > b { return 1; };
+                    i = i + 1;
+                };
+                if this.len_ < other.length { return -1; };
+                if this.len_ > other.length { return 1; };
+                return 0;
+            };
+
+            i32 compare(libAether::TL::String& other) {
+                using this;
+                return this.compare_view(other.view());
+            };
+
+            i32 compare_cstr(c8* text) {
+                using this;
+                if text == null { return 0; };
+                usize n = strlen(text);
+                if this.len_ < n { return -1; };
+                if this.len_ > n { return 1; };
+                usize i = 0;
+                while i < n {
+                    u8 a = this.buf[i];
+                    u8 b = u8(text[i])!;
+                    if a < b { return -1; };
+                    if a > b { return 1; };
+                    i = i + 1;
+                };
+                return 0;
+            };
+
+            bool operator==(const libAether::TL::String& other) {
+                using this;
+                if this.len_ != other.len_ { return false; };
+                usize i = 0;
+                while i < this.len_ {
+                    if this.buf[i] != other.buf[i] { return false; };
+                    i = i + 1;
+                };
+                return true;
+            };
+
+            bool operator!=(const libAether::TL::String& other) {
+                return !(this == other);
+            };
+
+            bool operator==(libAether::TL::String::View other) {
+                return this.equals_view(other);
+            };
+
+            bool operator!=(libAether::TL::String::View other) {
+                return !this.equals_view(other);
+            };
+
+            bool operator==(c8* other) {
+                return this.equals_cstr(other);
+            };
+
+            bool operator!=(c8* other) {
+                return !this.equals_cstr(other);
+            };
+
+            // Returns the first byte index of text, or -1 when not found.
+            i64 find_cstr(c8* text) {
+                using this;
+                if text == null { return -1; };
+                usize n = strlen(text);
+                if n == 0 { return 0; };
+                if n > this.len_ { return -1; };
+                usize i = 0;
+                while i + n <= this.len_ {
+                    let match = true;
+                    usize k = 0;
+                    while k < n {
+                        if this.buf[i + k] != u8(text[k])! {
+                            match = false;
+                            break;
+                        };
+                        k = k + 1;
+                    };
+                    if match { return i64(i); };
+                    i = i + 1;
+                };
+                return -1;
+            };
+
+            void clear() {
+                using this;
+                this.len_ = 0;
+                if this.buf != null { this.buf[0] = 0; };
+            };
+
+            // NUL-terminated view of the bytes. Empty strings return "".
+            c8* cstr() {
+                using this;
+                if this.buf == null { return ""; };
+                return (c8*)this.buf;
+            };
+
+            void destroy() {
+                using this;
+                if this.buf != null { free((void*)this.buf); };
+                this.buf = null;
+                this.len_ = 0;
+                this.cap_ = 0;
+            };
+        };
+    };
+};

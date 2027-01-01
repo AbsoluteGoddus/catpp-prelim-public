@@ -1,0 +1,315 @@
+// Library include resolution for the LSP workspace.
+// Mirrors the compiler rules: `@name`, `@name:Part`, routes and roots.
+pub module workspace {
+    @static_root: true;
+
+pub bool is_library_include(libAether::TL::String::View inc) {
+    return inc.length > 0 && inc.data[0] == 64;
+};
+
+pub libAether::TL::String::View lib_trim_sv(libAether::TL::String::View s) {
+    let a = usize(0);
+    let b = s.length;
+    while a < b && (s.data[a] == 32 || s.data[a] == 9) { a = a + 1; };
+    while b > a && (s.data[b - 1] == 32 || s.data[b - 1] == 9) { b = b - 1; };
+    return libAether::v0::str::slice(s, a, b);
+};
+
+pub libAether::TL::String::View include_string_value(token::Token t) {
+    if t.decoded.length > 0 { return t.decoded; };
+    if t.text.length >= 2 {
+        let f = u8(t.text.data[0])!;
+        let l = u8(t.text.data[t.text.length - 1])!;
+        if (f == 34 && l == 34) || (f == 39 && l == 39) {
+            return libAether::v0::str::slice(t.text, 1, t.text.length - 1);
+        };
+    };
+    return t.text;
+};
+
+c8* lib_pad(libAether::v0::alloc::Arena& a, libAether::TL::String::View s) {
+    c8* p = (c8*)libAether::v0::alloc::arena_alloc_bytes(a, s.length + 1, 1);
+    if p == null { return null; };
+    for (usize i = 0; i < s.length; i = i + 1) { p[i] = s.data[i]; };
+    p[s.length] = 0;
+    return p;
+};
+
+bool lib_file_exists(c8* p) {
+    if p == null || p[0] == 0 { return false; };
+    libAether::v0::io::FileText ft = libAether::v0::io::read_file(p);
+    if ft.ok && ft.data != null { libAether::v0::alloc::catpp_free((void*)ft.data); };
+    return ft.ok;
+};
+
+pub bool token_is_library_include(query::Doc& d, usize ti) {
+    if ti >= d.tokens.len { return false; };
+    token::Token t = d.tokens.items[ti];
+    if t.kind != token::TokenKind::String { return false; };
+    let is_static = false;
+    for (usize back = 1; back <= 12 && back < ti; back = back + 1) {
+        token::Token pv = d.tokens.items[ti - back];
+        if pv.kind == token::TokenKind::Semi || pv.kind == token::TokenKind::LBrace || pv.kind == token::TokenKind::RBrace { break; };
+        if pv.kind == token::TokenKind::Ident && seqc(pv.text, "static_include") { is_static = true; break; };
+    };
+    if !is_static { return false; };
+    let rel = lib_trim_sv(include_string_value(t));
+    return is_library_include(rel);
+};
+
+void lib_resolve_once(libAether::v0::alloc::Arena& a, query::Doc& d, libAether::TL::String::View rel, u32 sp_start, u32 sp_end, libAether::TL::String::View& out) {
+    catpp::Environment lenv;
+    lenv.attach(a);
+    lenv.unrestricted = true;
+    catpp::Program p;
+    lenv.prog_init(p);
+    catpp::LibResolveState st;
+    lenv.lib_state_init(st);
+    c8* fromp = lib_pad(a, d.path);
+    lenv.lib_resolve_include(p, st, fromp, rel, source::span_make(0, sp_start, sp_end));
+    if lenv.lib_res_count == 0 || lenv.lib_res_paths == null { return; };
+    for (usize i = 0; i < lenv.lib_res_count; i = i + 1) {
+        c8* rp = lenv.lib_res_paths[i];
+        if rp != null && lib_file_exists(rp) {
+            out = libAether::v0::str::from_cstr(rp);
+            return;
+        };
+    };
+};
+
+pub bool resolve_library_include(libAether::v0::alloc::Arena& a, query::Doc& d, libAether::TL::String::View rel, u32 sp_start, u32 sp_end, libAether::TL::String::View& out) {
+    if !is_library_include(rel) { return false; };
+    out = libAether::v0::str::from_cstr("");
+    lib_resolve_once(a, d, rel, sp_start, sp_end, out);
+    return out.length > 0;
+};
+
+// Resolves an include path relative to the including file, workspace roots,
+// or as a library include. Library includes use the compiler resolution rules.
+pub bool resolve_include_path(Workspace& s, libAether::v0::alloc::Arena& a, query::Doc& d, libAether::TL::String::View rel, libAether::TL::String::View& out) {
+    if rel.length == 0 { return false; };
+    if is_library_include(rel) {
+        return resolve_library_include(a, d, rel, 0, 0, out);
+    };
+    let dir = esv();
+    let de = usize(0);
+    for (usize k = 0; k < d.path.length; k = k + 1) {
+        let c = u8(d.path.data[k])!;
+        if c == '/' || c == 92 { de = k + 1; };
+    };
+    if de > 0 { dir = libAether::v0::str::slice(d.path, 0, de); };
+    let looks_abs = rel.data[0] == '/' || rel.data[0] == 92 || (rel.length > 2 && rel.data[1] == ':');
+    if looks_abs {
+        let nv = normalize_path(a, rel);
+        if resolve_under(a, esv(), nv, out) { return true; };
+        return false;
+    };
+    if resolve_under(a, dir, rel, out) { return true; };
+    for (usize wi = 0; wi < s.ws_paths.len; wi = wi + 1) {
+        if resolve_under(a, s.ws_paths.data[wi], rel, out) { return true; };
+        text::TextBuf ib;
+        ib.init();
+        ib.view_add(a, s.ws_paths.data[wi]);
+        ib.str(a, "/include");
+        if resolve_under(a, ib.view(), rel, out) { return true; };
+    };
+    if s.root_path != null {
+        libAether::TL::String::View rootv = libAether::v0::str::from_cstr(s.root_path);
+        if resolve_under(a, rootv, rel, out) { return true; };
+        text::TextBuf ib;
+        ib.init();
+        ib.view_add(a, rootv);
+        ib.str(a, "/include");
+        if resolve_under(a, ib.view(), rel, out) { return true; };
+    };
+    return false;
+};
+
+pub bool doc_has_library_include(query::Doc& d) {
+    for (usize i = 1; i + 1 < d.tokens.len; i = i + 1) {
+        if token_is_library_include(d, i) { return true; };
+    };
+    return false;
+};
+
+void lib_emit_span_diag(libAether::v0::alloc::Arena& a, text::TextBuf& b, query::Doc& d, u32 start, u32 end, u32 code, u8 severity, libAether::TL::String::View message, bool& first) {
+    if !first { b.putc(a, ','); };
+    first = false;
+    jw.str(a, b, "{\"range\":");
+    b.view_add(a, range_json(a, d, start, end));
+    jw.str(a, b, ",\"severity\":");
+    if severity == 2 { jw.num(a, b, 2); } else { jw.num(a, b, 1); };
+    jw.str(a, b, ",\"code\":");
+    jw.sv(a, b, diag::diag_code_str(code));
+    jw.str(a, b, ",\"source\":\"X++\",\"message\":");
+    jw.sv(a, b, message);
+    jw.str(a, b, "}");
+};
+
+void lib_emit_diag(libAether::v0::alloc::Arena& a, text::TextBuf& b, query::Doc& d, token::Token t, u32 code, u8 severity, libAether::TL::String::View message, bool& first) {
+    lib_emit_span_diag(a, b, d, t.span.start, t.span.end, code, severity, message, first);
+};
+
+bool lib_path_base_is(libAether::TL::String::View path, c8* base) {
+    let want = csv(base);
+    if path.length < want.length { return false; };
+    if path.length > want.length {
+        let sep = u8(path.data[path.length - want.length - 1])!;
+        if sep != '/' && sep != 92 { return false; };
+    };
+    for (usize i = 0; i < want.length; i = i + 1) {
+        if path.data[path.length - want.length + i] != want.data[i] { return false; };
+    };
+    return true;
+};
+
+pub bool doc_needs_library_diags(query::Doc& d) {
+    return doc_has_library_include(d) || lib_path_base_is(d.path, "app.xpp") || lib_path_base_is(d.path, "lib.xpp");
+};
+
+// Mirrors the compiler's project-file metadata checks for app.xpp and lib.xpp.
+void write_project_meta_diags(Workspace& s, libAether::v0::alloc::Arena& a, text::TextBuf& b, query::Doc& d, bool& first) {
+    let is_app = lib_path_base_is(d.path, "app.xpp");
+    let is_lib = lib_path_base_is(d.path, "lib.xpp");
+    if !is_app && !is_lib { return; };
+    ast::AstNode* root = d.unit.get(1);
+    if root == null { return; };
+    let has_name = false;
+    let has_version = false;
+    let has_meta = false;
+    let diag_meta = false;
+    u32 ch = root->first_child;
+    while ch != 0 {
+        ast::AstNode* n = d.unit.get(ch);
+        if n == null { break; };
+        if is_app && n->kind == ast::NodeKind::Function && seqc(n->text, "route") {
+            lib_emit_span_diag(a, b, d, n->span.start, n->span.end, 3008, u8(1)!, csv("`app.xpp` must not define `route`"), first);
+        } else if n->kind == ast::NodeKind::Attribute {
+            let is_meta = false;
+            let is_str = false;
+            if seqc(n->text, "name") { is_meta = true; is_str = true; }
+            else if seqc(n->text, "version") { is_meta = true; is_str = true; }
+            else if seqc(n->text, "entry") { is_meta = true; is_str = true; }
+            else if seqc(n->text, "deps") { is_meta = true; }
+            else if seqc(n->text, "c_link") { is_meta = true; }
+            else if seqc(n->text, "xpp_std") { is_meta = true; };
+            if is_meta {
+                has_meta = true;
+                if seqc(n->text, "xpp_std") {
+                } else if seqc(n->text, "deps") {
+                    let bad = false;
+                    u32 dc = n->first_child;
+                    usize gi = 0;
+                    while dc != 0 && !bad {
+                        usize want = 2;
+                        let bit = u64(1);
+                        usize bi = 0;
+                        while bi < gi { bit = bit * 2; bi = bi + 1; };
+                        if gi < 64 && (n->payload & bit) != 0 { want = 4; };
+                        usize fi = 0;
+                        while fi < want && dc != 0 {
+                            ast::AstNode* dn = d.unit.get(dc);
+                            if dn == null || dn->kind != ast::NodeKind::StringLit || dn->text2.length == 0 { bad = true; break; };
+                            dc = dn->next_sibling;
+                            fi = fi + 1;
+                        };
+                        if fi != want { bad = true; };
+                        gi = gi + 1;
+                    };
+                    if dc != 0 { bad = true; };
+                    if bad {
+                        text::TextBuf mb;
+                        mb.init();
+                        mb.str(a, "bad `@deps` entry in `");
+                        if is_app { mb.str(a, "app.xpp"); } else { mb.str(a, "lib.xpp"); };
+                        mb.str(a, "`");
+                        lib_emit_span_diag(a, b, d, n->span.start, n->span.end, 3008, u8(1)!, mb.view(), first);
+                    };
+                } else if seqc(n->text, "c_link") {
+                    u32 cc = n->first_child;
+                    while cc != 0 {
+                        ast::AstNode* cn = d.unit.get(cc);
+                        if cn == null { break; };
+                        if cn->kind != ast::NodeKind::StringLit {
+                            text::TextBuf mb;
+                            mb.init();
+                            mb.str(a, "bad `@c_link` metadata in `");
+                            if is_app { mb.str(a, "app.xpp"); } else { mb.str(a, "lib.xpp"); };
+                            mb.str(a, "`");
+                            lib_emit_span_diag(a, b, d, n->span.start, n->span.end, 3008, u8(1)!, mb.view(), first);
+                            break;
+                        };
+                        cc = cn->next_sibling;
+                    };
+                } else if is_str {
+                    ast::AstNode* v = null;
+                    if n->first_child != 0 { v = d.unit.get(n->first_child); };
+                    let ok = v != null && v->kind == ast::NodeKind::StringLit && v->text2.length > 0 && v->next_sibling == 0;
+                    if !ok {
+                        text::TextBuf mb;
+                        mb.init();
+                        mb.str(a, "bad `@");
+                        mb.view_add(a, n->text);
+                        mb.str(a, "` metadata in `");
+                        if is_app { mb.str(a, "app.xpp"); } else { mb.str(a, "lib.xpp"); };
+                        mb.str(a, "`");
+                        lib_emit_span_diag(a, b, d, n->span.start, n->span.end, 3008, u8(1)!, mb.view(), first);
+                        diag_meta = true;
+                    } else if seqc(n->text, "name") {
+                        has_name = true;
+                    } else if seqc(n->text, "version") {
+                        has_version = true;
+                    };
+                };
+            };
+        };
+        ch = n->next_sibling;
+    };
+    if has_meta && !diag_meta && (!has_name || !has_version) {
+        text::TextBuf mb;
+        mb.init();
+        mb.str(a, "`");
+        if is_app { mb.str(a, "app.xpp"); } else { mb.str(a, "lib.xpp"); };
+        mb.str(a, "` needs literal `@name` and `@version` metadata");
+        lib_emit_span_diag(a, b, d, root->span.start, root->span.end, 3008, u8(1)!, mb.view(), first);
+    };
+};
+
+pub void write_library_diags(Workspace& s, libAether::v0::alloc::Arena& a, text::TextBuf& b, query::Doc& d, bool& first) {
+    write_project_meta_diags(s, a, b, d, first);
+    if !doc_has_library_include(d) { return; };
+    catpp::Environment lenv;
+    lenv.attach(a);
+    lenv.unrestricted = true;
+    catpp::Program p;
+    lenv.prog_init(p);
+    catpp::LibResolveState st;
+    lenv.lib_state_init(st);
+    c8* fromp = lib_pad(a, d.path);
+    for (usize i = 1; i + 1 < d.tokens.len; i = i + 1) {
+        if !token_is_library_include(d, i) { continue; };
+        token::Token t = d.tokens.items[i];
+        libAether::TL::String::View rel = lib_trim_sv(include_string_value(t));
+        usize before = p.diags.len;
+        lenv.lib_resolve_include(p, st, fromp, rel, source::span_make(0, t.span.start, t.span.end));
+        for (usize di = before; di < p.diags.len; di = di + 1) {
+            diag::Diagnostic one = p.diags.items[di];
+            lib_emit_diag(a, b, d, t, one.code, one.severity, one.message, first);
+        };
+        if p.diags.len == before && lenv.lib_res_count > 0 && lenv.lib_res_paths != null {
+            for (usize pi = 0; pi < lenv.lib_res_count; pi = pi + 1) {
+                c8* rp = lenv.lib_res_paths[pi];
+                if rp != null && !lib_file_exists(rp) {
+                    text::TextBuf mb;
+                    mb.init();
+                    mb.str(a, "cannot read included file `");
+                    mb.str(a, rp);
+                    mb.str(a, "`");
+                    lib_emit_diag(a, b, d, t, 3003, u8(1)!, mb.view(), first);
+                };
+            };
+        };
+    };
+};
+
+};

@@ -36,7 +36,7 @@ Type text and APEX are included through `typetext` and the parser's macro path.
 The server does not run compiler processing, comptime evaluation, or generated
 `@include` files.
 
-Types, positions and names use `StrView` views. The server code also uses a
+Types, positions and names use `String::View` views. The server code also uses a
 class for server state, a local overloaded `operator==`, a literal suffix
 (`0u64`), comptime constants, templates (`Vec<T>`), and `@static_root` modules.
 

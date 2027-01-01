@@ -31,7 +31,7 @@ pub class ApexRuntime {
         if raw == null { return sve(); };
         usize i = 0;
         while i < s.length {
-            raw[i] = u8(s.data[i]);
+            raw[i] = u8(s.data[i])!;
             i = i + 1;
         };
         raw[s.length] = 0;
@@ -44,7 +44,7 @@ pub class ApexRuntime {
         u32 oid = value_obj(dv);
         if oid == 0 || usize(oid) > p.objs_len { return false; };
         Obj* o = &p.objs[usize(oid - 1)];
-        u32 idx = field_index_by_name(p, o->type_id, o->variant, fname);
+        u32 idx = p.field_index_by_name(o->type_id, o->variant, fname);
         if idx == 0 || idx > o->nfields { return false; };
         out = o->values[idx - 1];
         return true;
@@ -53,16 +53,16 @@ pub class ApexRuntime {
     void set_field(Interp& p, u32 oid, libAether::TL::String::View fname, Value val) {
         if oid == 0 || usize(oid) > p.objs_len { return; };
         Obj* o = &p.objs[usize(oid - 1)];
-        u32 idx = field_index_by_name(p, o->type_id, o->variant, fname);
+        u32 idx = p.field_index_by_name(o->type_id, o->variant, fname);
         if idx == 0 || idx > o->nfields { return; };
         o->values[idx - 1] = val;
     };
 
     Value error_obj(Interp& p, libAether::v0::alloc::Arena& a, libAether::TL::String::View variant) {
-        u32 etid = find_type(p, sv("apex::Error"));
-        if etid == 0 { etid = find_type(p, sv("Error")); };
+        u32 etid = p.find_type(sv("apex::Error"));
+        if etid == 0 { etid = p.find_type(sv("Error")); };
         if etid == 0 { return val_void(); };
-        u32 eoid = create_struct_obj(p, a, etid, variant);
+        u32 eoid = p.create_struct_obj(a, etid, variant);
         if eoid == 0 { return val_void(); };
         return make_enum_struct_value(eoid, etid);
     };
@@ -106,11 +106,11 @@ pub class ApexRuntime {
         tb.view_add(a, targ);
         tb.str(a, ", apex::Error>");
         libAether::TL::String::View full = sv_trim(tb.view());
-        u32 rtid = find_type(p, full);
-        if rtid == 0 { rtid = instantiate_struct_type(p, a, full); };
-        if rtid == 0 { rt(p, a, 10005, sp, "Result type for APEX is not available"); return val_void(); };
-        u32 oid = create_struct_obj(p, a, rtid, sv("Error"));
-        if oid == 0 { rt(p, a, 10007, sp, "out of memory"); return val_void(); };
+        u32 rtid = p.find_type(full);
+        if rtid == 0 { rtid = p.instantiate_struct_type(a, full); };
+        if rtid == 0 { p.raise_error(a, 10005, sp, "Result type for APEX is not available"); return val_void(); };
+        u32 oid = p.create_struct_obj(a, rtid, sv("Error"));
+        if oid == 0 { p.raise_error(a, 10007, sp, "out of memory"); return val_void(); };
         Obj* o = &p.objs[usize(oid - 1)];
         if o->nfields > 0 { o->values[0] = errv; };
         return make_enum_struct_value(oid, rtid);
@@ -126,11 +126,11 @@ pub class ApexRuntime {
         tb.view_add(a, targ);
         tb.str(a, ", apex::Error>");
         libAether::TL::String::View full = sv_trim(tb.view());
-        u32 rtid = find_type(p, full);
-        if rtid == 0 { rtid = instantiate_struct_type(p, a, full); };
-        if rtid == 0 { rt(p, a, 10005, sp, "Result type for APEX is not available"); return val_void(); };
-        u32 oid = create_struct_obj(p, a, rtid, sv("Success"));
-        if oid == 0 { rt(p, a, 10007, sp, "out of memory"); return val_void(); };
+        u32 rtid = p.find_type(full);
+        if rtid == 0 { rtid = p.instantiate_struct_type(a, full); };
+        if rtid == 0 { p.raise_error(a, 10005, sp, "Result type for APEX is not available"); return val_void(); };
+        u32 oid = p.create_struct_obj(a, rtid, p.result_ok_variant_name(rtid));
+        if oid == 0 { p.raise_error(a, 10007, sp, "out of memory"); return val_void(); };
         Obj* o = &p.objs[usize(oid - 1)];
         if o->nfields > 0 { o->values[0] = payload; };
         return make_enum_struct_value(oid, rtid);
@@ -167,7 +167,7 @@ pub class ApexRuntime {
     };
 
     void append_var_text(Interp& p, libAether::v0::alloc::Arena& a, text::TextBuf& out, u64 box_id) {
-        VarBox* b = var_box(p, box_id);
+        VarBox* b = p.var_box(box_id);
         if b == null { return; };
         if b->kind == 1 { out.add_i64(a, value_i(b->val)); return; };
         if b->kind == 2 { out.add_f64(a, value_f(b->val)); return; };
@@ -182,7 +182,7 @@ pub class ApexRuntime {
         usize n = 1;
         usize i = 0;
         while i < raw.length {
-            if u8(raw.data[i]) == 44 { n = n + 1; };
+            if u8(raw.data[i])! == 44 { n = n + 1; };
             i = i + 1;
         };
         interp::Value* cells = libAether::v0::alloc::arena_alloc_type<interp::Value>(a, n);
@@ -191,7 +191,7 @@ pub class ApexRuntime {
         usize start = 0;
         i = 0;
         while i <= raw.length {
-            if i == raw.length || u8(raw.data[i]) == 44 {
+            if i == raw.length || u8(raw.data[i])! == 44 {
                 if k < n {
                     cells[k] = val_str(this.copy_sv(a, libAether::v0::str::slice(raw, start, i)));
                     k = k + 1;
@@ -214,7 +214,7 @@ pub class ApexRuntime {
                 Value dd = this.deref(d);
                 if value_is_str(dd) {
                     usize len = value_len(dd);
-                    if value_is_int(lv) && value_i(lv) >= 0 && usize(value_i(lv)) <= len { len = usize(value_i(lv)); };
+                    if value_is_int(lv) && value_i(lv) >= 0 && usize(value_i(lv))! <= len { len = usize(value_i(lv))!; };
                     return libAether::TL::String::View { .data = value_str_data(dd), .length = len };
                 };
             };
@@ -233,9 +233,9 @@ pub class ApexRuntime {
         if argv == null { return false; };
         argv[0] = val_str(input);
         argv[1] = val_int(i64(pos));
-        interp::FuncEntry* fe = find_method_best(p, u->tid, sv("axiom_read"), 2, argv);
+        interp::FuncEntry* fe = p.find_method_best(u->tid, sv("axiom_read"), 2, argv);
         if fe == null { return false; };
-        u32 oid = create_struct_obj(p, na, u->tid, sve());
+        u32 oid = p.create_struct_obj(na, u->tid, sve());
         if oid == 0 { return false; };
         Value recv_cell = make_struct_value(oid, u->tid);
         Value rv = p.call_user(na, fe, &recv_cell, null, 2, argv, source::span_make(0, 0, 0), null, 0);
@@ -246,9 +246,9 @@ pub class ApexRuntime {
         if !this.get_field(p, rv, sv("slots"), slotsv) { return false; };
         Value sl = this.deref(slotsv);
         u64 mid = 0;
-        if value_is_struct(sl) { mid = var_id_of(p, sl); };
+        if value_is_struct(sl) { mid = p.var_id_of(sl); };
         *members_out = mid;
-        *end_out = usize(value_i(endv));
+        *end_out = usize(value_i(endv))!;
         return true;
     };
 
@@ -261,10 +261,10 @@ pub class ApexRuntime {
         libAether::v0::alloc::Arena& na = *arena_ptr;
         interp::Value* argv = libAether::v0::alloc::arena_alloc_type<interp::Value>(na, 1);
         if argv == null { return false; };
-        argv[0] = var_make_value(p, na, sv("Var"), members);
-        interp::FuncEntry* fe = find_method_best(p, u->tid, sv("axiom_write"), 1, argv);
+        argv[0] = p.var_make_value(na, sv("Var"), members);
+        interp::FuncEntry* fe = p.find_method_best(u->tid, sv("axiom_write"), 1, argv);
         if fe == null { return false; };
-        u32 oid = create_struct_obj(p, na, u->tid, sve());
+        u32 oid = p.create_struct_obj(na, u->tid, sve());
         if oid == 0 { return false; };
         Value recv_cell = make_struct_value(oid, u->tid);
         Value rv = p.call_user(na, fe, &recv_cell, null, 1, argv, source::span_make(0, 0, 0), null, 0);
@@ -280,7 +280,7 @@ pub class ApexRuntime {
         usize i = 0;
         while i < p.prog->len {
             process::ProcSym xs = p.prog->syms[i];
-            if xs.kind == process::ProcKind::PKExtension && merged_node(p, xs.unit, xs.node) == eid {
+            if xs.kind == process::ProcKind::PKExtension && p.merged_node(xs.unit, xs.node) == eid {
                 if sv_eq(xs.qname, "apex::Axiom") { return true; };
                 libAether::TL::String::View tail = sv("::apex::Axiom");
                 if xs.qname.length > tail.length {
@@ -339,7 +339,7 @@ pub class ApexRuntime {
         };
         if n->kind == libAether::v0::apex::ApexNodeKind::Slot {
             u64 child = 0;
-            if table_id == 0 || !var_table_find(p, table_id, n->text, child) {
+            if table_id == 0 || !p.var_table_find(table_id, n->text, child) {
                 missing = n->text;
                 return 1;
             };
@@ -386,13 +386,13 @@ pub class ApexRuntime {
     };
 
     Value interp_match(Interp& p, libAether::v0::alloc::Arena& a, interp::Value* vals, u32 nargs, source::Span sp) {
-        u32 mtid = find_type(p, sv("apex::Match"));
-        if mtid == 0 { mtid = find_type(p, sv("Match")); };
-        if mtid == 0 { rt(p, a, 10005, sp, "apex::Match type is not available"); return val_void(); };
-        u32 moid = create_struct_obj(p, a, mtid, sve());
-        if moid == 0 { rt(p, a, 10007, sp, "out of memory"); return val_void(); };
-        u64 table_id = var_box_new(p, a, 5, val_void());
-        Value varsv = var_make_value(p, a, sv("Var"), table_id);
+        u32 mtid = p.find_type(sv("apex::Match"));
+        if mtid == 0 { mtid = p.find_type(sv("Match")); };
+        if mtid == 0 { p.raise_error(a, 10005, sp, "apex::Match type is not available"); return val_void(); };
+        u32 moid = p.create_struct_obj(a, mtid, sve());
+        if moid == 0 { p.raise_error(a, 10007, sp, "out of memory"); return val_void(); };
+        u64 table_id = p.var_box_new(a, 5, val_void());
+        Value varsv = p.var_make_value(a, sv("Var"), table_id);
         this.set_field(p, moid, sv("finished"), val_int_typed(0, prim_code(sv("bool"))));
         this.set_field(p, moid, sv("end"), val_int(0));
         this.set_field(p, moid, sv("vars"), varsv);
@@ -461,21 +461,21 @@ pub class ApexRuntime {
                     if !is_list { lists[si] = val_int(0); };
                     let child = u64(0);
                     if is_list {
-                        child = var_box_new(p, a, 8, this.list_value(p, a, sv0.raw));
+                        child = p.var_box_new(a, 8, this.list_value(p, a, sv0.raw));
                     } else if sv0.value.tag == libAether::v0::apex::ValueTag::Int {
-                        child = var_box_new(p, a, 1, val_int(sv0.value.i));
+                        child = p.var_box_new(a, 1, val_int(sv0.value.i));
                     } else if sv0.value.tag == libAether::v0::apex::ValueTag::Float {
-                        child = var_box_new(p, a, 2, val_float(sv0.value.f));
+                        child = p.var_box_new(a, 2, val_float(sv0.value.f));
                     } else if sv0.value.tag == libAether::v0::apex::ValueTag::Bool {
                         let bv = i64(0);
                         if sv0.value.b { bv = 1; };
-                        child = var_box_new(p, a, 3, val_int_typed(bv, prim_code(sv("bool"))));
+                        child = p.var_box_new(a, 3, val_int_typed(bv, prim_code(sv("bool"))));
                     } else if sv0.value.tag == libAether::v0::apex::ValueTag::Var {
-                        child = var_box_clone(p, a, sv0.value.var, 0);
+                        child = p.var_box_clone(a, sv0.value.var, 0);
                     } else {
-                        child = var_box_new(p, a, 4, val_str(this.copy_sv(a, sv0.raw)));
+                        child = p.var_box_new(a, 4, val_str(this.copy_sv(a, sv0.raw)));
                     };
-                    var_table_set(p, a, var_box(p, table_id), key, child);
+                    p.var_table_set(a, p.var_box(table_id), key, child);
                     si = si + 1;
                 };
                 this.set_field(p, moid, sv("slot_starts"), val_array(starts, n));
@@ -508,12 +508,12 @@ pub class ApexRuntime {
         if input.data == null { return this.make_result_err(p, a, targ, this.error_text(p, a, sv("InvalidArgument"), sv("detail"), sv("match")), sp); };
         Value snv;
         u32 n = 0;
-        if this.get_field(p, matchv, sv("slot_n"), snv) && value_is_int(snv) && value_i(snv) > 0 { n = u32(value_i(snv)); };
+        if this.get_field(p, matchv, sv("slot_n"), snv) && value_is_int(snv) && value_i(snv) > 0 { n = u32(value_i(snv))!; };
         Value varsv;
         u64 table_id = 0;
         if this.get_field(p, matchv, sv("vars"), varsv) {
             Value dv = this.deref(varsv);
-            if value_is_struct(dv) { table_id = var_id_of(p, dv); };
+            if value_is_struct(dv) { table_id = p.var_id_of(dv); };
         };
         libAether::v0::alloc::Arena na = libAether::v0::alloc::arena_new();
         libAether::v0::apex::ApexContext ctx = libAether::v0::apex::ctx_default();
@@ -528,7 +528,7 @@ pub class ApexRuntime {
         libAether::v0::apex::ApexPath* path = null;
         Value eidv;
         if this.get_field(p, matchv, sv("entry_id"), eidv) && value_is_int(eidv) {
-            path = libAether::v0::apex::find_path(prog, u64(value_i(eidv)));
+            path = libAether::v0::apex::find_path(prog, u64(value_i(eidv))!);
         };
         Value stv; Value env; Value nmv;
         bool have_slots = false;
@@ -570,15 +570,15 @@ pub class ApexRuntime {
                     Value ev0 = this.deref(ends[idx]);
                     Value nv0 = this.deref(names[idx]);
                     usize st = 0; usize en = 0;
-                    if value_is_int(sv0) && value_i(sv0) > 0 { st = usize(value_i(sv0)); };
-                    if value_is_int(ev0) && value_i(ev0) > 0 { en = usize(value_i(ev0)); };
+                    if value_is_int(sv0) && value_i(sv0) > 0 { st = usize(value_i(sv0))!; };
+                    if value_is_int(ev0) && value_i(ev0) > 0 { en = usize(value_i(ev0))!; };
                     if en > input.length { en = input.length; };
                     if st >= src_pos && st <= input.length {
                         out.view_add(a, libAether::v0::str::slice(input, src_pos, st));
                         if value_is_str(nv0) {
                             libAether::TL::String::View key = libAether::TL::String::View { .data = value_str_data(nv0), .length = value_len(nv0) };
                             u64 child = 0;
-                            if table_id == 0 || !var_table_find(p, table_id, key, child) {
+                            if table_id == 0 || !p.var_table_find(table_id, key, child) {
                                 return this.make_result_err(p, a, targ, this.error_text(p, a, sv("SlotTypo"), sv("typo"), key), sp);
                             };
                             libAether::v0::apex::ApexNode* sn = null;
@@ -619,7 +619,7 @@ pub class ApexRuntime {
         if src.data == null { return this.make_result_err(p, a, targ, this.error_text(p, a, sv("InvalidArgument"), sv("detail"), sv("conf")), sp); };
         u64 table_id = 0;
         Value valsv = this.deref(vals[1]);
-        if value_is_struct(valsv) { table_id = var_id_of(p, valsv); };
+        if value_is_struct(valsv) { table_id = p.var_id_of(valsv); };
         libAether::v0::alloc::Arena na = libAether::v0::alloc::arena_new();
         libAether::v0::apex::ApexContext ctx = libAether::v0::apex::ctx_default();
         this.build_context(p, na, ctx);
@@ -671,166 +671,6 @@ struct ApexInterpUser {
     u32 tid;
 };
 
-
-
-
-
 // Return codes: 0 ok, 1 missing slot (name in missing), 2 no branch, 3 axiom write.
-
-
-
-
-
-Value var_coerce_decl(Interp& p, libAether::v0::alloc::Arena& a, libAether::TL::String::View typetext, Value v, bool& ok) {
-    ok = true;
-    if sv_is_var_name(type_base(p, typetext)) { return v; };
-    if !value_is_var(p, v) { return coerce_decl(p, a, typetext, v); };
-    let out = val_void();
-    let reason = u8(2);
-    if var_convert(p, a, typetext, v, out, reason) {
-        libAether::TL::String::View tb = type_base(p, typetext);
-        if is_primitive_name(tb) || sv_eq(tb, "bool") { return convert_to_type(p, a, typetext, out); };
-        return out;
-    };
-    ok = false;
-    rt(p, a, 10011, nspan(p, p.cur_node), "Var conversion failed");
-    return val_void();
-};
-
-pub Value eval_member(Interp& p, libAether::v0::alloc::Arena& a, u32 id) {
-    ast::AstNode* n = nd(p, id);
-    if n == null { return val_void(); };
-    u32 base = c0(p, id);
-    if n->payload == 0 && !sv_eq(n->text, "id") {
-        ast::AstNode* bn0 = nd(p, base);
-        if bn0 != null && (bn0->kind == ast::NodeKind::Ident || bn0->kind == ast::NodeKind::Path || bn0->kind == ast::NodeKind::Member || bn0->kind == ast::NodeKind::Index || bn0->kind == ast::NodeKind::This) {
-            interp::Value* bc0 = try_lvalue(p, a, base);
-            let bv0 = val_void();
-            let have_bv = false;
-            if bc0 != null { bv0 = *bc0; have_bv = true; }
-            else { bv0 = eval_expr(p, a, base); if p.failed { return val_void(); }; have_bv = true; };
-            if have_bv && value_is_var(p, bv0) {
-                u64 tid0 = var_id_of(p, bv0);
-                VarBox* tb0 = var_box(p, tid0);
-                if tb0 != null && tb0->kind == 5 {
-                    u64 found0 = 0;
-                    bool has0 = var_table_find(p, tid0, n->text, found0);
-                    if !has0 && p.ct_mode {
-                        rt(p, a, 10005, n->span, "unknown APEX slot name");
-                        return val_void();
-                    };
-                    u64 cid0 = found0;
-                    if !has0 { cid0 = var_table_get(p, a, tid0, n->text); };
-                    return var_make_value(p, a, var_type_name_of(p, bv0), cid0);
-                };
-                rt(p, a, 10007, n->span, "member access on a non-table Var");
-                return val_void();
-            };
-        };
-    };
-    interp::Value* cell = null;
-    if n->payload == 1 {
-        Value bv = eval_expr(p, a, base);
-        if p.failed { return val_void(); };
-        if value_is_ptr(bv) {
-            if value_ptr(bv) == null { rt(p, a, 10001, n->span, "null pointer dereference"); return val_void(); };
-            cell = value_ptr(bv);
-        } else if value_is_struct(bv) || value_is_enum_struct(bv) {
-            ast::AstNode* ba = nd(p, base);
-            interp::Value* bc = null;
-            if ba == null || ba->kind != ast::NodeKind::Call { bc = try_lvalue(p, a, base); };
-            if bc == null { bc = tmp_cell(p, a, bv); };
-            cell = follow_operator_arrow_cell(p, a, bc, n->span);
-            if cell == null { return val_void(); };
-        } else {
-            rt(p, a, 10007, n->span, "`->` needs a pointer or a value with operator->");
-            return val_void();
-        };
-    } else {
-        ast::AstNode* ba0 = nd(p, base);
-        if ba0 != null && ba0->kind == ast::NodeKind::Call {
-            Value bv0 = eval_expr(p, a, base);
-            if p.failed { return val_void(); };
-            cell = tmp_cell(p, a, bv0);
-        } else {
-            cell = try_lvalue(p, a, base);
-            if cell == null {
-                Value bv = eval_expr(p, a, base);
-                if p.failed { return val_void(); };
-                cell = tmp_cell(p, a, bv);
-            };
-        };
-    };
-    Value* fc = member_cell(p, a, cell, n->text, n->span);
-    if fc == null && n->payload == 0 {
-        fc = call_operator_dot_cell(p, a, cell, n->text, n->span);
-    };
-    if fc == null {
-        if !p.failed { rt(p, a, 10005, n->span, "no such field"); };
-        return val_void();
-    };
-    Value fv = *fc;
-    if value_is_int(fv) && cell != null {
-        Value bv1 = *cell;
-        if value_obj(bv1) != 0 && usize(value_obj(bv1)) <= p.objs_len {
-            Obj* bo = &p.objs[usize(value_obj(bv1) - 1)];
-            u32 fi = field_index_by_name(p, bo->type_id, bo->variant, n->text);
-            if fi != 0 {
-                u32 fnode = variant_field_node(p, bo->type_id, bo->variant, fi);
-                ast::AstNode* fn = nd(p, fnode);
-                if fn != null && typetext::tt_has_safe(fn->text2) { fv.safe = true; };
-            };
-        };
-    };
-    return fv;
-};
-
-pub Value eval_index(Interp& p, libAether::v0::alloc::Arena& a, u32 id) {
-    ast::AstNode* n = nd(p, id);
-    u32 idx_base0 = c0(p, id);
-    ast::AstNode* bn0 = nd(p, idx_base0);
-    if bn0 != null && bn0->next_sibling != 0 {
-        let bv0 = val_void();
-        interp::Value* bc0 = try_lvalue(p, a, idx_base0);
-        if bc0 != null { bv0 = *bc0; }
-        else if bn0->kind == ast::NodeKind::Ident || bn0->kind == ast::NodeKind::Path || bn0->kind == ast::NodeKind::Member || bn0->kind == ast::NodeKind::Index {
-            bv0 = eval_expr(p, a, idx_base0);
-            if p.failed { return val_void(); };
-        };
-        if value_is_var(p, bv0) {
-            Value kv0 = eval_expr(p, a, bn0->next_sibling);
-            if p.failed { return val_void(); };
-            if !value_is_str(kv0) { rt(p, a, 10007, n->span, "Var index must be a string"); return val_void(); };
-            u64 tid0 = var_id_of(p, bv0);
-            u64 cid0 = var_table_get(p, a, tid0, kv0.s);
-            return var_make_value(p, a, var_type_name_of(p, bv0), cid0);
-        };
-    };
-    interp::Value* cell = try_lvalue(p, a, id);
-    if cell == null && !p.failed {
-        // Indexing a string value directly (for example a string literal).
-        u32 base = c0(p, id);
-        ast::AstNode* bn = nd(p, base);
-        if bn != null && bn->next_sibling != 0 {
-            Value bv = eval_expr(p, a, base);
-            if p.failed { return val_void(); };
-            if value_is_str(bv) {
-                Value iv = eval_expr(p, a, bn->next_sibling);
-                if !p.failed && value_is_int(iv) && value_i(iv) >= 0 && usize(value_i(iv)) <= value_len(bv) {
-                    if usize(value_i(iv)) == value_len(bv) { return val_int(0); };
-                    return val_int(i64(u8(value_str_data(bv)[usize(value_i(iv))])));
-                };
-                if !p.failed { rt(p, a, 10003, n->span, "index out of bounds"); };
-                return val_void();
-            };
-        };
-    };
-    if cell == null {
-        if !p.failed { rt(p, a, 10003, n->span, "index out of bounds"); };
-        return val_void();
-    };
-    return *cell;
-};
-
 
 };

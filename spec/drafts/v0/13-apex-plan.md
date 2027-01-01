@@ -4,7 +4,7 @@ Status: `[done]`. APEX A1-A13 live in `include/libAether/apex/`
 (`pub module libAether::v0::apex`); the files are included by
 `include/libAether.xpp`. The old `include/libAether/apex.xpp` wrapper was
 removed in refactor step 7.
-Source spec: `C:\Claude-Memory\projects\apex-spec.md` (revision 2).
+Source spec: `spec/apex-spec.md` (revision 2).
 APEX = Aether Parsing Expression. It will live in `libAether`.
 
 ## Why now

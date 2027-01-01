@@ -1,7 +1,99 @@
 # Catpp X++ refactor plan
 
-Date: 2026-12-25. This is the working plan for the post-APEX refactor.
+Date: 2026-12-25. Updated: 2026-12-29 for the post-IR codebase. This is the working plan for the post-APEX refactor.
 Each step is one commit and runs the full gate. Steps are marked done as they land.
+
+## Post-IR status (2026-12-29)
+
+The old steps 1-14 and the "Refactor closed" note below describe the compiler before the
+flow-IR pipeline was added. They are historical, not the status of the whole current compiler.
+Parts that still match the code: `include/libAether.xpp` is gone; APEX lives under
+`include/apex/`; all source files have an explicit `@static_root` module; the old compiler
+helpers are class methods; `libAether::TL::String` and `String::View` already exist; the string library shape
+stage was verified on 2026-12-29 and needs no code change.
+
+Parts that no longer match the code:
+
+- The baseline numbers are old: the current gate is 966 tests, 36 example runs, 493 stress
+  parity checks, and 1,502 parity items across examples/demos/stress/tests.
+- The old open list in step 9/10 is partly stale: the parser entry points (`parse_unit` etc.)
+  are already `Parser` methods and call sites use `.parse_unit()`. The old `apex_*` free
+  forwarders were removed in wave14; only the two C callback adapters for `ctx_add_axiom`
+  remain in `apex.xpp`. Free `Interp` helpers remain in the seven interpreter files.
+- The layout section does not cover the new `code/v0/ir/` pipeline. It has three large files:
+  `ir.xpp` (3,068 lines, 68 free functions, one `Verifier` class), `lower.xpp` (12,127 lines,
+  206 free functions, a `Lower` data class with no methods) and `cgen.xpp` (1,140 lines,
+  33 free functions, no class). That is 307 free functions outside classes in IR code alone.
+
+Adjusted IR stages:
+
+- IR-0 [done] Correct this plan for the post-IR code and audit the IR debt.
+- IR-1 [done this turn] Move all `irgen` helpers in `code/v0/ir/cgen.xpp` into `class CGen`
+  methods and keep the module-level `generate_ir_c` entry point as a thin wrapper.
+  Behaviour-preserving; no generator output change.
+- IR-2 [done this turn] Split `code/v0/ir/lower.xpp` into `code/v0/ir/lower/` section
+  files: `core`, `helpers`, `types`, `insts`, `places`, `exprs`, `stmts`, `collect`,
+  `driver`. Each file repeats module `irlower` and `@static_root`; `main.xpp` lists them.
+  Mechanical; no lowering logic changed.
+- IR-3 [done this turn] Move all 222 `Lower& L` helpers to methods on `class Lower`,
+  with `lower_units` still the public entry and using `L.method(...)` calls. X++ has no
+  partial classes, so the method bodies live in `code/v0/ir/lower/core.xpp`; the other
+  section files keep the pure helpers. Behaviour-preserving.
+- IR-4 [done this turn] Move `ir.xpp` free functions to methods on `Module`, `Printer`
+  and `Verifier` where the receiver is clear. `Module` gets the pool, string and
+  function-building methods; `Printer` holds output state for the dump and diagnostic
+  methods; `Verifier` returns its result directly; `DiagList` gets `init`. Small pure
+  value constructors, enum word helpers and `is_terminator` stay free functions.
+  Behaviour-preserving.
+- IR-5 [done] Split `lower/core.xpp` by making four smaller helper classes, one
+  class per commit with the full gates after each commit. Keep module `irlower` and
+  `@static_root`. Classes: statement lowering (`StmtLower`, `stmt_lower.xpp`),
+  expression lowering (`ExprLower`, `expr_lower.xpp`), type and place lowering
+  (`TypePlaceLower`, `type_place_lower.xpp`) and collection (`CollectLower`,
+  `collect_lower.xpp`). Each helper holds a `Lower* l` pointer; `Lower` keeps the
+  shared state and calls into the helper classes. `lower_units` stays the public
+  entry. No behaviour or output change.
+- Templates/macros/comptime cleanup (after IR-5) [done] Generic array helpers replace
+  repeated append/grow code; scoped emit macros generate token metadata checks; comptime
+  FNV constants and hash helpers live in `text.xpp`. Diagnostic code words and
+  the `explain` command text stayed untouched because this stage forbids diagnostic changes.
+  Behaviour and generated C for user programs stayed identical; selfhost stage2 == stage3 C.
+- Interpreter method cleanup [done] Moved all 222 remaining free `Interp& p` helpers in
+  calls/comptime/driver/eval/exec/var/objects, plus the three free Interp helpers in apex,
+  into `Interp` methods. The existing `bind_cell` and `lookup` methods were identical to
+  the free versions, so the free duplicates were removed and their calls route to the
+  existing methods. The existing simple `scope_pop` method and the destructor-aware free
+  `scope_pop` had different behaviour; the free one became `pop_scope` so both keep
+  their old behaviour. Parser entry points were already methods; the old ApexRuntime
+  forwarders were already removed in wave14. The only remaining ApexRuntime adapters are
+  the two `apex_interp_axiom_read/write` C callback functions. Behaviour and generated C
+  stayed identical; diagnostic codes, messages and error order were untouched. Runtime
+  policy helpers in `runtime.xpp` and library `Vec<T>`/`vec_*` wrappers were left alone
+  for later stages.
+- Interpreter runtime helper cleanup [done] Moved the remaining 78 free `Interp& p`
+  helpers in `runtime.xpp` (policy, value/type, program setup and lookup helpers) onto
+  `Interp` methods. The free `rt(...)` error helper became the `raise_error` method
+  because `Interp` already has an `rt` field. Behaviour and diagnostics are unchanged.
+  Library `Vec<T>`/`vec_*` wrappers were handled in the next stage.
+- Library `Vec<T>` cleanup [done] Moved the growable-array reserve/append core into
+  `Vec<T>` methods (`reserve_with`, `push_with`). The raw `reserve_array`/`push_array`
+  helpers, their `grow`/`append` aliases and the `vec_*` wrappers now delegate to the
+  class. `Vec<T>` field layout, public signatures, allocation growth and return values
+  are unchanged; no caller call sites changed.
+- String library shape [verified, no code change] `include/libAether/TL/String.xpp` already
+  defines `libAether::TL::String` as a class with the nested `String::View` type and the
+  full string interface. No `StrView` name remains in source; compiler, `libAether`, tests,
+  examples and demos use `String::View` (or `libAether::TL::String`). No alias is needed.
+  `include/libAether.xpp` no longer exists; the module is split into named roots
+  `v0.xpp`, `TL.xpp` and `async.xpp`, with library files in `v0/`, `TL/`, `async/` and
+  `Sandbox/`; no further mechanical split was needed. Behaviour and ABI are unchanged.
+
+## Language feature to discuss with the owner
+
+- `partial classes`: a way to spread one class body over several files. This would let
+  X++ keep large classes such as `Lower`, `Generator` and `Verifier` readable without
+  moving their methods into smaller helper classes. This is only a note for owner
+  discussion; do not build this feature in the current refactor task.
 
 ## Baseline
 
@@ -52,11 +144,18 @@ classes with methods:
   and grow loops; arena stays an explicit parameter; data layout unchanged.
 - Macros: scoped `emit`/comptime macros generate metadata tables for token kind
   words/keywords, node kind names and dump keys, diagnostic code words and
-  `--explain` text, builtin type names and C maps. Output stays byte-identical.
+  the `explain` command text, builtin type names and C maps. Output stays byte-identical.
 - Comptime: replace long literal switches with comptime constants/functions for
   builtin type maps, node/token metadata and error text. Verify the stored
   bootstrap binary still compiles the source after each table move.
 - Keep the existing APEX `typetext` pattern. Add no new APEX API.
+
+Stage status: the generic `vec::append<T>`/`vec::grow<T>` replacements, the token metadata
+emit macros, and the shared comptime FNV helpers are landed. Diagnostic metadata and
+the `explain` command text were left byte-identical (stage rule 2). The library `Vec<T>` cleanup
+is also done: `Vec` holds the one reserve/append core, and `reserve_array`/`push_array`,
+`grow`/`append` and the `vec_*` wrappers delegate to it. The `Vec` layout, public
+signatures and behaviour are unchanged.
 
 ## Steps
 
@@ -71,17 +170,18 @@ classes with methods:
 6. [done] Split interp. Mechanical.
 7. [done] Split api/workspace. Mechanical.
 8. [done] Generator class (`G` -> `Generator` with existing methods). Behaviour-preserving.
-9. [partial] `Interp`, `Runtime` and `Scope` are classes. `Runtime::reset` is a method.
-   `ApexRuntime` is a class with 27 methods in `interp/apex.xpp`. **Open:** the old
-   `apex_*` free forwarders in `apex.xpp` still exist and `exec.xpp` / `comptime.xpp`
-   still call them. Other free `Interp` helpers in `calls`, `comptime`, `driver`,
-   `eval`, `exec`, `var` and `objects` are unchanged.
+9. [done] `Interp`, `Runtime` and `Scope` are classes. `Runtime::reset` is a method.
+   `ApexRuntime` is a class with 27 methods in `interp/apex.xpp`. The old `apex_*` free
+   forwarders were removed in wave14; only `apex_interp_axiom_read` and
+   `apex_interp_axiom_write` remain as C callback adapters for `ctx_add_axiom`. All
+   remaining free `Interp& p` helpers in `calls`, `comptime`, `driver`, `eval`, `exec`,
+   `var`, `objects` and `runtime.xpp` are now `Interp` methods.
 10. [partial] `Program` has `init`, `reset`, `bind_ext`, `add`, `gen_frame_*`,
    `type_base`, `sym_index`, `sym_index_build` and `sym_index_add_node` methods;
    call sites in `collect`, `mono` and `runtime` are updated. `Parser` has 31
-   token/node/pattern helper methods. `Mono`, `Comptime`, `Prover` and
-   `OperatorPass` are classes. **Open:** `Parser` entry points (`parse_unit` and
-   friends) still take the state by hand.
+   token/node/pattern helper methods, including the entry point `parse_unit()`;
+   call sites use `.parse_unit()`. `Mono`, `Comptime`, `Prover` and
+   `OperatorPass` are classes.
 11. [partial] `TextBuf`, `SourceManager`, `DiagList`, `TokenList`, `AstUnit` methods
    are used by call sites in `code/`, `lsp/` and `analysis/`; the old `tb_*`,
    `sm_*`, `dl_*`, `tl_*`, `ast_*` and `au_*` forwarders are deleted.
@@ -90,7 +190,7 @@ classes with methods:
    `Environment` has the session and cache wrapper methods.
    `Cache` has `load_unit`, `store_unit`, `hash_text`, `manifest_find`,
    `manifest_read` and `manifest_write`; `Environment` call sites use a local
-   `Cache cache_io`. `ApexRuntime` forwarders remain (see step 9).
+   `Cache cache_io`. `ApexRuntime` forwarders are done (see step 9).
 12. [done] `vec::grow<T>` and `vec::append<T>` added; library `Vec` and all internal `push_array`/`reserve_array` call sites use them. Old helpers stay for compatibility.
 13. [done] Scoped emit macro for parser setup helpers replaced by `Parser` methods; metadata lookup functions in `token.xpp` were checked and kept byte-identical.
 14. [done] Cleanup, docs, fresh `--full` build, store binary update. No push.
@@ -105,22 +205,26 @@ a spec note.
 The refactor is close to closed. This batch finished the shared-helper and JSON
 call-site coverage, including LSP and analysis. The exact open list is:
 
-1. `ApexRuntime`: replace the remaining `apex_*` call sites in `exec.xpp` and
-   `comptime.xpp`, then delete the forwarders in `apex.xpp`.
+1. `ApexRuntime`: done in wave14; no old `apex_*` free forwarders remain. The two
+   `apex_interp_axiom_read/write` functions stay as callback adapters because
+   `ctx_add_axiom` takes C function pointers.
    Finding: method calls through a module global (`ga.hi()`) and through a
    pointer field (`b.pa->hi()`) already resolve. The only gap was a method on a
    dereferenced value written as `(*expr).hi()`. Fixed `expr_value_type_sym` in
    `generators/aetherc/exprs.xpp` to propagate the type through unary `*` and
    `&`. A scratch case now compiles through AetherC. Call-site conversion is
    still open.
-2. `Parser`: move `parse_unit` and its entry helpers to `Parser` methods and
-   update call sites.
-4. `Interp`: move the remaining free helpers in `calls`, `comptime`, `driver`,
-   `eval`, `exec`, `var` and `objects` to methods and update callers.
+2. `Parser`: done; `parse_unit` and its entry helpers are `Parser` methods and
+   call sites use `.parse_unit()`.
+4. `Interp`: done; the helpers in `calls`, `comptime`, `driver`, `eval`, `exec`,
+   `var`, `objects` and `runtime.xpp` are methods and callers are updated.
+5. Library `Vec<T>`: done; `Vec` owns the reserve/append core and the `vec_*` wrappers
+   delegate to it. The `String`/`String::View` shape was verified in the next stage;
+   other library files remain for later.
 
 ## Gates and speed
 
-- `build.sh` builds the compiler with `--opt` (C `-O1`). Measured after this
+- `build.sh` builds the compiler with `--release` (C `-O1`). Measured after this
   batch: warm no-op 0.812-0.859 s; cold build 5.265 s.
 - Gates after this batch: 595 tests; demos 20/20; selfhost 595 with identical
   stage C; LSP features and stress pass; `api_selftest.sh` passes; stress
@@ -130,9 +234,9 @@ call-site coverage, including LSP and analysis. The exact open list is:
 - Earlier class work: `Mono`, `Comptime`, `Prover`, `Environment::make_full`
   (`b2a8adc`); speed fix (`5ab0c8e`).
 
-## Refactor closed
+## Refactor closed (pre-IR compiler; historical)
 
-The X++ class refactor is done. The remaining free `calls.xpp` helpers stay free on purpose:
+The X++ class refactor of the pre-IR compiler is done. The remaining free `calls.xpp` helpers stay free on purpose:
 `route_print`, `host_alloc_zero_cells`, `router_extern`, `call_lambda`,
 `interp_type_name_by_node`, `eval_atomic_method`, `interp_is_thread_create_name`,
 `eval_thread_create`, `eval_thread_wait`, `eval_thread_method`, plus `tb_hex`,

@@ -17,8 +17,7 @@ Each showcase:
   and the exact command from the project root;
 - has a tiny self-check in `main.xpp` that exits nonzero (and does not print
   `<name>: ok`) when the feature breaks;
-- compiles and runs through AetherC (`./build/catpp.exe
-  examples/<name>/main.xpp -g AetherC --run`) and also runs under `--interp`
+- compiles and runs through AetherC (`./build/catpp.exe run --backend c examples/<name>/main.xpp`) and also runs under `--interp`
   where the feature makes sense;
 - is listed in `examples/run_all.sh`, which builds and runs every example and
   checks exit code 0 and `<name>: ok` output.
@@ -35,6 +34,11 @@ Showcase table:
 | --- | --- | --- |
 | `comptime_layers/` | `comptime(N)` layers from the highest layer down | `examples/run_all.sh` |
 | `block_traits/` | block traits with arguments and emitted members | `examples/run_all.sh` |
+| `export/` | `export` re-exports a visible `pub` module transitively | `examples/run_all.sh` |
+| `extension_blocks/` | `public`, `required`, `provided` and `defined` compiler block traits | `examples/run_all.sh` |
+
+| `comptime_type/` | PascalCase comptime type functions and a `comptime type` declaration in `required` | `examples/run_all.sh` |
+
 | `operator_overloading/` | overloaded operators and a literal suffix | `examples/run_all.sh` |
 | `var_dot/` | `Var` tables with `operator.` key access | `examples/run_all.sh` |
 | `string_view/` | `String` and non-owning `String::View` slices | `examples/run_all.sh` |
@@ -43,7 +47,7 @@ Showcase table:
 | `ownership_move_ref/` | `Moveable`, `move(a)`, `&ref` and `safe` ownership calls | `examples/run_all.sh` |
 | `sendable_shareable/` | verified `Sendable` and `Shareable` struct fields | `examples/run_all.sh` |
 | `diagnostic_levels/` | `#demote`/`#promote` levels for the next symbol | `examples/run_all.sh` |
-| `lax_proof_report/` | one-block `xpp-lax-proof` and `--build-report` | `examples/run_all.sh` |
+| `lax_proof_report/` | one-block `xpp-lax-proof` and `--report` | `examples/run_all.sh` |
 | `apex_match/` | APEX `match` and `substitute` on a small grammar | `examples/run_all.sh` |
 | `c_link_libs/` | `@c_link` library flags (AetherC-only) | `examples/run_all.sh` |
 | `sandbox_capabilities/` | default-deny `Environment` with granted symbol/directory (AetherC-only) | `examples/run_all.sh` |
@@ -59,7 +63,7 @@ Showcase table:
 `tests/run_examples.sh` checks `proven_result_access`, `tuple_basic`,
 `demote_profile`, `cleanup_on_try`, `composite_bounds`, `generic_bounds` and
 `type_invariants`: it runs
-both backends, compares output and `--dFormat=agent` diagnostics, and requires
+both backends, compares output and `--format agent` diagnostics, and requires
 negative files to fail with their expected error code. That script is part of
 `build/run_gates.sh`. `examples/run_all.sh` builds and runs all projects except
 those three wave-22 projects; it also runs `cleanup_on_try`, `composite_bounds`

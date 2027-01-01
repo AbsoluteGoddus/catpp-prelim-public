@@ -2,8 +2,8 @@
 
 Status: draft, 2026-12-19
 Project: Catpp, the X++ compiler and interpreter, written in X++.
-Repository: `E:\Dev\Catpp\`
-Bootstrap: Catpp builds itself with the stored Catpp binary in `../catpp_binaries`. rXPP is no longer part of the build or tests; older rXPP notes in these drafts are historical.
+Repository: this project folder.
+Bootstrap: Catpp builds itself with the stored Catpp binary in the binary store. rXPP is no longer part of the build or tests; older rXPP notes in these drafts are historical.
 
 These files plan Catpp v0 only. Nothing here is final. Each decision is marked
 `[agreed]` (chosen by the user), `[proposed]` (waiting for the user), or
@@ -40,7 +40,7 @@ These files plan Catpp v0 only. Nothing here is final. Each decision is marked
   `extension Queue { ... }; extend CircularQueue by Queue;`.
 - `[agreed]` `enum struct` is required in v0. `enum class` and `class` are
   not handled by v0. `struct` is.
-- `[agreed]` Catpp is a separate project at `E:\Dev\Catpp\`. It does not mix
+- `[agreed]` Catpp is a separate project. It does not mix
   files with rXPP.
 - `[agreed]` Code is X++ modules. Catpp uses `module name { ... };` blocks.
   Modules are core to the language, not an afterthought.

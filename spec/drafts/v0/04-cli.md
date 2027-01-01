@@ -1,3 +1,5 @@
+> Superseded by `spec/cli.md` (task 28). The old flag names below are historical only.
+
 # 04 — Command line
 
 Status: `[agreed]` form is `catpp <!file> -g <!generator> -o <!output_file>`.

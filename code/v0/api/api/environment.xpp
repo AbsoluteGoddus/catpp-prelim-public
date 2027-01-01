@@ -2,15 +2,110 @@
 pub module catpp {
     @static_root: true;
 
+// ---------------------------------------------------------------- trace/profile
+// One row per compiler step. The values are module-level globals so both the
+// CLI and the Environment can name the same row.
+pub usize TRACE_LOAD = 0;
+pub usize TRACE_HASH = 1;
+pub usize TRACE_CACHE_CHECK = 2;
+pub usize TRACE_CACHE_HIT = 3;
+pub usize TRACE_CACHE_MISS = 4;
+pub usize TRACE_LEX = 5;
+pub usize TRACE_PARSE = 6;
+pub usize TRACE_ANALYZE = 7;
+pub usize TRACE_COMPTIME = 8;
+pub usize TRACE_PROVE = 9;
+pub usize TRACE_EMIT = 10;
+pub usize TRACE_GCC = 11;
+pub usize TRACE_LINK = 12;
+pub usize TRACE_PARTS = 13;
+
+pub struct TraceStat {
+        public:
+    u64 wall_ms;
+    u64 calls;
+    u64 count;
+};
+
+pub struct TraceFile {
+        public:
+    c8* name;
+    u64 wall_ms;
+};
+
+pub c8* trace_part_name(usize p) {
+    if p == TRACE_LOAD { return "load"; };
+    if p == TRACE_HASH { return "hash"; };
+    if p == TRACE_CACHE_CHECK { return "cache check"; };
+    if p == TRACE_CACHE_HIT { return "cache hit"; };
+    if p == TRACE_CACHE_MISS { return "cache miss"; };
+    if p == TRACE_LEX { return "lex"; };
+    if p == TRACE_PARSE { return "parse"; };
+    if p == TRACE_ANALYZE { return "analyze"; };
+    if p == TRACE_COMPTIME { return "comptime"; };
+    if p == TRACE_PROVE { return "prove"; };
+    if p == TRACE_EMIT { return "emit"; };
+    if p == TRACE_GCC { return "gcc"; };
+    if p == TRACE_LINK { return "link"; };
+    return "unknown";
+};
+
+bool trace_cstr_eq(c8* a, c8* b) {
+    if a == b { return true; };
+    if a == null || b == null { return false; };
+    let i = 0usize;
+    while a[i] != 0 && b[i] != 0 {
+        if a[i] != b[i] { return false; };
+        i = i + 1;
+    };
+    return a[i] == b[i];
+};
+
 // ---------------------------------------------------------------- Environment
+
+pub struct LibResolveState {
+    libAether::TL::String::View* names;
+    libAether::TL::String::View* versions;
+    libAether::TL::String::View* req_names;
+    libAether::TL::String::View* req_versions;
+    usize len;
+    usize req_len;
+    usize cap;
+    c8* project_root;
+    bool project_loaded;
+};
+
+// A value inside a library route body. Route bodies are a small pure subset
+// of X++: bool, int, string, string array, and the xpp::Include value.
+pub struct LibRouteVal {
+    u32 kind;
+    bool b;
+    i64 i;
+    libAether::TL::String::View s;
+    libAether::TL::String::View* arr;
+    usize n;
+};
+
+// One #test item found by validate_tests.
+pub struct TestMeta {
+        public:
+    libAether::TL::String::View name;
+    libAether::TL::String::View func;
+    libAether::TL::String::View* deps;
+    usize* dep_idx;
+    usize ndeps;
+    source::Span attr_span;
+    source::Span fn_span;
+};
 
 pub class Environment {
         public:
-    libAether::v0::alloc::Arena owned;
+    libAether::v0::alloc::Arena* owned;
     libAether::v0::alloc::Arena* ap;
     Limits limits;
     bool capture_output;
     bool release;
+    bool checked_index;
     bool allow_extern_c;
     // AetherC generation checks referenced bodyless extern("C") symbols
     // against definitions, local @c_include headers and known C symbols.
@@ -26,6 +121,17 @@ pub class Environment {
     c8* cache_dir;
     CacheManifest cache_manifest;
     bool cache_manifest_loaded;
+    libAether::TL::String::View* lib_parts;
+    libAether::TL::String::View* lib_seps;
+    usize lib_nparts;
+    usize lib_nseps;
+    libAether::TL::String::View* lib_var_names;
+    LibRouteVal* lib_var_vals;
+    usize lib_var_len;
+    c8** lib_roots;
+    usize lib_root_count;
+    c8** lib_res_paths;
+    usize lib_res_count;
     void(c8*, c8*) overflow_cb;
     libAether::TL::String::View* patterns;
     libAether::TL::String::View* required_traits;
@@ -35,6 +141,17 @@ pub class Environment {
     u64 last_typeof_ms;
     u64 last_comptime_ms;
     u64 last_prove_ms;
+    // Optional progress/profile state. Off by default and cheap to check.
+    bool trace_on;
+    bool trace_json;
+    bool profile_on;
+    bool profile_json;
+    bool timing_on;
+    u64 trace_start_ms;
+    TraceStat* trace_parts;
+    TraceFile* trace_files;
+    usize trace_file_len;
+    usize trace_file_cap;
 
     // Fresh default-deny Environment: no file access, no extern("C") or
     // @c_include, and no program symbols available. Limits use the safe preset.
@@ -49,6 +166,7 @@ pub class Environment {
         using this;
         if ap != null { return; };
         overflow_cb = null;
+        checked_index = true;
         cache_enabled = false;
         cache_store = false;
         cache_dir = null;
@@ -61,8 +179,20 @@ pub class Environment {
         last_typeof_ms = 0u64;
         last_comptime_ms = 0u64;
         last_prove_ms = 0u64;
-        owned = libAether::v0::alloc::arena_new();
-        ap = &owned;
+        trace_on = false;
+        trace_json = false;
+        profile_on = false;
+        profile_json = false;
+        timing_on = false;
+        trace_start_ms = 0u64;
+        trace_parts = null;
+        trace_files = null;
+        trace_file_len = 0;
+        trace_file_cap = 0;
+        owned = (libAether::v0::alloc::Arena*)libAether::v0::alloc::catpp_alloc_zero(sizeof(libAether::v0::alloc::Arena), alignof(libAether::v0::alloc::Arena));
+        if owned == null { return; };
+        *owned = libAether::v0::alloc::arena_new();
+        ap = owned;
         if limits.max_depth == 0 { limits.max_depth = 192; };
         if limits.max_steps == 0u64 { limits.max_steps = 10000000u64; };
         if limits.max_read_bytes == 0u64 { limits.max_read_bytes = 67108864u64; };
@@ -79,6 +209,126 @@ pub class Environment {
     void attach(libAether::v0::alloc::Arena& arena) {
         using this;
         ap = &arena;
+    };
+
+    // Turns on the shared progress/profile counters. The legacy
+    // CATPP_BUILD_TIMING path uses the same collected numbers.
+    void trace_enable(bool progress, bool progress_json, bool profile, bool profile_json, bool legacy) {
+        using this;
+        ensure();
+        if ap == null { ap = owned; };
+        trace_on = progress;
+        trace_json = progress_json;
+        profile_on = profile;
+        profile_json = profile_json;
+        timing_on = legacy;
+        if !trace_on && !profile_on && !timing_on { return; };
+        trace_start_ms = catpp_now_ms();
+        trace_parts = libAether::v0::alloc::arena_alloc_type<TraceStat>(*ap, TRACE_PARTS);
+        trace_files = libAether::v0::alloc::arena_alloc_type<TraceFile>(*ap, 128usize);
+        trace_file_len = 0usize;
+        trace_file_cap = 128usize;
+        if trace_parts != null {
+            let pi = 0usize;
+            while pi < TRACE_PARTS {
+                trace_parts[pi].wall_ms = 0u64;
+                trace_parts[pi].calls = 0u64;
+                trace_parts[pi].count = 0u64;
+                pi = pi + 1;
+            };
+        };
+        if trace_files != null {
+            let fi = 0usize;
+            while fi < trace_file_cap {
+                trace_files[fi].name = null;
+                trace_files[fi].wall_ms = 0u64;
+                fi = fi + 1;
+            };
+        };
+    };
+
+    void trace_file_note(c8* name, u64 ms) {
+        using this;
+        if trace_files == null || name == null { return; };
+        let i = 0usize;
+        while i < trace_file_len {
+            if trace_cstr_eq(trace_files[i].name, name) {
+                trace_files[i].wall_ms = trace_files[i].wall_ms + ms;
+                return;
+            };
+            i = i + 1;
+        };
+        if trace_file_len < trace_file_cap {
+            trace_files[trace_file_len].name = name;
+            trace_files[trace_file_len].wall_ms = ms;
+            trace_file_len = trace_file_len + 1;
+        };
+    };
+
+    void trace_progress(usize part, c8* name) {
+        using this;
+        if !trace_on { return; };
+        if ap == null { ap = owned; };
+        c8* n = name;
+        if n == null { n = "program"; };
+        text::TextBuf b;
+        b.init();
+        if trace_json {
+            b.str(*ap, "{\"step\":\"");
+            b.str(*ap, trace_part_name(part));
+            b.str(*ap, "\",\"name\":\"");
+            b.json_escape(*ap, n, libAether::v0::str::cstr_len(n));
+            b.str(*ap, "\"}");
+        } else {
+            b.str(*ap, "progress: ");
+            b.str(*ap, trace_part_name(part));
+            b.putc(*ap, ' ');
+            b.str(*ap, n);
+        };
+        libAether::v0::io::err_line(b.data);
+    };
+
+    void trace_done(usize part, c8* name, u64 ms, u64 count) {
+        using this;
+        if !trace_on && !profile_on && !timing_on { return; };
+        if trace_parts != null && part < TRACE_PARTS {
+            trace_parts[part].wall_ms = trace_parts[part].wall_ms + ms;
+            trace_parts[part].calls = trace_parts[part].calls + 1u64;
+            trace_parts[part].count = trace_parts[part].count + count;
+        };
+        if profile_on && name != null && part <= TRACE_PARSE { trace_file_note(name, ms); };
+    };
+
+    void trace_mark(usize part, c8* name, u64 ms) {
+        using this;
+        trace_progress(part, name);
+        trace_done(part, name, ms, 1u64);
+    };
+
+    u64 trace_wall(usize part) {
+        using this;
+        if trace_parts == null || part >= TRACE_PARTS { return 0u64; };
+        return trace_parts[part].wall_ms;
+    };
+
+    u64 trace_calls(usize part) {
+        using this;
+        if trace_parts == null || part >= TRACE_PARTS { return 0u64; };
+        return trace_parts[part].calls;
+    };
+
+    u64 trace_count(usize part) {
+        using this;
+        if trace_parts == null || part >= TRACE_PARTS { return 0u64; };
+        return trace_parts[part].count;
+    };
+
+    u64 trace_total_ms() {
+        using this;
+        if trace_start_ms == 0u64 { return 0u64; };
+        let now = catpp_now_ms();
+        if now < trace_start_ms { return 0u64; };
+        return now - trace_start_ms;
     };
 
     // Called before a safe arithmetic trap exits a dev run: cb(function, reason).
@@ -201,13 +451,13 @@ pub class Environment {
     void bind_session(interp::Interp& ip, libAether::TL::String::View name, interp::Value v) {
         using this;
         ensure();
-        interp::session_bind(ip, *ap, name, v);
+        ip.session_bind(*ap, name, v);
     };
 
     u32 eval_session(interp::Interp& ip, libAether::TL::String::View text, interp::Value& out, libAether::TL::String::View& msg) {
         using this;
         ensure();
-        return interp::session_eval(ip, *ap, text, out, msg);
+        return ip.session_eval(*ap, text, out, msg);
     };
 
     // Adds one capability pattern with an optional required-trait list.
@@ -259,9 +509,9 @@ pub class Environment {
         c.unrestricted = unrestricted;
         c.read_only = read_only;
         c.derived = true;
-        let pc = this->pattern_count;
-        let srcp = this->patterns;
-        let srct = this->required_traits;
+        let pc = this.pattern_count;
+        let srcp = this.patterns;
+        let srct = this.required_traits;
         let cpa = c.ap;
         c.pattern_count = pc;
         if pc > 0 {
@@ -332,6 +582,7 @@ pub class Environment {
         rt.policy_on = !unrestricted;
         rt.policy_allow_extern_c = allow_extern_c;
         rt.release = release;
+        rt.checked_index = checked_index;
         rt.overflow_cb = overflow_cb;
         rt.policy_patterns = patterns;
         rt.policy_required_traits = required_traits;
@@ -400,7 +651,7 @@ pub class Environment {
 
     bool has_error(diag::DiagList& d) {
         for (usize i = 0; i < d.len; i = i + 1) {
-            if d.items[i].severity == u8(1) { return true; };
+            if d.items[i].severity == u8(1)! { return true; };
         };
         return false;
     };
@@ -427,6 +678,7 @@ pub class Environment {
         _pp350.bind(sm, *ap, tl, d, fid);
         ast::AstUnit au = _pp350.parse_unit();
         out = Unit { .unit = au, .tokens = tl, .fid = fid, .path = cstr_dup(libAether::v0::str::from_cstr(path), *ap), .diags = d, .parent_unit = 0,
+                     .include_paths = null, .include_len = 0,
                      .cache_hit = false, .dirty = false, .dirty_reason = DIRTY_NONE,
                      .cache_hash = null, .cache_iface = null, .cache_size = 0u64, .cache_mtime = 0u64 };
         return !has_error(d);
@@ -450,13 +702,1117 @@ pub class Environment {
         p.main_read_failed = false;
     };
 
+    // ---------------------------------------------------------------- libraries
+    // Library resolution for @name includes. See spec/libraries.md and
+    // the design notes for the chosen syntax.
+
+    libAether::TL::String::View lib_view(libAether::TL::String::View v) {
+        return v;
+    };
+
+    libAether::TL::String::View lib_trim(libAether::TL::String::View v) {
+        using this;
+        usize s = 0;
+        usize e = v.length;
+        while s < e && (v.data[s] == 32 || v.data[s] == 9) { s = s + 1; };
+        while e > s && (v.data[e - 1] == 32 || v.data[e - 1] == 9) { e = e - 1; };
+        return libAether::v0::str::slice(v, s, e);
+    };
+
+    c8* lib_join(c8* base, libAether::TL::String::View rel) {
+        using this;
+        text::TextBuf raw;
+        raw.init();
+        raw.str(*ap, base);
+        if rel.length > 0 && rel.data[0] != '/' && rel.data[0] != '\\' {
+            raw.str(*ap, "/");
+        };
+        raw.view_add(*ap, rel);
+        return join_normalise(libAether::v0::str::from_cstr(""), raw.view(), *ap);
+    };
+
+    bool lib_has_file(c8* base, libAether::TL::String::View rel) {
+        using this;
+        c8* p = this.lib_join(base, rel);
+        return catpp_file_exists(p) == 1;
+    };
+
+    c8* lib_project_file(c8* dir) {
+        using this;
+        c8* lp = this.lib_join(dir, libAether::v0::str::from_cstr("/lib.xpp"));
+        if catpp_file_exists(lp) == 1 { return lp; };
+        c8* apf = this.lib_join(dir, libAether::v0::str::from_cstr("/app.xpp"));
+        if catpp_file_exists(apf) == 1 { return apf; };
+        return null;
+    };
+
+    c8* lib_find_project_root(c8* from_path) {
+        using this;
+        libAether::TL::String::View p = dir_of(from_path);
+        while p.length > 0 && (p.data[p.length - 1] == '/' || p.data[p.length - 1] == '\\') {
+            p = libAether::v0::str::slice(p, 0, p.length - 1);
+        };
+        if p.length == 0 {
+            c8* cur_root = catpp_proj_root();
+            if cur_root != null {
+                return cstr_dup(libAether::v0::str::from_cstr(cur_root), *ap);
+            };
+            return null;
+        };
+        u32 guard = 0;
+        while guard < 64 && p.length > 0 {
+            c8* d = cstr_dup(p, *ap);
+            if this.lib_project_file(d) != null { return d; };
+            i32 last = -1;
+            for (usize i = 0; i < p.length; i = i + 1) {
+                if p.data[i] == '/' || p.data[i] == '\\' { last = i32(i); }
+            };
+            if last < 0 {
+                c8* cur_root = catpp_proj_root();
+                if cur_root != null { return cstr_dup(libAether::v0::str::from_cstr(cur_root), *ap); };
+                break;
+            };
+            if last == 0 { break; };
+            p = libAether::v0::str::slice(p, 0, usize(last));
+            guard = guard + 1;
+        };
+        return null;
+    };
+
+    bool lib_load_file(c8* path, Unit& out_unit) {
+        using this;
+        libAether::TL::String::View src;
+        if !this.read_text(path, src) { return false; };
+        if !this.parse(src, path, out_unit) { return false; };
+        return true;
+    };
+
+    bool lib_load_unit(c8* dir, Unit& out_unit) {
+        using this;
+        c8* lp = this.lib_join(dir, libAether::v0::str::from_cstr("/lib.xpp"));
+        return this.lib_load_file(lp, out_unit);
+    };
+
+    bool lib_read_meta_file(c8* lp, libAether::TL::String::View& out_name, libAether::TL::String::View& out_ver, bool& has_route) {
+        using this;
+        out_name = libAether::v0::str::from_cstr("");
+        out_ver = libAether::v0::str::from_cstr("");
+        has_route = false;
+        Unit lu;
+        if !this.lib_load_file(lp, lu) { return false; };
+        ast::AstNode* root = lu.unit.get(1);
+        if root == null { return false; };
+        u32 ch = root->first_child;
+        while ch != 0 {
+            ast::AstNode* n = lu.unit.get(ch);
+            if n == null { break; };
+            if n->kind == ast::NodeKind::Attribute {
+                if text::sv_eq_cstr(n->text, "name") && n->first_child != 0 {
+                    ast::AstNode* v = lu.unit.get(n->first_child);
+                    if v != null && v->kind == ast::NodeKind::StringLit { out_name = v->text2; };
+                } else if text::sv_eq_cstr(n->text, "version") && n->first_child != 0 {
+                    ast::AstNode* v = lu.unit.get(n->first_child);
+                    if v != null && v->kind == ast::NodeKind::StringLit { out_ver = v->text2; };
+                };
+            } else if n->kind == ast::NodeKind::Function && text::sv_eq_cstr(n->text, "route") {
+                has_route = true;
+            };
+            ch = n->next_sibling;
+        };
+        return out_name.length > 0 && out_ver.length > 0;
+    };
+
+    bool lib_read_meta(c8* dir, libAether::TL::String::View& out_name, libAether::TL::String::View& out_ver, bool& has_route) {
+        using this;
+        c8* lp = this.lib_join(dir, libAether::v0::str::from_cstr("/lib.xpp"));
+        return this.lib_read_meta_file(lp, out_name, out_ver, has_route);
+    };
+
+    void lib_state_init(LibResolveState& st) {
+        using this;
+        st.cap = 64;
+        st.names = libAether::v0::alloc::arena_alloc_type<libAether::TL::String::View>(*ap, 64);
+        st.versions = libAether::v0::alloc::arena_alloc_type<libAether::TL::String::View>(*ap, 64);
+        st.req_names = libAether::v0::alloc::arena_alloc_type<libAether::TL::String::View>(*ap, 64);
+        st.req_versions = libAether::v0::alloc::arena_alloc_type<libAether::TL::String::View>(*ap, 64);
+        st.len = 0;
+        st.req_len = 0;
+        st.project_root = null;
+        st.project_loaded = false;
+    };
+
+    bool lib_state_get(LibResolveState& st, libAether::TL::String::View name, libAether::TL::String::View& out_ver) {
+        using this;
+        out_ver = libAether::v0::str::from_cstr("");
+        for (usize i = 0; i < st.len; i = i + 1) {
+            if libAether::v0::str::eq(st.names[i], name) { out_ver = st.versions[i]; return true; };
+        };
+        return false;
+    };
+
+    bool lib_state_add(LibResolveState& st, libAether::TL::String::View name, libAether::TL::String::View ver, source::Span sp, bool& conflict, diag::DiagList& diags) {
+        using this;
+        libAether::TL::String::View old = libAether::v0::str::from_cstr("");
+        if this.lib_state_get(st, name, old) {
+            if !libAether::v0::str::eq(old, ver) {
+                text::TextBuf mb;
+                mb.init();
+                mb.str(*ap, "library version conflict for `");
+                mb.view_add(*ap, name);
+                mb.str(*ap, "`: pinned `");
+                mb.view_add(*ap, old);
+                mb.str(*ap, "`, but `");
+                mb.view_add(*ap, ver);
+                mb.str(*ap, "` was requested");
+                diags.error(*ap, 3008, sp, mb.view(), libAether::v0::str::from_cstr("pin one exact version in the project `lib.xpp`"));
+                conflict = true;
+            };
+            return false;
+        };
+        if st.len < st.cap {
+            st.names[st.len] = name;
+            st.versions[st.len] = ver;
+            st.len = st.len + 1;
+            return true;
+        };
+        return false;
+    };
+
+    void lib_deps_error(source::Span sp, diag::DiagList& diags, c8* file_path) {
+        using this;
+        text::TextBuf mb;
+        mb.init();
+        mb.str(*ap, "bad `@deps` entry in `");
+        mb.str(*ap, file_path);
+        mb.str(*ap, "`");
+        diags.error(*ap, 3008, sp, mb.view(), libAether::v0::str::from_cstr("write each dependency as { \"name\", \"version\" } or { \"name\", \"version\", \"git url\", \"commit hash\" }"));
+    };
+
+    void lib_apply_deps(c8* file_path, LibResolveState& st, source::Span sp, bool& conflict, diag::DiagList& diags) {
+        using this;
+        Unit lu;
+        if file_path == null { return; };
+        if !this.lib_load_file(file_path, lu) { return; };
+        ast::AstNode* root = lu.unit.get(1);
+        if root == null { return; };
+        u32 ch = root->first_child;
+        while ch != 0 {
+            ast::AstNode* n = lu.unit.get(ch);
+            if n == null { break; };
+            if n->kind == ast::NodeKind::Attribute && text::sv_eq_cstr(n->text, "deps") {
+                let bad = false;
+                libAether::TL::String::View f0 = libAether::v0::str::from_cstr("");
+                libAether::TL::String::View f1 = libAether::v0::str::from_cstr("");
+                u32 gc = n->first_child;
+                usize gi = 0;
+                while gc != 0 && !bad {
+                    usize want = 2;
+                    let bit = u64(1);
+                    usize bi = 0;
+                    while bi < gi { bit = bit * 2; bi = bi + 1; };
+                    if gi < 64 && (n->payload & bit) != 0 { want = 4; };
+                    usize fi = 0;
+                    while fi < want && gc != 0 {
+                        ast::AstNode* rn = lu.unit.get(gc);
+                        if rn == null || rn->kind != ast::NodeKind::StringLit || rn->text2.length == 0 { bad = true; break; };
+                        if fi == 0 { f0 = rn->text2; } else if fi == 1 { f1 = rn->text2; };
+                        gc = rn->next_sibling;
+                        fi = fi + 1;
+                    };
+                    if bad || fi != want { bad = true; break; };
+                    let dummy = false;
+                    this.lib_state_add(st, f0, f1, sp, dummy, diags);
+                    if dummy { conflict = true; };
+                    gi = gi + 1;
+                };
+                if gc != 0 { bad = true; };
+                if bad { this.lib_deps_error(sp, diags, file_path); };
+            };
+            ch = n->next_sibling;
+        };
+    };
+
+    bool lib_ensure_project(LibResolveState& st, c8* from_path, source::Span sp, diag::DiagList& diags) {
+        using this;
+        if st.project_loaded { return st.project_root != null; };
+        st.project_loaded = true;
+        st.project_root = this.lib_find_project_root(from_path);
+        if st.project_root == null {
+            diags.error(*ap, 3008, sp,
+                libAether::v0::str::from_cstr("using versioned libraries requires `app.xpp` or `lib.xpp`"),
+                libAether::v0::str::from_cstr("run `catpp init` or add `app.xpp` or `lib.xpp` at the project root"));
+            return false;
+        };
+        c8* pf = this.lib_project_file(st.project_root);
+        libAether::TL::String::View pname = libAether::v0::str::from_cstr("");
+        libAether::TL::String::View pver = libAether::v0::str::from_cstr("");
+        let phas_route = false;
+        if !this.lib_read_meta_file(pf, pname, pver, phas_route) {
+            text::TextBuf mb;
+            mb.init();
+            mb.str(*ap, "project file `");
+            if this.lib_path_has_basename(pf, libAether::v0::str::from_cstr("app.xpp")) { mb.str(*ap, "app.xpp"); }
+            else { mb.str(*ap, "lib.xpp"); };
+            mb.str(*ap, "` needs literal `@name` and `@version` metadata");
+            diags.error(*ap, 3008, sp, mb.view(), libAether::v0::str::from_cstr("write `@name: \"...\";` and `@version: \"...\";` before code"));
+            return false;
+        };
+        if phas_route && this.lib_path_has_basename(pf, libAether::v0::str::from_cstr("app.xpp")) {
+            diags.error(*ap, 3008, sp,
+                libAether::v0::str::from_cstr("`app.xpp` must not define `route`"),
+                libAether::v0::str::from_cstr("move `route` into the library `lib.xpp`"));
+            return false;
+        };
+        let c = false;
+        this.lib_apply_deps(pf, st, sp, c, diags);
+        return true;
+    };
+
+    void lib_collect_roots(LibResolveState& st) {
+        using this;
+        c8** roots = libAether::v0::alloc::arena_alloc_type<c8*>(*ap, 64);
+        usize nroots = 0;
+        this.lib_roots = roots;
+        this.lib_root_count = 0;
+        if roots == null { return; };
+        if st.project_root != null {
+            c8* pr = this.lib_join(st.project_root, libAether::v0::str::from_cstr("/libs"));
+            roots[nroots] = pr;
+            nroots = nroots + 1;
+        } else {
+            roots[nroots] = cstr_dup(libAether::v0::str::from_cstr("libs"), *ap);
+            nroots = nroots + 1;
+        };
+        c8* env = catpp_getenv("CATPP_LIBS");
+        if env != null {
+            libAether::TL::String::View ev = libAether::v0::str::from_cstr(env);
+            usize start = 0;
+            usize i = 0;
+            while i <= ev.length {
+                let sep = false;
+                if i == ev.length { sep = true; }
+                else if ev.data[i] == ';' { sep = true; }
+                else if ev.data[i] == ':' && i != start + 1 { sep = true; };
+                if sep {
+                    if i > start {
+                        libAether::TL::String::View seg = this.lib_trim(libAether::v0::str::slice(ev, start, i));
+                        if seg.length > 0 && nroots < 64 {
+                            roots[nroots] = cstr_dup(seg, *ap);
+                            nroots = nroots + 1;
+                        };
+                    };
+                    start = i + 1;
+                };
+                i = i + 1;
+            };
+        };
+        c8* sdir = catpp_self_dir();
+        if sdir != null && nroots < 64 {
+            c8* gr = this.lib_join(sdir, libAether::v0::str::from_cstr("/libs"));
+            roots[nroots] = gr;
+            nroots = nroots + 1;
+        };
+        // Development tree layout: build/catpp.exe finds the repository libs/.
+        if sdir != null && nroots < 64 {
+            c8* pr2 = this.lib_join(sdir, libAether::v0::str::from_cstr("/../libs"));
+            roots[nroots] = pr2;
+            nroots = nroots + 1;
+        };
+        // Self-host stage binaries live under build/self/.
+        if sdir != null && nroots < 64 {
+            c8* pr3 = this.lib_join(sdir, libAether::v0::str::from_cstr("/../../libs"));
+            roots[nroots] = pr3;
+            nroots = nroots + 1;
+        };
+        this.lib_root_count = nroots;
+    };
+
+    c8* lib_version_dir(c8* root, libAether::TL::String::View name, libAether::TL::String::View ver) {
+        using this;
+        c8* a1 = this.lib_join(root, name);
+        c8* a2 = this.lib_join(a1, ver);
+        if catpp_file_exists(this.lib_join(a2, libAether::v0::str::from_cstr("/lib.xpp"))) == 1 { return a2; };
+        return null;
+    };
+
+    void lib_shadow_warn(diag::DiagList& diags, source::Span sp, libAether::TL::String::View name, libAether::TL::String::View ver, c8* first_dir, c8* second_dir) {
+        using this;
+        text::TextBuf mb;
+        mb.init();
+        mb.str(*ap, "library `");
+        mb.view_add(*ap, name);
+        mb.str(*ap, "` version `");
+        mb.view_add(*ap, ver);
+        mb.str(*ap, "` found in two roots: `");
+        mb.str(*ap, first_dir);
+        mb.str(*ap, "` wins over `");
+        mb.str(*ap, second_dir);
+        mb.str(*ap, "`");
+        diags.warn(*ap, 9010, sp, mb.view(), libAether::v0::str::from_cstr("remove one copy or keep the project `libs/` override"));
+    };
+
+    c8* lib_find_version(c8** roots, usize nroots, libAether::TL::String::View name, libAether::TL::String::View ver, source::Span sp, diag::DiagList& diags) {
+        using this;
+        c8* found = null;
+        for (usize i = 0; i < nroots; i = i + 1) {
+            c8* d = this.lib_version_dir(roots[i], name, ver);
+            if d != null {
+                if found == null { found = d; }
+                else if !libAether::v0::str::eq(libAether::v0::str::from_cstr(found), libAether::v0::str::from_cstr(d)) { this.lib_shadow_warn(diags, sp, name, ver, found, d); };
+            };
+        };
+        return found;
+    };
+
+    c8* lib_find_any(c8** roots, usize nroots, libAether::TL::String::View name, libAether::TL::String::View& out_ver, source::Span sp, diag::DiagList& diags, bool& conflict) {
+        using this;
+        c8* found = null;
+        out_ver = libAether::v0::str::from_cstr("");
+        for (usize i = 0; i < nroots; i = i + 1) {
+            c8* nd = this.lib_join(roots[i], name);
+            c8* list = catpp_list_dirs(nd);
+            if list == null { continue; };
+            i32 pos = 0;
+            while true {
+                c8* vn = catpp_list_next(list, &pos);
+                if vn == null { break; };
+                libAether::TL::String::View vv = libAether::v0::str::from_cstr(vn);
+                c8* d = this.lib_version_dir(roots[i], name, vv);
+                if d == null { continue; };
+                if found == null {
+                    found = d;
+                    out_ver = vv;
+                } else if libAether::v0::str::eq(out_ver, vv) {
+                    if !libAether::v0::str::eq(libAether::v0::str::from_cstr(found), libAether::v0::str::from_cstr(d)) { this.lib_shadow_warn(diags, sp, name, vv, found, d); };
+                } else {
+                    text::TextBuf mb;
+                    mb.init();
+                    mb.str(*ap, "library version conflict for `");
+                    mb.view_add(*ap, name);
+                    mb.str(*ap, "`: found `");
+                    mb.view_add(*ap, out_ver);
+                    mb.str(*ap, "` and `");
+                    mb.view_add(*ap, vv);
+                    mb.str(*ap, "` without a project pin");
+                    diags.error(*ap, 3008, sp, mb.view(), libAether::v0::str::from_cstr("pin one exact version in the project `lib.xpp`"));
+                    conflict = true;
+                };
+            };
+        };
+        return found;
+    };
+
+    bool lib_split_inc(libAether::TL::String::View inc) {
+        using this;
+        libAether::TL::String::View* parts = libAether::v0::alloc::arena_alloc_type<libAether::TL::String::View>(*ap, 64);
+        libAether::TL::String::View* seps = libAether::v0::alloc::arena_alloc_type<libAether::TL::String::View>(*ap, 64);
+        usize nparts = 0;
+        this.lib_parts = parts;
+        this.lib_seps = seps;
+        this.lib_nparts = 0;
+        this.lib_nseps = 0;
+        if parts == null || seps == null { return false; };
+        if inc.length < 2 || inc.data[0] != '@' { return false; };
+        usize start = 1;
+        usize i = 1;
+        while i < inc.length {
+            i32 slen = 0;
+            if i + 1 < inc.length {
+                u8 c0 = u8(inc.data[i])!;
+                u8 c1 = u8(inc.data[i + 1])!;
+                if (c0 == 58 && c1 == 58) || (c0 == 58 && c1 == 47) || (c0 == 47 && c1 == 47) || (c0 == 45 && c1 == 62) { slen = 2; };
+            };
+            if slen == 0 {
+                u8 c0 = u8(inc.data[i])!;
+                if c0 == 46 || c0 == 58 || c0 == 47 { slen = 1; };
+            };
+            if slen > 0 {
+                if nparts < 64 {
+                    parts[nparts] = libAether::v0::str::slice(inc, start, i);
+                    nparts = nparts + 1;
+                };
+                if nparts <= 64 { seps[nparts - 1] = libAether::v0::str::slice(inc, i, i + usize(slen)); };
+                i = i + usize(slen);
+                start = i;
+            } else {
+                i = i + 1;
+            };
+        };
+        if nparts < 64 { parts[nparts] = libAether::v0::str::slice(inc, start, inc.length); nparts = nparts + 1; };
+        this.lib_nparts = nparts;
+        if nparts > 0 { this.lib_nseps = nparts - 1; } else { this.lib_nseps = 0; };
+        return nparts > 0 && parts[0].length > 0;
+    };
+
+    c8* lib_default_path(c8* dir, libAether::TL::String::View* parts, usize nparts) {
+        using this;
+        if nparts <= 1 {
+            text::TextBuf r1;
+            r1.init();
+            r1.str(*ap, "/lib/");
+            r1.view_add(*ap, parts[0]);
+            r1.str(*ap, ".xpp");
+            return this.lib_join(dir, r1.view());
+        };
+        text::TextBuf rel;
+        rel.init();
+        for (usize i = 1; i < nparts; i = i + 1) {
+            rel.str(*ap, "/");
+            rel.view_add(*ap, parts[i]);
+        };
+        text::TextBuf p1;
+        p1.init();
+        p1.view_add(*ap, rel.view());
+        p1.str(*ap, ".xpp");
+        c8* c1 = this.lib_join(dir, p1.view());
+        if catpp_file_exists(c1) == 1 { return c1; };
+        text::TextBuf p2;
+        p2.init();
+        p2.view_add(*ap, rel.view());
+        p2.str(*ap, "/");
+        p2.view_add(*ap, parts[nparts - 1]);
+        p2.str(*ap, ".xpp");
+        c8* c2 = this.lib_join(dir, p2.view());
+        if catpp_file_exists(c2) == 1 { return c2; };
+        return c1;
+    };
+
+    void lib_rv_none(LibRouteVal& v) {
+        using this;
+        v.kind = 0u32;
+        v.b = false;
+        v.i = i64(0);
+        v.s = libAether::v0::str::from_cstr("");
+        v.arr = null;
+        v.n = 0;
+    };
+
+    void lib_route_var_bind(libAether::TL::String::View name, LibRouteVal v) {
+        using this;
+        for (usize i = 0; i < this.lib_var_len; i = i + 1) {
+            if libAether::v0::str::eq(this.lib_var_names[i], name) {
+                this.lib_var_vals[i] = v;
+                return;
+            };
+        };
+        if this.lib_var_names != null && this.lib_var_vals != null && this.lib_var_len < 64 {
+            this.lib_var_names[this.lib_var_len] = name;
+            this.lib_var_vals[this.lib_var_len] = v;
+            this.lib_var_len = this.lib_var_len + 1;
+        };
+    };
+
+    bool lib_route_var_get(libAether::TL::String::View name, LibRouteVal& out) {
+        using this;
+        for (usize i = 0; i < this.lib_var_len; i = i + 1) {
+            if libAether::v0::str::eq(this.lib_var_names[i], name) {
+                out = this.lib_var_vals[i];
+                return true;
+            };
+        };
+        return false;
+    };
+
+    bool lib_route_eval(Unit& lu, ast::AstNode* n, LibRouteVal& out) {
+        using this;
+        this.lib_rv_none(out);
+        if n == null { return false; };
+        if n->kind == ast::NodeKind::StringLit {
+            out.kind = 3u32;
+            out.s = n->text2;
+            return true;
+        };
+        if n->kind == ast::NodeKind::BoolLit {
+            out.kind = 1u32;
+            out.b = n->payload != 0;
+            return true;
+        };
+        if n->kind == ast::NodeKind::IntLit {
+            i64 v = i64(0);
+            let digits = usize(0);
+            for (usize i = 0; i < n->text.length; i = i + 1) {
+                u8 c = u8(n->text.data[i])!;
+                if c >= 48 && c <= 57 { v = v * 10 + i64(c - 48); digits = digits + 1; };
+            };
+            if digits == 0 { return false; };
+            out.kind = 2u32;
+            out.i = v;
+            return true;
+        };
+        if n->kind == ast::NodeKind::Ident {
+            if text::sv_eq_cstr(n->text, "inc") {
+                out.kind = 5u32;
+                return true;
+            };
+            return this.lib_route_var_get(n->text, out);
+        };
+        if n->kind == ast::NodeKind::ArrayInit {
+            libAether::TL::String::View* arr = libAether::v0::alloc::arena_alloc_type<libAether::TL::String::View>(*ap, 64);
+            if arr == null { return false; };
+            usize cnt = 0;
+            u32 ec = n->first_child;
+            while ec != 0 {
+                ast::AstNode* en = lu.unit.get(ec);
+                if en == null { return false; };
+                LibRouteVal ev;
+                let cok = this.lib_route_eval(lu, en, ev);
+                if !cok || ev.kind != 3u32 || cnt >= 64 { return false; };
+                arr[cnt] = ev.s;
+                cnt = cnt + 1;
+                ec = en->next_sibling;
+            };
+            out.kind = 4u32;
+            out.arr = arr;
+            out.n = cnt;
+            return true;
+        };
+        if n->kind == ast::NodeKind::Member {
+            if n->first_child == 0 { return false; };
+            ast::AstNode* base_n = lu.unit.get(n->first_child);
+            if base_n == null { return false; };
+            LibRouteVal base;
+            let bok = this.lib_route_eval(lu, base_n, base);
+            if !bok { return false; };
+            if text::sv_eq_cstr(n->text, "length") {
+                if base.kind == 3u32 {
+                    out.kind = 2u32;
+                    out.i = i64(base.s.length);
+                    return true;
+                };
+                if base.kind == 4u32 {
+                    out.kind = 2u32;
+                    out.i = i64(base.n);
+                    return true;
+                };
+                return false;
+            };
+            if base.kind == 5u32 {
+                if text::sv_eq_cstr(n->text, "parts") {
+                    out.kind = 4u32;
+                    out.arr = this.lib_parts;
+                    out.n = this.lib_nparts;
+                    return true;
+                };
+                if text::sv_eq_cstr(n->text, "separators") {
+                    out.kind = 4u32;
+                    out.arr = this.lib_seps;
+                    out.n = this.lib_nseps;
+                    return true;
+                };
+            };
+            return false;
+        };
+        if n->kind == ast::NodeKind::Index {
+            ast::AstNode* base_n = lu.unit.get(n->first_child);
+            if base_n == null { return false; };
+            ast::AstNode* idx_n = lu.unit.get(base_n->next_sibling);
+            if idx_n == null { return false; };
+            LibRouteVal base;
+            let bok = this.lib_route_eval(lu, base_n, base);
+            if !bok { return false; };
+            LibRouteVal ix;
+            let iok = this.lib_route_eval(lu, idx_n, ix);
+            if !iok || ix.kind != 2u32 || ix.i < i64(0) { return false; };
+            usize pos = usize(ix.i);
+            if base.kind == 4u32 {
+                if pos >= base.n { return false; };
+                out.kind = 3u32;
+                out.s = base.arr[pos];
+                return true;
+            };
+            if base.kind == 3u32 {
+                if pos >= base.s.length { return false; };
+                out.kind = 3u32;
+                out.s = libAether::v0::str::slice(base.s, pos, pos + 1);
+                return true;
+            };
+            return false;
+        };
+        if n->kind == ast::NodeKind::Binary {
+            if text::sv_eq_cstr(n->text, "?:") {
+                ast::AstNode* c_n = lu.unit.get(n->first_child);
+                if c_n == null { return false; };
+                ast::AstNode* t_n = lu.unit.get(c_n->next_sibling);
+                if t_n == null { return false; };
+                ast::AstNode* e_n = lu.unit.get(t_n->next_sibling);
+                if e_n == null { return false; };
+                LibRouteVal c;
+                let cok = this.lib_route_eval(lu, c_n, c);
+                if !cok || c.kind != 1u32 { return false; };
+                if c.b { return this.lib_route_eval(lu, t_n, out); };
+                return this.lib_route_eval(lu, e_n, out);
+            };
+            ast::AstNode* a_n = lu.unit.get(n->first_child);
+            if a_n == null { return false; };
+            ast::AstNode* b_n = lu.unit.get(a_n->next_sibling);
+            if b_n == null { return false; };
+            if text::sv_eq_cstr(n->text, "&&") || text::sv_eq_cstr(n->text, "||") {
+                LibRouteVal a;
+                let aok = this.lib_route_eval(lu, a_n, a);
+                if !aok || a.kind != 1u32 { return false; };
+                if text::sv_eq_cstr(n->text, "&&") && !a.b {
+                    out.kind = 1u32;
+                    out.b = false;
+                    return true;
+                };
+                if text::sv_eq_cstr(n->text, "||") && a.b {
+                    out.kind = 1u32;
+                    out.b = true;
+                    return true;
+                };
+                LibRouteVal b;
+                let bok = this.lib_route_eval(lu, b_n, b);
+                if !bok || b.kind != 1u32 { return false; };
+                out.kind = 1u32;
+                out.b = b.b;
+                return true;
+            };
+            LibRouteVal a;
+            let aok = this.lib_route_eval(lu, a_n, a);
+            if !aok { return false; };
+            LibRouteVal b;
+            let bok = this.lib_route_eval(lu, b_n, b);
+            if !bok { return false; };
+            if text::sv_eq_cstr(n->text, "+") {
+                if a.kind == 2u32 && b.kind == 2u32 {
+                    out.kind = 2u32;
+                    out.i = a.i + b.i;
+                    return true;
+                };
+                if a.kind == 3u32 && b.kind == 3u32 {
+                    text::TextBuf tb;
+                    tb.init();
+                    tb.view_add(*ap, a.s);
+                    tb.view_add(*ap, b.s);
+                    out.kind = 3u32;
+                    out.s = tb.view();
+                    return true;
+                };
+                return false;
+            };
+            if text::sv_eq_cstr(n->text, "==") || text::sv_eq_cstr(n->text, "!=") {
+                let eq = false;
+                if a.kind == 3u32 && b.kind == 3u32 { eq = libAether::v0::str::eq(a.s, b.s); }
+                else if a.kind == 2u32 && b.kind == 2u32 { eq = a.i == b.i; }
+                else if a.kind == 1u32 && b.kind == 1u32 { eq = a.b == b.b; }
+                else { return false; };
+                out.kind = 1u32;
+                if text::sv_eq_cstr(n->text, "==") { out.b = eq; } else { out.b = !eq; };
+                return true;
+            };
+            if a.kind == 2u32 && b.kind == 2u32 {
+                out.kind = 1u32;
+                if text::sv_eq_cstr(n->text, "<") { out.b = a.i < b.i; return true; };
+                if text::sv_eq_cstr(n->text, "<=") { out.b = a.i <= b.i; return true; };
+                if text::sv_eq_cstr(n->text, ">") { out.b = a.i > b.i; return true; };
+                if text::sv_eq_cstr(n->text, ">=") { out.b = a.i >= b.i; return true; };
+            };
+            return false;
+        };
+        if n->kind == ast::NodeKind::Unary {
+            if n->first_child == 0 { return false; };
+            ast::AstNode* c_n = lu.unit.get(n->first_child);
+            if c_n == null { return false; };
+            LibRouteVal c;
+            let cok = this.lib_route_eval(lu, c_n, c);
+            if !cok { return false; };
+            if text::sv_eq_cstr(n->text, "!") && c.kind == 1u32 {
+                out.kind = 1u32;
+                out.b = !c.b;
+                return true;
+            };
+            if text::sv_eq_cstr(n->text, "-") && c.kind == 2u32 {
+                out.kind = 2u32;
+                out.i = i64(0) - c.i;
+                return true;
+            };
+            return false;
+        };
+        return false;
+    };
+
+    bool lib_route_exec_node(Unit& lu, ast::AstNode* n, bool& did, LibRouteVal& ret) {
+        using this;
+        if n == null { return false; };
+        if n->kind == ast::NodeKind::Block {
+            u32 c = n->first_child;
+            while c != 0 {
+                ast::AstNode* sn = lu.unit.get(c);
+                if sn == null { return false; };
+                if !this.lib_route_exec_node(lu, sn, did, ret) { return false; };
+                if did { return true; };
+                c = sn->next_sibling;
+            };
+            return true;
+        };
+        if n->kind == ast::NodeKind::Let {
+            if n->first_child == 0 || n->payload == 1u64 { return false; };
+            ast::AstNode* init_n = lu.unit.get(n->first_child);
+            if init_n == null { return false; };
+            LibRouteVal v;
+            let ok = this.lib_route_eval(lu, init_n, v);
+            if !ok { return false; };
+            this.lib_route_var_bind(n->text, v);
+            return true;
+        };
+        if n->kind == ast::NodeKind::Return {
+            if n->first_child == 0 { return false; };
+            ast::AstNode* ex = lu.unit.get(n->first_child);
+            if ex == null { return false; };
+            let ok = this.lib_route_eval(lu, ex, ret);
+            if !ok { return false; };
+            did = true;
+            return true;
+        };
+        if n->kind == ast::NodeKind::If {
+            ast::AstNode* cond_n = lu.unit.get(n->first_child);
+            if cond_n == null { return false; };
+            ast::AstNode* then_n = lu.unit.get(cond_n->next_sibling);
+            if then_n == null { return false; };
+            ast::AstNode* else_n = lu.unit.get(then_n->next_sibling);
+            LibRouteVal cond;
+            let cok = this.lib_route_eval(lu, cond_n, cond);
+            if !cok || cond.kind != 1u32 { return false; };
+            if cond.b { return this.lib_route_exec_node(lu, then_n, did, ret); };
+            if else_n != null { return this.lib_route_exec_node(lu, else_n, did, ret); };
+            return true;
+        };
+        return false;
+    };
+
+    bool lib_route_path_ok(libAether::TL::String::View p) {
+        using this;
+        if p.length == 0 { return false; };
+        if p.data[0] == '/' || p.data[0] == '\\' { return false; };
+        if p.length >= 2 && p.data[1] == ':' { return false; };
+        usize seg = 0;
+        usize i = 0;
+        while i <= p.length {
+            let at_end = false;
+            if i == p.length { at_end = true; }
+            else if p.data[i] == '/' || p.data[i] == '\\' { at_end = true; };
+            if at_end {
+                usize slen = i - seg;
+                if slen == 2 && p.data[seg] == '.' && p.data[seg + 1] == '.' { return false; };
+                seg = i + 1;
+            };
+            i = i + 1;
+        };
+        return true;
+    };
+
+    void lib_route_error(diag::DiagList& diags, source::Span sp, libAether::TL::String::View msg, libAether::TL::String::View hint) {
+        using this;
+        diags.error(*ap, 3008, sp, msg, hint);
+    };
+
+    bool lib_route_paths(c8* dir, source::Span sp, diag::DiagList& diags) {
+        using this;
+        this.lib_res_paths = null;
+        this.lib_res_count = 0;
+        Unit lu;
+        if !this.lib_load_unit(dir, lu) { return false; };
+        ast::AstNode* root = lu.unit.get(1);
+        if root == null { return false; };
+        u32 fn = 0;
+        u32 ch = root->first_child;
+        while ch != 0 {
+            ast::AstNode* n = lu.unit.get(ch);
+            if n == null { break; };
+            if n->kind == ast::NodeKind::Function && text::sv_eq_cstr(n->text, "route") { fn = ch; break; };
+            ch = n->next_sibling;
+        };
+        if fn == 0 { return false; };
+        ast::AstNode* fnode = lu.unit.get(fn);
+        u32 body = 0;
+        u32 fc = fnode->first_child;
+        while fc != 0 {
+            ast::AstNode* c = lu.unit.get(fc);
+            if c == null { break; };
+            if c->kind == ast::NodeKind::Block { body = fc; break; };
+            fc = c->next_sibling;
+        };
+        if body == 0 { return false; };
+        this.lib_var_names = libAether::v0::alloc::arena_alloc_type<libAether::TL::String::View>(*ap, 64);
+        this.lib_var_vals = libAether::v0::alloc::arena_alloc_type<LibRouteVal>(*ap, 64);
+        this.lib_var_len = 0;
+        if this.lib_var_names == null || this.lib_var_vals == null { return false; };
+        bool did = false;
+        LibRouteVal ret;
+        this.lib_rv_none(ret);
+        ast::AstNode* bnode = lu.unit.get(body);
+        if !this.lib_route_exec_node(lu, bnode, did, ret) {
+            this.lib_route_error(diags, sp,
+                libAether::v0::str::from_cstr("route function uses a form that is not supported"),
+                libAether::v0::str::from_cstr("return a string or an array of strings, and choose with let/if over inc.parts and inc.separators"));
+            return false;
+        };
+        if !did {
+            this.lib_route_error(diags, sp,
+                libAether::v0::str::from_cstr("route function did not return a path"),
+                libAether::v0::str::from_cstr("add a return with a string or an array of strings"));
+            return false;
+        };
+        u32 cap = 64;
+        c8** arr = libAether::v0::alloc::arena_alloc_type<c8*>(*ap, usize(cap));
+        if arr == null { return false; };
+        usize n = 0;
+        if ret.kind == 3u32 {
+            if !this.lib_route_path_ok(ret.s) {
+                this.lib_route_error(diags, sp,
+                    libAether::v0::str::from_cstr("route function returned a path outside the library folder"),
+                    libAether::v0::str::from_cstr("return paths relative to the library folder, without `..` or a leading slash"));
+                return false;
+            };
+            arr[n] = this.lib_join(dir, ret.s);
+            n = 1;
+        } else if ret.kind == 4u32 {
+            usize ri = 0;
+            while ri < ret.n && n < usize(cap) {
+                if !this.lib_route_path_ok(ret.arr[ri]) {
+                    this.lib_route_error(diags, sp,
+                        libAether::v0::str::from_cstr("route function returned a path outside the library folder"),
+                        libAether::v0::str::from_cstr("return paths relative to the library folder, without `..` or a leading slash"));
+                    return false;
+                };
+                arr[n] = this.lib_join(dir, ret.arr[ri]);
+                n = n + 1;
+                ri = ri + 1;
+            };
+        } else {
+            this.lib_route_error(diags, sp,
+                libAether::v0::str::from_cstr("route function must return a string or an array of strings"),
+                libAether::v0::str::from_cstr("return a string literal or an array of string paths"));
+            return false;
+        };
+        this.lib_res_paths = arr;
+        this.lib_res_count = n;
+        return true;
+    };
+
+    void lib_resolve_include(Program& p, LibResolveState& st, c8* from_path, libAether::TL::String::View inc, source::Span sp) {
+        using this;
+        this.lib_res_paths = null;
+        this.lib_res_count = 0;
+        if !this.lib_ensure_project(st, from_path, sp, p.diags) { return; };
+        if !this.lib_split_inc(inc) {
+            p.diags.error(*ap, 3008, sp, libAether::v0::str::from_cstr("bad library include"), libAether::v0::str::from_cstr("write a library include like \"@name\" or \"@name::Part\""));
+            return;
+        };
+        libAether::TL::String::View* parts = this.lib_parts;
+        usize nparts = this.lib_nparts;
+        libAether::TL::String::View name = parts[0];
+        this.lib_collect_roots(st);
+        c8** roots = this.lib_roots;
+        usize nroots = this.lib_root_count;
+        libAether::TL::String::View pinned = libAether::v0::str::from_cstr("");
+        bool has_pin = this.lib_state_get(st, name, pinned);
+        bool conflict = false;
+        c8* dir = null;
+        libAether::TL::String::View ver = pinned;
+        if has_pin {
+            dir = this.lib_find_version(roots, nroots, name, pinned, sp, p.diags);
+        } else {
+            dir = this.lib_find_any(roots, nroots, name, ver, sp, p.diags, conflict);
+            if conflict { return; };
+        };
+        if dir == null {
+            text::TextBuf mb;
+            mb.init();
+            mb.str(*ap, "library `");
+            mb.view_add(*ap, name);
+            mb.str(*ap, "`");
+            if has_pin { mb.str(*ap, " version `"); mb.view_add(*ap, pinned); mb.str(*ap, "`"); };
+            mb.str(*ap, " was not found in any library root");
+            p.diags.error(*ap, 3003, sp, mb.view(), libAether::v0::str::from_cstr("use `@static_include` with a relative path or install the library under `libs/`"));
+            return;
+        };
+        libAether::TL::String::View mname = libAether::v0::str::from_cstr("");
+        libAether::TL::String::View mver = libAether::v0::str::from_cstr("");
+        bool has_route = false;
+        if !this.lib_read_meta(dir, mname, mver, has_route) {
+            text::TextBuf mb;
+            mb.init();
+            mb.str(*ap, "library `");
+            mb.view_add(*ap, name);
+            mb.str(*ap, "` has no valid `lib.xpp` metadata");
+            p.diags.error(*ap, 3008, sp, mb.view(), libAether::v0::str::from_cstr("write `@name: \"...\";` and `@version: \"...\";` in `lib.xpp`"));
+            return;
+        };
+        if !libAether::v0::str::eq(mname, name) {
+            text::TextBuf mb;
+            mb.init();
+            mb.str(*ap, "library folder `");
+            mb.view_add(*ap, name);
+            mb.str(*ap, "` contains `lib.xpp` for `");
+            mb.view_add(*ap, mname);
+            mb.str(*ap, "`");
+            p.diags.error(*ap, 3008, sp, mb.view(), libAether::v0::str::from_cstr("make the folder name and the `@name` field match"));
+            return;
+        };
+        if ver.length == 0 { ver = mver; };
+        if !libAether::v0::str::eq(mver, ver) {
+            text::TextBuf mb;
+            mb.init();
+            mb.str(*ap, "library `");
+            mb.view_add(*ap, name);
+            mb.str(*ap, "` folder version `");
+            mb.view_add(*ap, ver);
+            mb.str(*ap, "` does not match `lib.xpp` version `");
+            mb.view_add(*ap, mver);
+            mb.str(*ap, "`");
+            p.diags.error(*ap, 3008, sp, mb.view(), libAether::v0::str::from_cstr("make the version folder and the `@version` field match"));
+            return;
+        };
+        this.lib_state_add(st, name, ver, sp, conflict, p.diags);
+        if conflict { return; };
+        c8* lpf = this.lib_join(dir, libAether::v0::str::from_cstr("/lib.xpp"));
+        this.lib_apply_deps(lpf, st, sp, conflict, p.diags);
+        if conflict { return; };
+        if has_route {
+            let route_ok = this.lib_route_paths(dir, sp, p.diags);
+            if !route_ok { return; };
+            if this.lib_res_count == 0 {
+                text::TextBuf mb;
+                mb.init();
+                mb.str(*ap, "route function of library `");
+                mb.view_add(*ap, name);
+                mb.str(*ap, "` returned no paths");
+                p.diags.error(*ap, 3008, sp, mb.view(), libAether::v0::str::from_cstr("make `route` return a string literal or an array of string literals"));
+            };
+            return;
+        };
+        c8** rp = libAether::v0::alloc::arena_alloc_type<c8*>(*ap, 1);
+        if rp != null {
+            rp[0] = this.lib_default_path(dir, parts, nparts);
+            this.lib_res_paths = rp;
+            this.lib_res_count = 1;
+        };
+    };
+
+    bool lib_path_has_basename(c8* path, libAether::TL::String::View want) {
+        using this;
+        libAether::TL::String::View p = libAether::v0::str::from_cstr(path);
+        i32 last = -1;
+        for (usize i = 0; i < p.length; i = i + 1) {
+            if p.data[i] == '/' || p.data[i] == '\\' { last = i32(i); }
+        };
+        usize start = usize(0);
+        if last >= 0 { start = usize(last) + 1; };
+        libAether::TL::String::View base = libAether::v0::str::slice(p, start, p.length);
+        return libAether::v0::str::eq(base, want);
+    };
+
+    void lib_validate_app_unit(Program& p, Unit& u) {
+        using this;
+        ast::AstUnit& un = u.unit;
+        ast::AstNode* root = un.get(1);
+        if root == null { return; };
+        let has_name = false;
+        let has_version = false;
+        let has_meta = false;
+        let diag_meta = false;
+        u32 ch = root->first_child;
+        while ch != 0 {
+            ast::AstNode* n = un.get(ch);
+            if n == null { break; };
+            if n->kind == ast::NodeKind::Function && text::sv_eq_cstr(n->text, "route") {
+                p.diags.error(*ap, 3008, n->span,
+                    libAether::v0::str::from_cstr("`app.xpp` must not define `route`"),
+                    libAether::v0::str::from_cstr("move `route` into the library `lib.xpp`"));
+            } else if n->kind == ast::NodeKind::Attribute {
+                let is_meta = false;
+                let is_str = false;
+                if text::sv_eq_cstr(n->text, "name") { is_meta = true; is_str = true; }
+                else if text::sv_eq_cstr(n->text, "version") { is_meta = true; is_str = true; }
+                else if text::sv_eq_cstr(n->text, "entry") { is_meta = true; is_str = true; }
+                else if text::sv_eq_cstr(n->text, "deps") { is_meta = true; }
+                else if text::sv_eq_cstr(n->text, "c_link") { is_meta = true; }
+                else if text::sv_eq_cstr(n->text, "xpp_std") { is_meta = true; };
+                if is_meta {
+                    has_meta = true;
+                    if text::sv_eq_cstr(n->text, "xpp_std") {
+                        // X++ version metadata is ignored for now.
+                    } else if text::sv_eq_cstr(n->text, "deps") {
+                        let bad = false;
+                        u32 dc = n->first_child;
+                        usize gi = 0;
+                        while dc != 0 && !bad {
+                            usize want = 2;
+                            let bit = u64(1);
+                            usize bi = 0;
+                            while bi < gi { bit = bit * 2; bi = bi + 1; };
+                            if gi < 64 && (n->payload & bit) != 0 { want = 4; };
+                            usize fi = 0;
+                            while fi < want && dc != 0 {
+                                ast::AstNode* dn = un.get(dc);
+                                if dn == null || dn->kind != ast::NodeKind::StringLit || dn->text2.length == 0 { bad = true; break; };
+                                dc = dn->next_sibling;
+                                fi = fi + 1;
+                            };
+                            if fi != want { bad = true; };
+                            gi = gi + 1;
+                        };
+                        if dc != 0 { bad = true; };
+                        if bad {
+                            p.diags.error(*ap, 3008, n->span,
+                                libAether::v0::str::from_cstr("bad `@deps` entry in `app.xpp`"),
+                                libAether::v0::str::from_cstr("write each dependency as { \"name\", \"version\" } or { \"name\", \"version\", \"git url\", \"commit hash\" }"));
+                        };
+                    } else if text::sv_eq_cstr(n->text, "c_link") {
+                        u32 cc = n->first_child;
+                        while cc != 0 {
+                            ast::AstNode* cn = un.get(cc);
+                            if cn == null { break; };
+                            if cn->kind != ast::NodeKind::StringLit {
+                                p.diags.error(*ap, 3008, n->span,
+                                    libAether::v0::str::from_cstr("bad `@c_link` metadata in `app.xpp`"),
+                                    libAether::v0::str::from_cstr("write `@c_link: [\"m\"];` with string library names"));
+                                break;
+                            };
+                            cc = cn->next_sibling;
+                        };
+                    } else if is_str {
+                        ast::AstNode* v = null;
+                        if n->first_child != 0 { v = un.get(n->first_child); }
+                        let ok = v != null && v->kind == ast::NodeKind::StringLit && v->text2.length > 0 && v->next_sibling == 0;
+                        if !ok {
+                            text::TextBuf mb;
+                            mb.init();
+                            mb.str(*ap, "bad `@");
+                            mb.view_add(*ap, n->text);
+                            mb.str(*ap, "` metadata in `app.xpp`");
+                            p.diags.error(*ap, 3008, n->span, mb.view(), libAether::v0::str::from_cstr("metadata must be a literal string"));
+                            diag_meta = true;
+                        } else if text::sv_eq_cstr(n->text, "name") {
+                            has_name = true;
+                        } else if text::sv_eq_cstr(n->text, "version") {
+                            has_version = true;
+                        };
+                    };
+                };
+            };
+            ch = n->next_sibling;
+        };
+        if has_meta && !diag_meta && (!has_name || !has_version) {
+            p.diags.error(*ap, 3008, root->span,
+                libAether::v0::str::from_cstr("`app.xpp` needs literal `@name` and `@version` metadata"),
+                libAether::v0::str::from_cstr("write `@name: \"...\";` and `@version: \"...\";` before code"));
+        };
+    };
+
     // Loads included files named by @static_include in load order.
     void load_includes(Program& p) {
         using this;
         Cache cache_io;
+        LibResolveState lst;
+        this.lib_state_init(lst);
         usize idx = 0;
         while idx < p.units.len {
             Unit cur = p.units.data[idx];
+            c8** edge_paths = null;
+            usize edge_len = 0;
+            usize edge_cap = 0;
             ast::AstNode* root = cur.unit.get(1);
             if root != null {
                 u32 ch = root->first_child;
@@ -471,7 +1827,30 @@ pub class Environment {
                             ast::AstNode* s = cur.unit.get(sc);
                             if s == null { break; };
                             if s->kind == ast::NodeKind::StringLit && s->text2.length > 0 {
-                                c8* joined = join_normalise(dir, s->text2, *ap);
+                                let lib_is_inc = s->text2.length > 0 && s->text2.data[0] == 64;
+                                if lib_is_inc {
+                                    this.lib_resolve_include(p, lst, cur.path, s->text2, attr->span);
+                                } else {
+                                    c8** plain_paths = libAether::v0::alloc::arena_alloc_type<c8*>(*ap, 1);
+                                    this.lib_res_paths = plain_paths;
+                                    this.lib_res_count = 0;
+                                    if plain_paths != null { plain_paths[0] = join_normalise(dir, s->text2, *ap); this.lib_res_count = 1; };
+                                };
+                                usize lpi = 0;
+                                while lpi < this.lib_res_count {
+                                c8* joined = this.lib_res_paths[lpi];
+                                lpi = lpi + 1;
+                                if edge_len == edge_cap {
+                                    let nc = edge_cap * 2;
+                                    if nc == 0 { nc = 8; };
+                                    c8** ne = libAether::v0::alloc::arena_alloc_type<c8*>(*ap, nc);
+                                    if ne != null {
+                                        for (usize ei = 0; ei < edge_len; ei = ei + 1) { ne[ei] = edge_paths[ei]; };
+                                        edge_paths = ne;
+                                        edge_cap = nc;
+                                    };
+                                };
+                                if edge_len < edge_cap { edge_paths[edge_len] = joined; edge_len = edge_len + 1; };
                                 let seen = false;
                                 let seen_idx = usize(0);
                                 for (usize k = 0; k < p.units.len; k = k + 1) {
@@ -531,6 +1910,8 @@ pub class Environment {
                                         if cache_enabled && read_allowed(joined) {
                                             if catpp_file_stamp(joined, &cs, &cm) != 0 { stamp_ok = true; };
                                         };
+                                        u64 tr_cc0 = catpp_now_ms();
+                                        if cache_enabled { trace_progress(TRACE_CACHE_CHECK, joined); };
                                         cache_manifest_ensure();
                                         let cache_hit = false;
                                         if cache_enabled && stamp_ok {
@@ -543,9 +1924,16 @@ pub class Environment {
                                                     cache_hit = true;
                                                 };
                                             };
+                                            trace_done(TRACE_CACHE_CHECK, joined, catpp_now_ms() - tr_cc0, 1u64);
+                                            if cache_hit { trace_mark(TRACE_CACHE_HIT, joined, 0u64); }
+                                            else { trace_mark(TRACE_CACHE_MISS, joined, 0u64); };
                                         };
                                         if !cache_hit {
-                                            if !read_text(joined, text_in) {
+                                            u64 tr_ld0 = catpp_now_ms();
+                                            trace_progress(TRACE_LOAD, joined);
+                                            bool tr_read_ok = read_text(joined, text_in);
+                                            trace_done(TRACE_LOAD, joined, catpp_now_ms() - tr_ld0, 1u64);
+                                            if !tr_read_ok {
                                                 text::TextBuf mb;
                                                 mb.init();
                                                 if unrestricted {
@@ -561,22 +1949,38 @@ pub class Environment {
                                                 };
                                             } else {
                                                 c8* chash = null;
-                                                if cache_enabled { chash = cache_io.hash_text(*ap, text_in); };
+                                                if cache_enabled {
+                                                    u64 tr_h0 = catpp_now_ms();
+                                                    trace_progress(TRACE_HASH, joined);
+                                                    chash = cache_io.hash_text(*ap, text_in);
+                                                    trace_done(TRACE_HASH, joined, catpp_now_ms() - tr_h0, 1u64);
+                                                };
                                                 if cache_enabled && stamp_ok && chash != null {
                                                     Unit cu;
                                                     if cache_io.load_unit(p, *ap, cache_dir, joined, cs, cm, chash, limits.max_read_bytes, idx, cu) {
                                                         p.units.push(*ap, cu);
                                                         cache_hit = true;
                                                     };
+                                                    if cache_hit { trace_mark(TRACE_CACHE_HIT, joined, 0u64); }
+                                                    else { trace_mark(TRACE_CACHE_MISS, joined, 0u64); };
+                                                } else if cache_enabled {
+                                                    trace_mark(TRACE_CACHE_MISS, joined, 0u64);
                                                 };
                                                 if !cache_hit {
                                                     usize diag_before = p.diags.len;
                                                     u32 nfid = p.sm.add_file(*ap, joined, text_in);
+                                                    u64 tr_l0 = catpp_now_ms();
+                                                    trace_progress(TRACE_LEX, joined);
                                                     token::TokenList ntl = lexer::lex_file(p.sm, *ap, nfid, p.diags);
+                                                    trace_done(TRACE_LEX, joined, catpp_now_ms() - tr_l0, 1u64);
                                                     parser::Parser _pp498;
                                                     _pp498.bind(p.sm, *ap, ntl, p.diags, nfid);
+                                                    u64 tr_p0 = catpp_now_ms();
+                                                    trace_progress(TRACE_PARSE, joined);
                                                     ast::AstUnit nunit = _pp498.parse_unit();
+                                                    trace_done(TRACE_PARSE, joined, catpp_now_ms() - tr_p0, 1u64);
                                                     Unit lf = Unit { .unit = nunit, .tokens = ntl, .fid = nfid, .path = cstr_dup(libAether::v0::str::from_cstr(joined), *ap), .diags = p.diags, .parent_unit = idx,
+                                                                    .include_paths = null, .include_len = 0,
                                                                     .cache_hit = false, .dirty = false, .dirty_reason = DIRTY_NONE,
                                                                     .cache_hash = chash, .cache_iface = null, .cache_size = cs, .cache_mtime = cm };
                                                     p.units.push(*ap, lf);
@@ -589,13 +1993,35 @@ pub class Environment {
                                     };
                                 };
                             };
+                            };
                             sc = s->next_sibling;
                         };
                     };
                     ch = next;
                 };
             };
+            p.units.data[idx].include_paths = edge_paths;
+            p.units.data[idx].include_len = edge_len;
             idx = idx + 1;
+        };
+        usize vi = 0;
+        let app_loaded = false;
+        while vi < p.units.len {
+            if this.lib_path_has_basename(p.units.data[vi].path, libAether::v0::str::from_cstr("app.xpp")) {
+                app_loaded = true;
+                this.lib_validate_app_unit(p, p.units.data[vi]);
+            };
+            vi = vi + 1;
+        };
+        if !app_loaded && p.units.len > 0 {
+            c8* proot = this.lib_find_project_root(p.units.data[0].path);
+            if proot != null {
+                c8* pf = this.lib_project_file(proot);
+                if pf != null && this.lib_path_has_basename(pf, libAether::v0::str::from_cstr("app.xpp")) {
+                    Unit au;
+                    if this.lib_load_file(pf, au) { this.lib_validate_app_unit(p, au); };
+                };
+            };
         };
     };
 
@@ -759,11 +2185,16 @@ pub class Environment {
             if catpp_file_stamp(norm, &cs, &cm) != 0 { stamp_ok = true; }
             else { cs = u64(src.length); cm = 0u64; };
         };
+        u64 tr_cc0 = catpp_now_ms();
+        if cache_enabled { trace_progress(TRACE_CACHE_CHECK, norm); };
         cache_manifest_ensure();
         c8* chash = null;
         let cache_hit = false;
         if cache_enabled {
+            u64 tr_h0 = catpp_now_ms();
+            trace_progress(TRACE_HASH, norm);
             chash = cache_io.hash_text(*ap, src);
+            trace_done(TRACE_HASH, norm, catpp_now_ms() - tr_h0, 1u64);
             if stamp_ok && chash != null {
                 Unit cu;
                 if cache_io.load_unit(p, *ap, cache_dir, norm, cs, cm, chash, limits.max_read_bytes, 0, cu) {
@@ -771,14 +2202,24 @@ pub class Environment {
                     cache_hit = true;
                 };
             };
+            trace_done(TRACE_CACHE_CHECK, norm, catpp_now_ms() - tr_cc0, 1u64);
+            if cache_hit { trace_mark(TRACE_CACHE_HIT, norm, 0u64); }
+            else { trace_mark(TRACE_CACHE_MISS, norm, 0u64); };
         };
         if !cache_hit {
             u32 fid = p.sm.add_file(*ap, norm, src);
+            u64 tr_l0 = catpp_now_ms();
+            trace_progress(TRACE_LEX, norm);
             token::TokenList tl = lexer::lex_file(p.sm, *ap, fid, p.diags);
+            trace_done(TRACE_LEX, norm, catpp_now_ms() - tr_l0, 1u64);
             parser::Parser _pp698;
             _pp698.bind(p.sm, *ap, tl, p.diags, fid);
+            u64 tr_p0 = catpp_now_ms();
+            trace_progress(TRACE_PARSE, norm);
             ast::AstUnit au = _pp698.parse_unit();
+            trace_done(TRACE_PARSE, norm, catpp_now_ms() - tr_p0, 1u64);
             Unit mainu = Unit { .unit = au, .tokens = tl, .fid = fid, .path = cstr_dup(libAether::v0::str::from_cstr(norm), *ap), .diags = p.diags, .parent_unit = 0,
+                                .include_paths = null, .include_len = 0,
                                 .cache_hit = false, .dirty = false, .dirty_reason = DIRTY_NONE,
                                 .cache_hash = chash, .cache_iface = null, .cache_size = cs, .cache_mtime = cm };
             p.units.push(*ap, mainu);
@@ -813,6 +2254,8 @@ pub class Environment {
                 Unit cu;
                 if cache_io.load_unit(p, *ap, cache_dir, norm, cs, cm, old.hash, limits.max_read_bytes, 0, cu) {
                     p.units.push(*ap, cu);
+                    trace_done(TRACE_CACHE_CHECK, norm, 0u64, 1u64);
+                    trace_mark(TRACE_CACHE_HIT, norm, 0u64);
                     load_includes(p);
                     check_extern_policy(p);
                     cache_finish_load(p);
@@ -821,7 +2264,11 @@ pub class Environment {
             };
         };
         libAether::TL::String::View src;
-        if !read_text(path, src) {
+        u64 tr_ld0 = catpp_now_ms();
+        trace_progress(TRACE_LOAD, path);
+        bool tr_read_ok = read_text(path, src);
+        trace_done(TRACE_LOAD, path, catpp_now_ms() - tr_ld0, 1u64);
+        if !tr_read_ok {
             p.main_read_failed = true;
             if !read_allowed(path) {
                 text::TextBuf mb;
@@ -855,13 +2302,19 @@ pub class Environment {
             usize count = 0;
             ast::AstUnit* arr = unit_array(p, count);
             if arr != null {
+                c8* tr_name = "program";
+                if p.units.len > 0 { tr_name = p.units.data[0].path; };
+                u64 tr_a0 = catpp_now_ms();
+                trace_progress(TRACE_ANALYZE, tr_name);
                 u64 t0 = catpp_now_ms();
-                p.prog = process::analyze(arr, count, p.sm, *ap, p.diags, release);
+                p.prog = process::analyze(arr, count, p.sm, *ap, p.diags, release, checked_index);
                 p.prog.release = release;
+                p.prog.checked_index = checked_index;
                 last_analyze_ms = catpp_now_ms() - t0;
                 u64 t1 = catpp_now_ms();
                 process::resolve_typeof(p.prog, arr, count, p.sm, *ap, p.diags);
                 last_typeof_ms = catpp_now_ms() - t1;
+                trace_done(TRACE_ANALYZE, tr_name, catpp_now_ms() - tr_a0, u64(count));
                 for (usize i = 0; i < count; i = i + 1) { p.units.data[i].unit = arr[i]; };
             };
             p.analyzed = true;
@@ -908,13 +2361,19 @@ pub class Environment {
             if arr != null {
                 out.output.init();
                 interp::Runtime rt = make_rt(&out.output);
+                c8* tr_name = "program";
+                if p.units.len > 0 { tr_name = p.units.data[0].path; };
                 u64 t0 = catpp_now_ms();
+                trace_progress(TRACE_COMPTIME, tr_name);
                 run_comptime_pass(p, arr, count, &rt);
                 last_comptime_ms = catpp_now_ms() - t0;
+                trace_done(TRACE_COMPTIME, tr_name, last_comptime_ms, u64(count));
                 for (usize i = 0; i < count; i = i + 1) { p.units.data[i].unit = arr[i]; };
                 u64 t1 = catpp_now_ms();
+                trace_progress(TRACE_PROVE, tr_name);
                 process::prove_contracts(arr, count, p.sm, *ap, p.diags, release);
                 last_prove_ms = catpp_now_ms() - t1;
+                trace_done(TRACE_PROVE, tr_name, last_prove_ms, u64(count));
                 p.comptime_done = true;
             };
         } else {
@@ -963,7 +2422,12 @@ pub class Environment {
             out.has_error = true;
             return false;
         };
+        c8* tr_name = "combined";
+        if p.units.len > 0 { tr_name = p.units.data[0].path; };
+        u64 tr_e0 = catpp_now_ms();
+        trace_progress(TRACE_EMIT, tr_name);
         out.c = aetherc::generate_units_to_mode(p.prog, arr, count, p.sm, *ap, out.diags, out_dir, link_mode, opt_size);
+        trace_done(TRACE_EMIT, tr_name, catpp_now_ms() - tr_e0, u64(count));
         out.has_error = has_error(out.diags);
         out.ok = !out.has_error;
         return out.ok;
@@ -1002,7 +2466,12 @@ pub class Environment {
             out.has_error = true;
             return false;
         };
+        c8* tr_name = "combined";
+        if p.units.len > 0 { tr_name = p.units.data[0].path; };
+        u64 tr_e0 = catpp_now_ms();
+        trace_progress(TRACE_EMIT, tr_name);
         out.split = aetherc::generate_split_units_to_mode(p.prog, arr, count, p.sm, *ap, out.diags, out_dir, link_mode, opt_size);
+        trace_done(TRACE_EMIT, tr_name, catpp_now_ms() - tr_e0, u64(count));
         out.has_error = has_error(out.diags);
         out.ok = !out.has_error;
         return out.ok;
@@ -1094,19 +2563,8 @@ pub class Environment {
     bool bindings_add(Bindings& b, c8* name, Value v) {
         using this;
         ensure();
-        if b.len >= b.cap {
-            usize ncap = b.cap * 2;
-            if ncap < 8 { ncap = 8; };
-            Binding* arr = alloc_bindings(*ap, ncap);
-            if arr == null { return false; };
-            for (usize i = 0; i < b.len; i = i + 1) { arr[i] = b.items[i]; };
-            b.items = arr;
-            b.cap = ncap;
-        };
         Binding item = Binding { .name = libAether::v0::str::from_cstr(name), .value = v };
-        b.items[b.len] = item;
-        b.len = b.len + 1;
-        return true;
+        return libAether::v0::vec::append<Binding>(*ap, &b.items, b.len, b.cap, item, 8);
     };
 
     bool session_bind(Session& s, c8* name, Value v) {
@@ -1160,6 +2618,132 @@ pub class Environment {
     bool exec(Session& s, c8* code, EvalResult& out) {
         using this;
         return session_eval_text(s, code, out);
+    };
+
+    // Checks lazy #test metadata: duplicate test names, unknown preconditions
+    // and cyclic precondition graphs. Diagnostics point at the #test hint.
+    void validate_tests(Program& p) {
+        using this;
+        if p.units.len == 0 { return; };
+        TestMeta* tests = libAether::v0::alloc::arena_alloc_type<TestMeta>(*ap, 512);
+        if tests == null { return; };
+        usize tc = 0;
+        for (usize ui = 0; ui < p.units.len; ui = ui + 1) {
+            ast::AstUnit& un = p.units.data[ui].unit;
+            usize id = 1;
+            while id <= un.len {
+                ast::AstNode* n = un.get(u32(id));
+                if n != null && n->kind == ast::NodeKind::Function {
+                    u32 ch = n->first_child;
+                    while ch != 0 {
+                        ast::AstNode* cn = un.get(ch);
+                        if cn == null { break; };
+                        if cn->kind == ast::NodeKind::Attribute && text::sv_eq_cstr(cn->text2, "hint") && text::sv_eq_cstr(cn->text, "test") {
+                            if tc < 512 {
+                                TestMeta tm;
+                                tm.name = n->text;
+                                tm.func = n->text;
+                                tm.deps = libAether::v0::alloc::arena_alloc_type<libAether::TL::String::View>(*ap, 64);
+                                tm.dep_idx = libAether::v0::alloc::arena_alloc_type<usize>(*ap, 64);
+                                tm.ndeps = 0;
+                                tm.attr_span = cn->span;
+                                tm.fn_span = n->span;
+                                if tm.deps != null && tm.dep_idx != null {
+                                    let explicit = cn->payload == 1u64;
+                                    let first = true;
+                                    u32 hc = cn->first_child;
+                                    while hc != 0 {
+                                        ast::AstNode* hn = un.get(hc);
+                                        if hn == null { break; };
+                                        if hn->kind == ast::NodeKind::StringLit {
+                                            if explicit && first { tm.name = hn->text2; first = false; }
+                                            else if tm.ndeps < 64 { tm.deps[tm.ndeps] = hn->text2; tm.ndeps = tm.ndeps + 1; };
+                                        };
+                                        hc = hn->next_sibling;
+                                    };
+                                    tests[tc] = tm;
+                                    tc = tc + 1;
+                                };
+                            };
+                            break;
+                        };
+                        ch = cn->next_sibling;
+                    };
+                };
+                id = id + 1;
+            };
+        };
+        if tc == 0 { return; };
+        for (usize ti = 0; ti < tc; ti = ti + 1) {
+            for (usize tj = ti + 1; tj < tc; tj = tj + 1) {
+                if libAether::v0::str::eq(tests[ti].name, tests[tj].name) {
+                    text::TextBuf mb;
+                    mb.init();
+                    mb.str(*ap, "duplicate test name `");
+                    mb.view_add(*ap, tests[tj].name);
+                    mb.str(*ap, "`");
+                    p.diags.error(*ap, 2008, tests[tj].attr_span, mb.view(), libAether::v0::str::from_cstr("give every #test a unique name"));
+                    return;
+                };
+            };
+        };
+        let any_unknown = false;
+        for (usize ti = 0; ti < tc; ti = ti + 1) {
+            for (usize di = 0; di < tests[ti].ndeps; di = di + 1) {
+                let found = false;
+                for (usize tj = 0; tj < tc; tj = tj + 1) {
+                    if libAether::v0::str::eq(tests[tj].name, tests[ti].deps[di]) {
+                        tests[ti].dep_idx[di] = tj;
+                        found = true;
+                        break;
+                    };
+                };
+                if !found {
+                    any_unknown = true;
+                    text::TextBuf mb;
+                    mb.init();
+                    mb.str(*ap, "test `");
+                    mb.view_add(*ap, tests[ti].name);
+                    mb.str(*ap, "` has unknown precondition `");
+                    mb.view_add(*ap, tests[ti].deps[di]);
+                    mb.str(*ap, "`");
+                    p.diags.error(*ap, 2008, tests[ti].attr_span, mb.view(), libAether::v0::str::from_cstr("write the name of a #test function or remove the precondition"));
+                };
+            };
+        };
+        if any_unknown { return; };
+        bool* done = libAether::v0::alloc::arena_alloc_type<bool>(*ap, 512);
+        usize* order = libAether::v0::alloc::arena_alloc_type<usize>(*ap, 512);
+        if done == null || order == null { return; };
+        for (usize i = 0; i < tc; i = i + 1) { done[i] = false; };
+        let no = usize(0);
+        while no < tc {
+            let progress = false;
+            for (usize i = 0; i < tc; i = i + 1) {
+                if !done[i] {
+                    let ready = true;
+                    for (usize di = 0; di < tests[i].ndeps; di = di + 1) {
+                        usize dj = tests[i].dep_idx[di];
+                        if dj == i || !done[dj] { ready = false; break; };
+                    };
+                    if ready {
+                        done[i] = true;
+                        order[no] = i;
+                        no = no + 1;
+                        progress = true;
+                        break;
+                    };
+                };
+            };
+            if !progress {
+                usize bad_i = 0;
+                for (usize i = 0; i < tc; i = i + 1) {
+                    if !done[i] { bad_i = i; break; };
+                };
+                p.diags.error(*ap, 2008, tests[bad_i].attr_span, libAether::v0::str::from_cstr("cyclic test precondition"), libAether::v0::str::from_cstr("remove one precondition edge to break the cycle"));
+                return;
+            };
+        };
     };
 
     // Full host preset for the CLI: unrestricted symbol/file access,

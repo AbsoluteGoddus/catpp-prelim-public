@@ -50,6 +50,14 @@ pub struct Symbol {
     bool anon_c8;
 };
 
+pub struct ExportEdge {
+        public:
+    libAether::TL::String::View scope;
+    libAether::TL::String::View path;
+    u32 start;
+    u32 end;
+};
+
 pub struct Doc {
         public:
     libAether::TL::String::View uri;
@@ -72,6 +80,9 @@ pub struct Doc {
     u32 span_cap;
     u32* brace_close;
     u32* paren_close;
+    ExportEdge* exports;
+    usize export_count;
+    bool full_check;
 };
 
 pub struct LspPos {
@@ -275,11 +286,12 @@ void append_sv(libAether::v0::alloc::Arena& a, text::TextBuf& b, libAether::TL::
 };
 
 // Reads declaration modifiers from the header tokens before the name.
-u32 decl_flags(Doc& d, u32 full_start, u32 full_end, u32 name_start, bool is_pub, bool is_comptime, bool is_trait) {
+u32 decl_flags(Doc& d, u32 full_start, u32 full_end, u32 name_start, bool is_pub, bool is_comptime, bool is_trait, bool safe_decl) {
     u32 f = 0;
     if is_pub { f = f | SF_PUB; };
     if is_comptime { f = f | SF_COMPTIME; };
     if is_trait { f = f | SF_TRAIT; };
+    if safe_decl { f = f | SF_SAFE; };
     if full_start < name_start {
         usize i = token_lower_bound(d, full_start);
         while i + 1 < d.tokens.len {
@@ -641,6 +653,9 @@ pub void doc_init(Doc& d) {
     d.span_cap = 0;
     d.brace_close = null;
     d.paren_close = null;
+    d.exports = null;
+    d.export_count = 0;
+    d.full_check = false;
 };
 
 pub void doc_free(Doc& d) {
@@ -659,12 +674,15 @@ pub void doc_free(Doc& d) {
     d.span_cap = 0;
     d.brace_close = null;
     d.paren_close = null;
+    d.exports = null;
+    d.export_count = 0;
+    d.full_check = false;
 };
 
 u32 sv_hash(libAether::TL::String::View s) {
     let h = u32(2166136261u32);
     for (usize i = 0; i < s.length; i = i + 1) {
-        h = h ^ u32(u8(s.data[i]));
+        h = h ^ u32(u8(s.data[i])!);
         h = h * u32(16777619u32);
     };
     return h;
@@ -760,7 +778,7 @@ void build_lines(Doc& d) {
         let s0 = usize(d.line_starts[k]);
         let e0 = usize(d.text.length);
         if k + 1 < lines { e0 = usize(d.line_starts[k + 1]); };
-        let ascii = u8(1);
+        let ascii = u8(1)!;
         for (usize q = s0; q < e0; q = q + 1) { if data[q] >= 128 { ascii = 0; break; } };
         d.line_ascii[k] = ascii;
     };
@@ -834,7 +852,50 @@ pub i64 sym_by_span(Doc& d, u32 st, u32 en, libAether::TL::String::View name) {
     return -1;
 };
 
-pub void analyze_into(Doc& d, libAether::TL::String::View uri, c8* path, libAether::TL::String::View text) {
+bool diags_have_error(diag::DiagList& diags) {
+    for (usize i = 0; i < diags.len; i = i + 1) {
+        if diags.items[i].severity == 1 { return true; };
+    };
+    return false;
+};
+
+void full_check_doc(Doc& d) {
+    libAether::v0::alloc::Arena& a = d.arena;
+    catpp::Environment cenv;
+    cenv.ensure();
+    cenv.make_full();
+    cenv.attach(a);
+    cenv.disable_cache();
+    catpp::Program p;
+    let loaded = cenv.load_source(d.text, (c8*)d.path.data, p);
+    if !loaded {
+        // Missing/ unresolved includes: keep fast parse diagnostics so typing
+        // and in-memory workspace includes do not cascade into fake errors.
+        return;
+    };
+    catpp::Analysis an;
+    cenv.analyze(p, an);
+    catpp::Prepared pr;
+    cenv.run_comptime(an, pr);
+    cenv.validate_tests(p);
+    let main_fid = u32(0);
+    if p.units.len > 0 { main_fid = p.units.data[0].fid; };
+    libAether::v0::vec::Vec<diag::Diagnostic> out;
+    out.init();
+    for (usize i = 0; i < p.diags.len; i = i + 1) {
+        diag::Diagnostic one = p.diags.items[i];
+        if one.span.file != main_fid { continue; };
+        // Cross-file export visibility is resolved by the workspace index.
+        if one.code == 4046 { continue; };
+        out.push(a, one);
+    };
+    d.diags.items = out.data;
+    d.diags.len = out.len;
+    d.diags.cap = out.cap;
+    d.full_check = true;
+};
+
+void analyze_impl(Doc& d, libAether::TL::String::View uri, c8* path, libAether::TL::String::View text, bool full) {
     doc_init(d);
     libAether::v0::alloc::Arena& a = d.arena;
     d.uri = dup_sv(a, uri);
@@ -854,6 +915,8 @@ pub void analyze_into(Doc& d, libAether::TL::String::View uri, c8* path, libAeth
 
     libAether::v0::vec::Vec<Symbol> out;
     out.init();
+    libAether::v0::vec::Vec<ExportEdge> exps;
+    exps.init();
 
     usize n = d.unit.len;
     let xs = (libAether::TL::String::View*)libAether::v0::alloc::arena_alloc_bytes(a, (n + 1) * sizeof(libAether::TL::String::View), 8);
@@ -877,7 +940,7 @@ pub void analyze_into(Doc& d, libAether::TL::String::View uri, c8* path, libAeth
                 db.init();
                 db.str(a, "module ");
                 append_sv(a, db, node->text);
-                let sflags = decl_flags(d, node->span.start, node->span.end, sp.start, node->flags.is_pub, node->flags.is_comptime, false);
+                let sflags = decl_flags(d, node->span.start, node->span.end, sp.start, node->flags.is_pub, node->flags.is_comptime, false, node->flags.safe_decl || node->flags.is_safe);
                 Symbol s = Symbol {
                     .name = node->text, .detail = db.view(),
                     .scope = base, .qname = qn, .args = esv(), .tparams = esv(),
@@ -906,7 +969,7 @@ pub void analyze_into(Doc& d, libAether::TL::String::View uri, c8* path, libAeth
                     db.init();
                     db.str(a, "namespace ");
                     append_sv(a, db, sqn);
-                    let sflags = decl_flags(d, node->span.start, node->span.end, nt.span.start, node->flags.is_pub, node->flags.is_comptime, false);
+                    let sflags = decl_flags(d, node->span.start, node->span.end, nt.span.start, node->flags.is_pub, node->flags.is_comptime, false, node->flags.safe_decl || node->flags.is_safe);
                     Symbol s = Symbol {
                         .name = seg, .detail = db.view(),
                         .scope = cur_qn, .qname = sqn, .args = esv(), .tparams = esv(),
@@ -936,7 +999,7 @@ pub void analyze_into(Doc& d, libAether::TL::String::View uri, c8* path, libAeth
                 append_sv(a, db, node->text2);
                 db.str(a, ">");
             };
-            let sflags = decl_flags(d, node->span.start, node->span.end, sp.start, node->flags.is_pub, node->flags.is_comptime, false);
+            let sflags = decl_flags(d, node->span.start, node->span.end, sp.start, node->flags.is_pub, node->flags.is_comptime, false, node->flags.safe_decl || node->flags.is_safe);
             Symbol s = Symbol {
                 .name = node->text, .detail = db.view(), .scope = base, .qname = qn,
                 .args = esv(), .tparams = node->text2, .doc = doc_before(a, text, node->span.start),
@@ -954,7 +1017,7 @@ pub void analyze_into(Doc& d, libAether::TL::String::View uri, c8* path, libAeth
             db.init();
             if node->kind == ast::NodeKind::EnumStruct { db.str(a, "enum struct "); } else { db.str(a, "enum "); };
             append_sv(a, db, node->text);
-            let sflags = decl_flags(d, node->span.start, node->span.end, sp.start, node->flags.is_pub, node->flags.is_comptime, false);
+            let sflags = decl_flags(d, node->span.start, node->span.end, sp.start, node->flags.is_pub, node->flags.is_comptime, false, node->flags.safe_decl || node->flags.is_safe);
             Symbol s = Symbol {
                 .name = node->text, .detail = db.view(), .scope = base, .qname = qn,
                 .args = esv(), .tparams = node->text2, .doc = doc_before(a, text, node->span.start),
@@ -988,7 +1051,7 @@ pub void analyze_into(Doc& d, libAether::TL::String::View uri, c8* path, libAeth
             db.putc(a, ')');
             let fkind = SK_FUNCTION;
             if node->flags.is_trait { fkind = SK_TRAIT; };
-            let sflags = decl_flags(d, node->span.start, node->span.end, sp.start, node->flags.is_pub, node->flags.is_comptime, node->flags.is_trait);
+            let sflags = decl_flags(d, node->span.start, node->span.end, sp.start, node->flags.is_pub, node->flags.is_comptime, node->flags.is_trait, node->flags.safe_decl || node->flags.is_safe);
             Symbol s = Symbol {
                 .name = node->text, .detail = db.view(), .scope = base, .qname = qn,
                 .args = args, .tparams = tps, .doc = doc_before(a, text, node->span.start),
@@ -1005,7 +1068,7 @@ pub void analyze_into(Doc& d, libAether::TL::String::View uri, c8* path, libAeth
                 if node->text2.length > 0 { db.putc(a, ' '); };
                 append_sv(a, db, node->text);
                 let anon = text::sv_starts_with_cstr(node->text2, "c8[]");
-                let sflags = decl_flags(d, node->span.start, node->span.end, sp.start, node->flags.is_pub, node->flags.is_comptime, false);
+                let sflags = decl_flags(d, node->span.start, node->span.end, sp.start, node->flags.is_pub, node->flags.is_comptime, false, node->flags.safe_decl || node->flags.is_safe);
                 Symbol s = Symbol {
                     .name = node->text, .detail = db.view(), .scope = base,
                     .qname = join_qname(a, base, node->text), .args = esv(), .tparams = esv(),
@@ -1030,7 +1093,7 @@ pub void analyze_into(Doc& d, libAether::TL::String::View uri, c8* path, libAeth
                 };
                 append_sv(a, db, node->text);
                 let anon = text::sv_starts_with_cstr(node->text2, "c8[]");
-                let sflags = decl_flags(d, node->span.start, node->span.end, sp.start, node->flags.is_pub, node->flags.is_comptime, false);
+                let sflags = decl_flags(d, node->span.start, node->span.end, sp.start, node->flags.is_pub, node->flags.is_comptime, false, node->flags.safe_decl || node->flags.is_safe);
                 if ro { sflags = sflags | SF_CONST; };
                 Symbol s = Symbol {
                     .name = node->text, .detail = db.view(), .scope = base,
@@ -1049,7 +1112,7 @@ pub void analyze_into(Doc& d, libAether::TL::String::View uri, c8* path, libAeth
             db.init();
             db.str(a, "extension ");
             append_sv(a, db, node->text);
-            let sflags = decl_flags(d, node->span.start, node->span.end, sp.start, node->flags.is_pub, node->flags.is_comptime, false);
+            let sflags = decl_flags(d, node->span.start, node->span.end, sp.start, node->flags.is_pub, node->flags.is_comptime, false, node->flags.safe_decl || node->flags.is_safe);
             Symbol s = Symbol {
                 .name = node->text, .detail = db.view(), .scope = base, .qname = qn,
                 .args = esv(), .tparams = esv(), .doc = doc_before(a, text, node->span.start),
@@ -1069,10 +1132,13 @@ pub void analyze_into(Doc& d, libAether::TL::String::View uri, c8* path, libAeth
                 };
                 out.push(a, s);
             };
+        } else if node->kind == ast::NodeKind::Export {
+            ExportEdge ee = ExportEdge { .scope = dup_sv(a, base), .path = dup_sv(a, node->text), .start = node->span.start, .end = node->span.end };
+            exps.push(a, ee);
         } else if node->kind == ast::NodeKind::TypeAlias {
             if node->text.length > 0 {
                 source::Span sp = name_span(d, node->span, node->text);
-                let sflags = decl_flags(d, node->span.start, node->span.end, sp.start, node->flags.is_pub, node->flags.is_comptime, false);
+                let sflags = decl_flags(d, node->span.start, node->span.end, sp.start, node->flags.is_pub, node->flags.is_comptime, false, node->flags.safe_decl || node->flags.is_safe);
                 Symbol s = Symbol {
                     .name = node->text, .detail = cstr_view("type"), .scope = base,
                     .qname = join_qname(a, base, node->text), .args = esv(), .tparams = esv(),
@@ -1137,6 +1203,8 @@ pub void analyze_into(Doc& d, libAether::TL::String::View uri, c8* path, libAeth
     collect_token_symbols(d, a, out, ss);
     d.syms = out.data;
     d.sym_count = out.len;
+    d.exports = exps.data;
+    d.export_count = exps.len;
     // Attach local variables to the innermost enclosing function.
     for (usize li = 0; li < out.len; li = li + 1) {
         if out.data[li].kind != SK_VARIABLE || out.data[li].scope.length > 0 || out.data[li].full_end == 0 { continue; };
@@ -1160,6 +1228,15 @@ pub void analyze_into(Doc& d, libAether::TL::String::View uri, c8* path, libAeth
     d.sym_count = out.len;
     build_sym_index(d);
     build_lines(d);
+    if full && !diags_have_error(d.diags) { full_check_doc(d); };
+};
+
+pub void analyze_into(Doc& d, libAether::TL::String::View uri, c8* path, libAether::TL::String::View text) {
+    analyze_impl(d, uri, path, text, false);
+};
+
+pub void analyze_into_full(Doc& d, libAether::TL::String::View uri, c8* path, libAether::TL::String::View text) {
+    analyze_impl(d, uri, path, text, true);
 };
 
 pub Doc analyze(libAether::v0::alloc::Arena& a, libAether::TL::String::View uri, c8* path, libAether::TL::String::View text) {

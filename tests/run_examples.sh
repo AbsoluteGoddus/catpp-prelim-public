@@ -22,9 +22,9 @@ for name in proven_result_access tuple_basic demote_profile cleanup_on_try compo
         flags="$(tr -d '\r\n' < "examples/$name/run_flags.txt")"
     fi
     # Plain runs: check exit code and output.
-    $CATPP "examples/$name/main.xpp" -g AetherC --run $flags > "$TMP/c.out" 2> "$TMP/c.err"
+    $CATPP run --backend c $flags "examples/$name/main.xpp" > "$TMP/c.out" 2> "$TMP/c.err"
     crc=$?
-    $CATPP "examples/$name/main.xpp" --interp $flags > "$TMP/i.out" 2> "$TMP/i.err"
+    $CATPP run --interp $flags "examples/$name/main.xpp" > "$TMP/i.out" 2> "$TMP/i.err"
     irc=$?
     norm "$TMP/c.out" > "$TMP/c.out.n"
     norm "$TMP/i.out" > "$TMP/i.out.n"
@@ -42,9 +42,9 @@ for name in proven_result_access tuple_basic demote_profile cleanup_on_try compo
         ok=0
     fi
     # Agent runs: compare diagnostics on stderr between both backends.
-    $CATPP "examples/$name/main.xpp" -g AetherC --run $flags --dFormat=agent > "$TMP/ca.out" 2> "$TMP/ca.err"
+    $CATPP run --backend c $flags --format agent "examples/$name/main.xpp" > "$TMP/ca.out" 2> "$TMP/ca.err"
     carc=$?
-    $CATPP "examples/$name/main.xpp" --interp $flags --dFormat=agent > "$TMP/ia.out" 2> "$TMP/ia.err"
+    $CATPP run --interp $flags --format agent "examples/$name/main.xpp" > "$TMP/ia.out" 2> "$TMP/ia.err"
     iarc=$?
     norm "$TMP/ca.err" > "$TMP/ca.err.n"
     norm "$TMP/ia.err" > "$TMP/ia.err.n"
@@ -71,9 +71,9 @@ for name in proven_result_access tuple_basic demote_profile cleanup_on_try compo
         code="E2006"
         if [ -f "$base.code" ]; then code="$(tr -d '\r\n' < "$base.code")"; fi
         nok=1
-        $CATPP "$neg" -g AetherC --dFormat=agent > "$TMP/nc.out" 2> "$TMP/nc.err"
+        $CATPP check --emit c --format agent "$neg" > "$TMP/nc.out" 2> "$TMP/nc.err"
         nrc=$?
-        $CATPP "$neg" --interp --dFormat=agent > "$TMP/ni.out" 2> "$TMP/ni.err"
+        $CATPP run --interp --format agent "$neg" > "$TMP/ni.out" 2> "$TMP/ni.err"
         nirc=$?
         norm "$TMP/nc.err" > "$TMP/nc.err.n"
         norm "$TMP/ni.err" > "$TMP/ni.err.n"

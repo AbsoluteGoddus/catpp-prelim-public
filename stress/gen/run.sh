@@ -40,7 +40,7 @@ if [ ! -x "$GEN" ] || [ "$GEN_SRC" -nt "$GEN" ]; then
 fi
 if [ ! -x "$DRIVER" ] || [ "$DRIVER_SRC" -nt "$DRIVER" ]; then
     cp "$DRIVER_SRC" "$DRIVER_CPP"
-    "$CATPP" "$DRIVER_CPP" -g AetherC --run -- /none /none >"$TMPROOT/driver_build.log" 2>&1 || true
+    "$CATPP" run --backend c "$DRIVER_CPP" -- /none /none >"$TMPROOT/driver_build.log" 2>&1 || true
     if [ ! -x "$DRIVER" ]; then
         echo "gen: failed to build sandbox driver" >&2
         cat "$TMPROOT/driver_build.log" >&2
@@ -62,12 +62,12 @@ run_seed() {
     local irc crc
     (
         ulimit -v 2097152 2>/dev/null || true
-        timeout 30 "$CATPP" "$src" --interp >"$iout" 2>"$ierr"
+        timeout 30 "$CATPP" run --interp "$src" >"$iout" 2>"$ierr"
     )
     irc=$?
     (
         ulimit -v 2097152 2>/dev/null || true
-        timeout 30 "$CATPP" "$src" -g AetherC --run >"$cout" 2>"$cerr"
+        timeout 30 "$CATPP" run --backend c "$src" >"$cout" 2>"$cerr"
     )
     crc=$?
     local t1=$(date +%s%3N 2>/dev/null || echo 0)

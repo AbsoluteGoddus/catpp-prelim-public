@@ -1,0 +1,163 @@
+// Environment policy checks (AetherC host). Run from the repository root:
+//   ./build/catpp.exe run --backend c tests/env_policy_aetherc/env_policy_aetherc.xpp
+
+@static_include: [
+    "../../include/apex.xpp",
+    "../../code/v0/shared/text.xpp",
+    "../../code/v0/shared/cachehash.xpp",
+    "../../code/v0/shared/source.xpp",
+    "../../code/v0/shared/diag.xpp",
+    "../../code/v0/shared/token.xpp",
+    "../../code/v0/shared/lexer.xpp",
+    "../../code/v0/shared/ast.xpp",
+    "../../code/v0/shared/apex_host.xpp",
+    "../../code/v0/shared/typetext.xpp",
+    "../../code/v0/shared/parser/core.xpp", "../../code/v0/shared/parser/types.xpp", "../../code/v0/shared/parser/items.xpp", "../../code/v0/shared/parser/traits.xpp", "../../code/v0/shared/parser/stmts.xpp", "../../code/v0/shared/parser/exprs.xpp",
+    "../../code/v0/compiler/process/program.xpp", "../../code/v0/compiler/process/collect.xpp", "../../code/v0/compiler/process/mono.xpp", "../../code/v0/compiler/process/comptime.xpp", "../../code/v0/compiler/process/operators.xpp", "../../code/v0/compiler/process/prover.xpp", "../../code/v0/compiler/process/globals.xpp",
+    "../../code/v0/generators/aetherc/generator.xpp", "../../code/v0/generators/aetherc/symbols.xpp", "../../code/v0/generators/aetherc/decls.xpp", "../../code/v0/generators/aetherc/types.xpp", "../../code/v0/generators/aetherc/exprs.xpp", "../../code/v0/generators/aetherc/overloads.xpp", "../../code/v0/generators/aetherc/stmts.xpp", "../../code/v0/generators/aetherc/apex_bridge.xpp", "../../code/v0/generators/aetherc/driver.xpp",
+    "../../code/v0/interpreter/interp/runtime.xpp", "../../code/v0/interpreter/interp/objects.xpp", "../../code/v0/interpreter/interp/var.xpp", "../../code/v0/interpreter/interp/apex.xpp", "../../code/v0/interpreter/interp/eval.xpp", "../../code/v0/interpreter/interp/calls.xpp", "../../code/v0/interpreter/interp/exec.xpp", "../../code/v0/interpreter/interp/comptime.xpp", "../../code/v0/interpreter/interp/driver.xpp",
+    "../../code/v0/api/api/types.xpp", "../../code/v0/api/api/cache.xpp", "../../code/v0/api/api/environment.xpp"
+];
+
+pub module libs_cache_dirty_c {
+    @static_root: true;
+
+extern("C") {
+    i32 catpp_mkdir_p(c8* dir);
+    i32 catpp_write_file(c8* path, c8* data, u64 len);
+};
+
+i32 failures = 0;
+
+void check(bool cond, c8* name) {
+    if !cond {
+        libAether::v0::print::print("FAIL %s\n", name);
+        failures = failures + 1;
+    };
+};
+
+void wf(c8* path, c8* text) {
+    libAether::TL::String::View v = libAether::v0::str::from_cstr(text);
+    if catpp_write_file(path, text, u64(v.length)) != 0 {
+        check(false, path);
+    };
+};
+
+bool ends_with(libAether::TL::String::View hay, c8* tail) {
+    libAether::TL::String::View t = libAether::v0::str::from_cstr(tail);
+    if t.length > hay.length { return false; };
+    usize off = hay.length - t.length;
+    for (usize i = 0; i < t.length; i = i + 1) {
+        if hay.data[off + i] != t.data[i] { return false; };
+    };
+    return true;
+};
+
+i32 find_unit(catpp::Program& p, c8* suffix) {
+    for (usize i = 0; i < p.units.len; i = i + 1) {
+        if ends_with(libAether::v0::str::from_cstr(p.units.data[i].path), suffix) { return i32(i); };
+    };
+    return -1;
+};
+
+bool load_fresh(c8* cache, c8* src, catpp::Program& p, c8* label) {
+    catpp::Environment env;
+    env.unrestricted = true;
+    env.enable_cache(cache);
+    let ok = env.load_source(libAether::v0::str::from_cstr(src), "build/libs_cache_dirty_work/proj/main.xpp", p);
+    check(ok, label);
+    return ok;
+};
+
+i32 main() {
+    c8* root = "build/libs_cache_dirty_work";
+    c8* cache = "build/libs_cache_dirty_work/cache";
+    check(catpp_mkdir_p(root) == 0, "work root");
+    check(catpp_mkdir_p("build/libs_cache_dirty_work/proj") == 0, "project dir");
+    check(catpp_mkdir_p("build/libs_cache_dirty_work/proj/libs/demo/1.0.0/lib") == 0, "demo dir");
+    check(catpp_mkdir_p("build/libs_cache_dirty_work/proj/libs/routed/1.0.0") == 0, "routed dir");
+    check(catpp_mkdir_p(cache) == 0, "cache dir");
+
+    c8* src = "@static_include: [\"@demo\", \"@routed\", \"plain.xpp\"];\ni32 main() { return demo::answer() + alpha::alpha() + beta::beta() + plain::two(); };\n";
+    wf("build/libs_cache_dirty_work/proj/main.xpp", src);
+    wf("build/libs_cache_dirty_work/proj/lib.xpp", "@name: \"app\";\n@version: \"1.0.0\";\n@deps: [{ \"demo\", \"1.0.0\", \"https://example.invalid/demo.git\", \"a\" }, { \"routed\", \"1.0.0\", \"https://example.invalid/routed.git\", \"b\" }];\n");
+    wf("build/libs_cache_dirty_work/proj/plain.xpp", "pub i32 two() { return 2; };\n");
+    wf("build/libs_cache_dirty_work/proj/libs/demo/1.0.0/lib.xpp", "@name: \"demo\";\n@version: \"1.0.0\";\n");
+    wf("build/libs_cache_dirty_work/proj/libs/demo/1.0.0/lib/demo.xpp", "pub i32 answer() { return 3; };\n");
+    wf("build/libs_cache_dirty_work/proj/libs/routed/1.0.0/lib.xpp", "@name: \"routed\";\n@version: \"1.0.0\";\ncomptime str[] route(xpp::Include inc) { return [\"alpha.xpp\", \"beta.xpp\"]; };\n");
+    wf("build/libs_cache_dirty_work/proj/libs/routed/1.0.0/alpha.xpp", "pub i32 alpha() { return 1; };\n");
+    wf("build/libs_cache_dirty_work/proj/libs/routed/1.0.0/beta.xpp", "pub i32 beta() { return 2; };\n");
+
+    catpp::Program p1;
+    check(load_fresh(cache, src, p1, "initial load"), "initial load");
+    check(p1.units.len == 5, "initial unit count");
+
+    catpp::Program p2;
+    check(load_fresh(cache, src, p2, "warm load"), "warm load");
+    if p2.units.len == 5 {
+        check(p2.units.data[0].cache_hit, "warm main cache hit");
+        check(p2.units.data[1].cache_hit, "warm include cache hit");
+        check(p2.units.data[2].cache_hit, "warm route file cache hit");
+        check(p2.units.data[3].cache_hit, "warm route file two cache hit");
+        check(p2.units.data[4].cache_hit, "warm plain cache hit");
+    };
+
+    // Change one file returned by the route. Only that unit and its includer
+    // become dirty; the other routed file, the default library file and the
+    // plain include stay clean.
+    wf("build/libs_cache_dirty_work/proj/libs/routed/1.0.0/alpha.xpp", "pub i32 alpha() { return 1000; };\n");
+    catpp::Program p3;
+    check(load_fresh(cache, src, p3, "route change load"), "route change load");
+    if p3.units.len == 5 {
+        i32 ai = find_unit(p3, "/libs/routed/1.0.0/alpha.xpp");
+        i32 bi = find_unit(p3, "/libs/routed/1.0.0/beta.xpp");
+        i32 mi = find_unit(p3, "/proj/main.xpp");
+        i32 di = find_unit(p3, "/libs/demo/1.0.0/lib/demo.xpp");
+        i32 pi = find_unit(p3, "/proj/plain.xpp");
+        check(ai >= 0 && bi >= 0 && mi >= 0 && di >= 0 && pi >= 0, "route change units found");
+        if ai >= 0 && bi >= 0 && mi >= 0 && di >= 0 && pi >= 0 {
+            check(p3.units.data[usize(ai)].dirty, "route file dirty");
+            check((p3.units.data[usize(ai)].dirty_reason & catpp::DIRTY_OWN) != 0u32, "route file dirty own");
+            check(p3.units.data[usize(mi)].dirty, "main dirty after route file change");
+            check((p3.units.data[usize(mi)].dirty_reason & catpp::DIRTY_INCLUDE) != 0u32, "main dirty include after route change");
+            check(!p3.units.data[usize(bi)].dirty, "other route file clean");
+            check(!p3.units.data[usize(di)].dirty, "demo library clean after route change");
+            check(!p3.units.data[usize(pi)].dirty, "plain include clean after route change");
+        };
+    };
+
+    // Restore the route file and refresh the manifest, then change the default
+    // library file. Now only the demo unit and main become dirty.
+    wf("build/libs_cache_dirty_work/proj/libs/routed/1.0.0/alpha.xpp", "pub i32 alpha() { return 1; };\n");
+    catpp::Program p4;
+    check(load_fresh(cache, src, p4, "restore load"), "restore load");
+
+    wf("build/libs_cache_dirty_work/proj/libs/demo/1.0.0/lib/demo.xpp", "pub i32 answer() { return 42; };\n");
+    catpp::Program p5;
+    check(load_fresh(cache, src, p5, "library change load"), "library change load");
+    if p5.units.len == 5 {
+        i32 ai = find_unit(p5, "/libs/routed/1.0.0/alpha.xpp");
+        i32 bi = find_unit(p5, "/libs/routed/1.0.0/beta.xpp");
+        i32 mi = find_unit(p5, "/proj/main.xpp");
+        i32 di = find_unit(p5, "/libs/demo/1.0.0/lib/demo.xpp");
+        i32 pi = find_unit(p5, "/proj/plain.xpp");
+        check(ai >= 0 && bi >= 0 && mi >= 0 && di >= 0 && pi >= 0, "library change units found");
+        if ai >= 0 && bi >= 0 && mi >= 0 && di >= 0 && pi >= 0 {
+            check(p5.units.data[usize(di)].dirty, "library file dirty");
+            check((p5.units.data[usize(di)].dirty_reason & catpp::DIRTY_OWN) != 0u32, "library file dirty own");
+            check(p5.units.data[usize(mi)].dirty, "main dirty after library change");
+            check((p5.units.data[usize(mi)].dirty_reason & catpp::DIRTY_INCLUDE) != 0u32, "main dirty include after library change");
+            check(!p5.units.data[usize(ai)].dirty, "route file clean after library change");
+            check(!p5.units.data[usize(bi)].dirty, "other route file clean after library change");
+            check(!p5.units.data[usize(pi)].dirty, "plain include clean after library change");
+        };
+    };
+
+    if failures == 0 {
+        libAether::v0::print::print("libs_cache_dirty_c: ok\n");
+        return 0;
+    };
+    libAether::v0::print::print("libs_cache_dirty_c: %d failed\n", failures);
+    return 1;
+};
+};

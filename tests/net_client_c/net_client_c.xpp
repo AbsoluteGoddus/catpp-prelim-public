@@ -1,0 +1,200 @@
+@static_include: ["../../libs/libAether/0.4.0/Net.xpp"];
+
+i32 main() {
+    libAether::Net::HttpClient client;
+
+    // Request builders.
+    libAether::TL::Result<libAether::TL::String, libAether::Net::Error> gr = client.build_get_request("http://example.test:8080/a/b?q=1", "X-Extra: yes\r\n");
+    switch (gr) {
+        libAether::TL::Result<libAether::TL::String, libAether::Net::Error>::Value: {
+            if !gr.val.equals_cstr("GET /a/b?q=1 HTTP/1.1\r\nHost: example.test:8080\r\nX-Extra: yes\r\nConnection: close\r\n\r\n") { gr.val.destroy(); return 1; };
+            gr.val.destroy();
+        };
+        libAether::TL::Result<libAether::TL::String, libAether::Net::Error>::Error: { return 2; };
+    };
+    libAether::TL::Result<libAether::TL::String, libAether::Net::Error> bad = client.build_get_request("https://example.test/", null);
+    switch (bad) {
+        libAether::TL::Result<libAether::TL::String, libAether::Net::Error>::Value: { bad.val.destroy(); return 3; };
+        libAether::TL::Result<libAether::TL::String, libAether::Net::Error>::Error: { switch (bad.err) { libAether::Net::Error::BadUrl: { }; default: { return 4; }; }; };
+    };
+
+    libAether::TL::String form;
+    form.append_cstr("name=cat");
+    libAether::TL::Result<libAether::TL::String, libAether::Net::Error> pr = client.build_post_request("http://localhost/post", "text/plain", form, "X-A: 1\r\n");
+    switch (pr) {
+        libAether::TL::Result<libAether::TL::String, libAether::Net::Error>::Value: {
+            if !pr.val.equals_cstr("POST /post HTTP/1.1\r\nHost: localhost\r\nX-A: 1\r\nContent-Type: text/plain\r\nContent-Length: 8\r\nConnection: close\r\n\r\nname=cat") { pr.val.destroy(); form.destroy(); return 5; };
+            pr.val.destroy();
+        };
+        libAether::TL::Result<libAether::TL::String, libAether::Net::Error>::Error: { form.destroy(); return 6; };
+    };
+    libAether::TL::String empty_headers;
+    pr = client.build_post_request("http://localhost/post", null, empty_headers, null);
+    switch (pr) {
+        libAether::TL::Result<libAether::TL::String, libAether::Net::Error>::Value: {
+            if !pr.val.equals_cstr("POST /post HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") { pr.val.destroy(); empty_headers.destroy(); form.destroy(); return 7; };
+            pr.val.destroy();
+        };
+        libAether::TL::Result<libAether::TL::String, libAether::Net::Error>::Error: { empty_headers.destroy(); form.destroy(); return 8; };
+    };
+    empty_headers.destroy();
+
+    // parse_response direct.
+    libAether::TL::String raw;
+    raw.append_cstr("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nX-One: 1\r\nContent-Length: 5\r\n\r\nhelloEXTRA");
+    libAether::Net::Response parsed;
+    libAether::TL::Result<bool, libAether::Net::Error> parse_r = client.parse_response(raw, parsed);
+    switch (parse_r) {
+        libAether::TL::Result<bool, libAether::Net::Error>::Value: {
+            if parsed.status != 200u16 { parsed.destroy(); raw.destroy(); form.destroy(); return 9; };
+            if !parsed.content_type.equals_cstr("text/html") { parsed.destroy(); raw.destroy(); form.destroy(); return 10; };
+            if !parsed.headers.get("x-one").equals("1") { parsed.destroy(); raw.destroy(); form.destroy(); return 11; };
+            if !parsed.body.equals_cstr("hello") { parsed.destroy(); raw.destroy(); form.destroy(); return 12; };
+            parsed.destroy();
+        };
+        libAether::TL::Result<bool, libAether::Net::Error>::Error: { raw.destroy(); form.destroy(); return 13; };
+    };
+    raw.destroy();
+    raw.append_cstr("NOT HTTP\r\n\r\n");
+    parse_r = client.parse_response(raw, parsed);
+    switch (parse_r) {
+        libAether::TL::Result<bool, libAether::Net::Error>::Value: { raw.destroy(); form.destroy(); return 14; };
+        libAether::TL::Result<bool, libAether::Net::Error>::Error: { switch (parse_r.err) { libAether::Net::Error::BadResponse: { }; default: { raw.destroy(); form.destroy(); return 15; }; }; };
+    };
+    raw.destroy();
+
+    // get() refuses non-loopback hosts without touching the network.
+    libAether::TL::Result<libAether::Net::Response, libAether::Net::Error> off = client.get("http://example.test/", null, 2000u32);
+    switch (off) {
+        libAether::TL::Result<libAether::Net::Response, libAether::Net::Error>::Value: { off.val.destroy(); form.destroy(); return 16; };
+        libAether::TL::Result<libAether::Net::Response, libAether::Net::Error>::Error: { switch (off.err) { libAether::Net::Error::BadUrl: { }; default: { form.destroy(); return 17; }; }; };
+    };
+
+    // Loopback GET: server queues its response, then client writes and reads.
+    libAether::Net::Listener l;
+    libAether::TL::Result<u16, libAether::Net::Error> lr = l.start(0u16);
+    u16 port = 0u16;
+    switch (lr) {
+        libAether::TL::Result<u16, libAether::Net::Error>::Value: { port = lr.val; };
+        libAether::TL::Result<u16, libAether::Net::Error>::Error: { form.destroy(); return 18; };
+    };
+    libAether::Net::Connection helper;
+    libAether::TL::Result<bool, libAether::Net::Error> cr = helper.connect_loopback(port);
+    switch (cr) {
+        libAether::TL::Result<bool, libAether::Net::Error>::Value: { };
+        libAether::TL::Result<bool, libAether::Net::Error>::Error: { form.destroy(); l.close(); return 19; };
+    };
+    libAether::TL::Result<libAether::Net::Connection, libAether::Net::Error> ar = l.accept_one(2000u32);
+    libAether::Net::Connection accepted;
+    switch (ar) {
+        libAether::TL::Result<libAether::Net::Connection, libAether::Net::Error>::Value: { accepted = ar.val; };
+        libAether::TL::Result<libAether::Net::Connection, libAether::Net::Error>::Error: { helper.close(); l.close(); form.destroy(); return 20; };
+    };
+    libAether::TL::String resp_raw;
+    resp_raw.append_cstr("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 21\r\nConnection: close\r\n\r\n<h1>Hi &amp; bye</h1>");
+    libAether::TL::Result<usize, libAether::Net::Error> wr = accepted.write_all(resp_raw, 2000u32);
+    resp_raw.destroy();
+    switch (wr) {
+        libAether::TL::Result<usize, libAether::Net::Error>::Value: { };
+        libAether::TL::Result<usize, libAether::Net::Error>::Error: { accepted.close(); helper.close(); l.close(); form.destroy(); return 21; };
+    };
+    libAether::TL::Result<libAether::Net::Response, libAether::Net::Error> got = client.get_on(helper, "http://127.0.0.1/hello?x=1", "X-Test: one\r\n", 2000u32);
+    switch (got) {
+        libAether::TL::Result<libAether::Net::Response, libAether::Net::Error>::Value: {
+            if got.val.status != 200u16 { got.val.destroy(); accepted.close(); helper.close(); l.close(); form.destroy(); return 22; };
+            if !got.val.body.equals_cstr("<h1>Hi &amp; bye</h1>") { got.val.destroy(); accepted.close(); helper.close(); l.close(); form.destroy(); return 23; };
+            if !got.val.headers.get("content-type").equals("text/html") || !got.val.content_type.equals_cstr("text/html") { got.val.destroy(); accepted.close(); helper.close(); l.close(); form.destroy(); return 24; };
+            got.val.destroy();
+        };
+        libAether::TL::Result<libAether::Net::Response, libAether::Net::Error>::Error: { accepted.close(); helper.close(); l.close(); form.destroy(); return 25; };
+    };
+    libAether::TL::Result<libAether::TL::String, libAether::Net::Error> req_read = accepted.read_up_to(4096usize, 2000u32);
+    switch (req_read) {
+        libAether::TL::Result<libAether::TL::String, libAether::Net::Error>::Value: {
+            if req_read.val.find_cstr("GET /hello?x=1 HTTP/1.1\r\n") != 0 { req_read.val.destroy(); accepted.close(); helper.close(); l.close(); form.destroy(); return 26; };
+            if req_read.val.find_cstr("Host: 127.0.0.1\r\n") < 0 || req_read.val.find_cstr("X-Test: one\r\n") < 0 { req_read.val.destroy(); accepted.close(); helper.close(); l.close(); form.destroy(); return 27; };
+            req_read.val.destroy();
+        };
+        libAether::TL::Result<libAether::TL::String, libAether::Net::Error>::Error: { accepted.close(); helper.close(); l.close(); form.destroy(); return 28; };
+    };
+    accepted.close();
+    helper.close();
+    l.close();
+
+    // Loopback POST with body.
+    lr = l.start(0u16);
+    switch (lr) {
+        libAether::TL::Result<u16, libAether::Net::Error>::Value: { port = lr.val; };
+        libAether::TL::Result<u16, libAether::Net::Error>::Error: { form.destroy(); return 29; };
+    };
+    cr = helper.connect_loopback(port);
+    switch (cr) {
+        libAether::TL::Result<bool, libAether::Net::Error>::Value: { };
+        libAether::TL::Result<bool, libAether::Net::Error>::Error: { form.destroy(); l.close(); return 30; };
+    };
+    ar = l.accept_one(2000u32);
+    switch (ar) {
+        libAether::TL::Result<libAether::Net::Connection, libAether::Net::Error>::Value: { accepted = ar.val; };
+        libAether::TL::Result<libAether::Net::Connection, libAether::Net::Error>::Error: { helper.close(); l.close(); form.destroy(); return 31; };
+    };
+    resp_raw.append_cstr("HTTP/1.1 201 Created\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok");
+    wr = accepted.write_all(resp_raw, 2000u32);
+    resp_raw.destroy();
+    switch (wr) {
+        libAether::TL::Result<usize, libAether::Net::Error>::Value: { };
+        libAether::TL::Result<usize, libAether::Net::Error>::Error: { accepted.close(); helper.close(); l.close(); form.destroy(); return 32; };
+    };
+    got = client.post_on(helper, "http://127.0.0.1/submit", "application/x-www-form-urlencoded", form, "X-P: 2\r\n", 2000u32);
+    switch (got) {
+        libAether::TL::Result<libAether::Net::Response, libAether::Net::Error>::Value: {
+            if got.val.status != 201u16 || !got.val.body.equals_cstr("ok") { got.val.destroy(); accepted.close(); helper.close(); l.close(); form.destroy(); return 33; };
+            got.val.destroy();
+        };
+        libAether::TL::Result<libAether::Net::Response, libAether::Net::Error>::Error: { accepted.close(); helper.close(); l.close(); form.destroy(); return 34; };
+    };
+    req_read = accepted.read_up_to(4096usize, 2000u32);
+    switch (req_read) {
+        libAether::TL::Result<libAether::TL::String, libAether::Net::Error>::Value: {
+            if req_read.val.find_cstr("POST /submit HTTP/1.1\r\n") != 0 { req_read.val.destroy(); accepted.close(); helper.close(); l.close(); form.destroy(); return 35; };
+            if req_read.val.find_cstr("Content-Type: application/x-www-form-urlencoded\r\n") < 0 { req_read.val.destroy(); accepted.close(); helper.close(); l.close(); form.destroy(); return 36; };
+            if req_read.val.find_cstr("Content-Length: 8\r\n") < 0 || req_read.val.find_cstr("\r\n\r\nname=cat") < 0 { req_read.val.destroy(); accepted.close(); helper.close(); l.close(); form.destroy(); return 37; };
+            req_read.val.destroy();
+        };
+        libAether::TL::Result<libAether::TL::String, libAether::Net::Error>::Error: { accepted.close(); helper.close(); l.close(); form.destroy(); return 38; };
+    };
+    accepted.close();
+    helper.close();
+    l.close();
+
+    // A silent server hits the client timeout instead of hanging.
+    lr = l.start(0u16);
+    switch (lr) {
+        libAether::TL::Result<u16, libAether::Net::Error>::Value: { port = lr.val; };
+        libAether::TL::Result<u16, libAether::Net::Error>::Error: { form.destroy(); return 39; };
+    };
+    cr = helper.connect_loopback(port);
+    switch (cr) {
+        libAether::TL::Result<bool, libAether::Net::Error>::Value: { };
+        libAether::TL::Result<bool, libAether::Net::Error>::Error: { form.destroy(); l.close(); return 40; };
+    };
+    ar = l.accept_one(2000u32);
+    switch (ar) {
+        libAether::TL::Result<libAether::Net::Connection, libAether::Net::Error>::Value: { accepted = ar.val; };
+        libAether::TL::Result<libAether::Net::Connection, libAether::Net::Error>::Error: { helper.close(); l.close(); form.destroy(); return 41; };
+    };
+    off = client.get_on(helper, "http://127.0.0.1/slow", null, 100u32);
+    switch (off) {
+        libAether::TL::Result<libAether::Net::Response, libAether::Net::Error>::Value: { off.val.destroy(); accepted.close(); helper.close(); l.close(); form.destroy(); return 42; };
+        libAether::TL::Result<libAether::Net::Response, libAether::Net::Error>::Error: {
+            switch (off.err) {
+                libAether::Net::Error::TimedOut: { };
+                default: { accepted.close(); helper.close(); l.close(); form.destroy(); return 43; };
+            };
+        };
+    };
+    accepted.close();
+    helper.close();
+    l.close();
+    form.destroy();
+    return 0;
+};

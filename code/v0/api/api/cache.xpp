@@ -13,7 +13,7 @@ bool is_sep(c8 c) {
 c8* cstr_dup(libAether::TL::String::View v, libAether::v0::alloc::Arena& a) {
     u8* raw = libAether::v0::alloc::arena_alloc_bytes(a, v.length + 1, 1);
     if raw == null { return ""; };
-    for (usize i = 0; i < v.length; i = i + 1) { raw[i] = u8(v.data[i]); };
+    for (usize i = 0; i < v.length; i = i + 1) { raw[i] = u8(v.data[i])!; };
     raw[v.length] = 0;
     return (c8*)raw;
 };
@@ -91,7 +91,7 @@ bool path_under_root(libAether::TL::String::View root, c8* path) {
         if f.data[i] != root.data[i] { return false; };
     };
     if f.length == root.length { return true; };
-    u8 c = u8(f.data[root.length]);
+    u8 c = u8(f.data[root.length])!;
     return c == 47 || c == 92;
 };
 
@@ -117,15 +117,21 @@ extern("C") {
     i32 catpp_view_offset(c8* p, u64 len, c8* base, u64 base_len, u64* out_off);
     u64 catpp_f64_bits(f64 v);
     f64 catpp_f64_from_bits(u64 u);
+    c8* catpp_getenv(c8* name);
+    c8* catpp_list_dirs(c8* dir);
+    c8* catpp_list_next(c8* list, i32* pos);
+    i32 catpp_file_exists(c8* path);
+    c8* catpp_self_dir();
+    c8* catpp_proj_root();
 };
 
 // Cache format changes bump CACHE_FORMAT_VERSION; semantic changes in the
 // parsed data or hash boundary bump CACHE_COMPILER_VERSION. Old entries and
 // manifests are rejected cleanly and rebuilt.
-u32 CACHE_FORMAT_VERSION = 4u32;
+u32 CACHE_FORMAT_VERSION = 6u32;
 u32 CACHE_COMPILER_VERSION = 1u32;
 u32 CACHE_TOKEN_KINDS = 55u32;
-u32 CACHE_NODE_KINDS = 61u32;
+u32 CACHE_NODE_KINDS = 63u32;
 c8* CACHE_MANIFEST_NAME = "manifest.bin";
 
 // Module dirty reasons. The dirty set is metadata today: only lex and parse
@@ -285,6 +291,11 @@ ast::NodeKind cache_node_kind_from_u32(u32 v) {
     if v == 58u32 { return ast::NodeKind::Capture; };
     if v == 59u32 { return ast::NodeKind::TraitApply; };
     if v == 60u32 { return ast::NodeKind::Contract; };
+    if v == 61u32 { return ast::NodeKind::Suspend; };
+    if v == 62u32 { return ast::NodeKind::Export; };
+    if v == 63u32 { return ast::NodeKind::Discard; };
+    if v == 64u32 { return ast::NodeKind::Defer; };
+    if v == 65u32 { return ast::NodeKind::DeferGroup; };
     return ast::NodeKind::Contract;
 };
 
@@ -400,10 +411,10 @@ pub class Cache {
     text::TextBuf b;
     b.init();
     b.reserve(a, 256 + libAether::v0::str::cstr_len(path) + src.length + tl.len * 64 + au.len * 128);
-    cache_w_u8(a, b, u8('C'));
-    cache_w_u8(a, b, u8('P'));
-    cache_w_u8(a, b, u8('C'));
-    cache_w_u8(a, b, u8('5'));
+    cache_w_u8(a, b, u8('C')!);
+    cache_w_u8(a, b, u8('P')!);
+    cache_w_u8(a, b, u8('C')!);
+    cache_w_u8(a, b, u8('5')!);
     cache_w_u32(a, b, CACHE_FORMAT_VERSION);
     cache_w_u32(a, b, CACHE_COMPILER_VERSION);
     cache_w_u32(a, b, old_fid);
@@ -599,19 +610,10 @@ pub class Cache {
         b.data[p2 + 7] = c8((phi / 16777216u64) % 256u64);
         if ast::folded_is_int(n->folded) {
             b.data[p2 + 8] = c8(1);
-            b.len = p2 + 9;
-            cache_w_u64(a, b, u64(ast::folded_get_int(n->folded)));
         } else if ast::folded_is_float(n->folded) {
             b.data[p2 + 8] = c8(2);
-            b.len = p2 + 9;
-            cache_w_u64(a, b, catpp_f64_bits(ast::folded_get_float(n->folded)));
         } else if ast::folded_is_str(n->folded) {
             b.data[p2 + 8] = c8(3);
-            b.len = p2 + 9;
-            if !cache_w_sv(a, b, src, ast::folded_get_str(n->folded)) { return false; };
-            if b.data == null || b.len + 6 > b.cap { b.reserve(a, b.len + 69); };
-            if b.data == null { return false; };
-            p2 = b.len;
         } else {
             b.data[p2 + 8] = c8(0);
         };
@@ -622,6 +624,13 @@ pub class Cache {
         b.data[p2 + 12] = c8((fm / 16777216u32) % 256u32);
         b.data[p2 + 13] = c8(n->flags.layer);
         b.len = p2 + 14;
+        if ast::folded_is_int(n->folded) {
+            cache_w_u64(a, b, u64(ast::folded_get_int(n->folded)));
+        } else if ast::folded_is_float(n->folded) {
+            cache_w_u64(a, b, catpp_f64_bits(ast::folded_get_float(n->folded)));
+        } else if ast::folded_is_str(n->folded) {
+            if !cache_w_sv(a, b, src, ast::folded_get_str(n->folded)) { return false; };
+        };
         ni = ni + 1;
     };
     if b.data == null { return false; };
@@ -649,7 +658,7 @@ pub class Cache {
     u8* buf = (u8*)rawbuf;
     usize total = usize(flen);
     usize rlen = total - 8;
-    if buf[0] != u8('C') || buf[1] != u8('P') || buf[2] != u8('C') || buf[3] != u8('5') { return false; };
+    if buf[0] != u8('C')! || buf[1] != u8('P')! || buf[2] != u8('C')! || buf[3] != u8('5')! { return false; };
     if u32(buf[4]) + u32(buf[5]) * 256u32 + u32(buf[6]) * 65536u32 + u32(buf[7]) * 16777216u32 != CACHE_FORMAT_VERSION { return false; };
     if u32(buf[8]) + u32(buf[9]) * 256u32 + u32(buf[10]) * 65536u32 + u32(buf[11]) * 16777216u32 != CACHE_COMPILER_VERSION { return false; };
     u32 old_fid = u32(buf[12]) + u32(buf[13]) * 256u32 + u32(buf[14]) * 65536u32 + u32(buf[15]) * 16777216u32;
@@ -889,7 +898,7 @@ pub class Cache {
         u32 fm = u32(r.data[p2 + 9]) + u32(r.data[p2 + 10]) * 256u32 + u32(r.data[p2 + 11]) * 65536u32 + u32(r.data[p2 + 12]) * 16777216u32;
         u8 layer = r.data[p2 + 13];
         r.pos = p2 + 14;
-        if ftag > 3u8 || fm >= 2097152u32 { return false; };
+        if ftag > 3u8 || fm >= 134217728u32 { return false; };
         if ftag == 0u8 { n.folded = ast::folded_none(); }
         else if ftag == 1u8 { if r.len - r.pos < 8 { return false; }; n.folded = ast::FoldedValue::Int { .i = i64(r.read_u64()) }; }
         else if ftag == 2u8 { if r.len - r.pos < 8 { return false; }; n.folded = ast::FoldedValue::Float { .f = catpp_f64_from_bits(r.read_u64()) }; }
@@ -911,6 +920,7 @@ pub class Cache {
     p.sm.add_file(a, cstr_dup(libAether::v0::str::from_cstr(path), a), src);
     if p.sm.len != before + 1 { return false; };
     out = Unit { .unit = au, .tokens = tl, .fid = nfid, .path = cstr_dup(libAether::v0::str::from_cstr(path), a), .diags = p.diags, .parent_unit = parent,
+                 .include_paths = null, .include_len = 0,
                  .cache_hit = true, .dirty = false, .dirty_reason = DIRTY_NONE,
                  .cache_hash = cstr_dup(libAether::v0::str::from_cstr(hash), a), .cache_iface = null,
                  .cache_size = size, .cache_mtime = mtime };
@@ -944,7 +954,7 @@ pub class Cache {
     u8* buf = (u8*)rawbuf;
     usize total = usize(flen);
     usize rlen = total - 8;
-    if buf[0] != u8('C') || buf[1] != u8('P') || buf[2] != u8('M') || buf[3] != u8('1') { return false; };
+    if buf[0] != u8('C')! || buf[1] != u8('P')! || buf[2] != u8('M')! || buf[3] != u8('1')! { return false; };
     if u32(buf[4]) + u32(buf[5]) * 256u32 + u32(buf[6]) * 65536u32 + u32(buf[7]) * 16777216u32 != CACHE_FORMAT_VERSION { return false; };
     if u32(buf[8]) + u32(buf[9]) * 256u32 + u32(buf[10]) * 65536u32 + u32(buf[11]) * 16777216u32 != CACHE_COMPILER_VERSION { return false; };
     u64 stored_sum = u64(buf[rlen]) + u64(buf[rlen + 1]) * 256u64 + u64(buf[rlen + 2]) * 65536u64 + u64(buf[rlen + 3]) * 16777216u64
@@ -1010,10 +1020,10 @@ pub class Cache {
     if dir == null || dir[0] == 0 { return false; };
     text::TextBuf b;
     b.init();
-    cache_w_u8(a, b, u8('C'));
-    cache_w_u8(a, b, u8('P'));
-    cache_w_u8(a, b, u8('M'));
-    cache_w_u8(a, b, u8('1'));
+    cache_w_u8(a, b, u8('C')!);
+    cache_w_u8(a, b, u8('P')!);
+    cache_w_u8(a, b, u8('M')!);
+    cache_w_u8(a, b, u8('1')!);
     cache_w_u32(a, b, CACHE_FORMAT_VERSION);
     cache_w_u32(a, b, CACHE_COMPILER_VERSION);
     cache_w_u64(a, b, u64(m.len));
@@ -1117,27 +1127,25 @@ source::Span cache_span_remap(source::Span sp, u32 old_fid, u32 nfid) {
 };
 
 u64 cache_hash_step(u64 h, u8 c) {
-    h = h ^ u64(c);
-    h = h * 1099511628211u64;
-    return h;
+    return text::fnv_step(h, u64(c));
 };
 
 // Cache file name key: path + SHA-256 content hash + format and compiler
 // versions. Size and mtime are metadata; the content hash decides validity.
 u64 cache_key_hash(c8* path, c8* hash) {
-    u64 h = 1469598103934665603u64;
+    u64 h = text::FNV_OFFSET;
     usize i = 0;
-    while path[i] != 0 { h = cache_hash_step(h, u8(path[i])); i = i + 1; };
+    while path[i] != 0 { h = cache_hash_step(h, u8(path[i])!); i = i + 1; };
     h = cache_hash_step(h, 0u8);
     i = 0;
-    while hash[i] != 0 { h = cache_hash_step(h, u8(hash[i])); i = i + 1; };
+    while hash[i] != 0 { h = cache_hash_step(h, u8(hash[i])!); i = i + 1; };
     h = cache_hash_step(h, 0u8);
     i = 0;
     u64 ver = u64(CACHE_FORMAT_VERSION);
-    while i < 4 { h = cache_hash_step(h, u8(ver % 256u64)); ver = ver / 256u64; i = i + 1; };
+    while i < 4 { h = cache_hash_step(h, u8(ver % 256u64)!); ver = ver / 256u64; i = i + 1; };
     i = 0;
     u64 cver = u64(CACHE_COMPILER_VERSION);
-    while i < 4 { h = cache_hash_step(h, u8(cver % 256u64)); cver = cver / 256u64; i = i + 1; };
+    while i < 4 { h = cache_hash_step(h, u8(cver % 256u64)!); cver = cver / 256u64; i = i + 1; };
     return h;
 };
 
@@ -1152,13 +1160,13 @@ c8* cache_entry_name(libAether::v0::alloc::Arena& a, c8* path, c8* hash) {
     if raw == null { return null; };
     usize i = 0;
     u64 hv = h;
-    while i < 16 { u32 nib = u32(hv % 16u64); hv = hv / 16u64; raw[15 - i] = u8(cache_hex_digit(nib)); i = i + 1; };
-    raw[16] = u8('.');
-    raw[17] = u8('c');
-    raw[18] = u8('a');
-    raw[19] = u8('c');
-    raw[20] = u8('h');
-    raw[21] = u8('e');
+    while i < 16 { u32 nib = u32(hv % 16u64); hv = hv / 16u64; raw[15 - i] = u8(cache_hex_digit(nib))!; i = i + 1; };
+    raw[16] = u8('.')!;
+    raw[17] = u8('c')!;
+    raw[18] = u8('a')!;
+    raw[19] = u8('c')!;
+    raw[20] = u8('h')!;
+    raw[21] = u8('e')!;
     raw[22] = 0u8;
     raw[23] = 0u8;
     return (c8*)raw;
@@ -1171,15 +1179,15 @@ c8* cache_marker_name(libAether::v0::alloc::Arena& a, c8* key) {
     u64 h = catpp_fnv64((u8*)kv.data, u64(kv.length));
     u8* raw = libAether::v0::alloc::arena_alloc_bytes(a, 24, 1);
     if raw == null { return null; };
-    raw[0] = u8('.');
-    raw[1] = u8('s');
-    raw[2] = u8('e');
-    raw[3] = u8('e');
-    raw[4] = u8('n');
-    raw[5] = u8('-');
+    raw[0] = u8('.')!;
+    raw[1] = u8('s')!;
+    raw[2] = u8('e')!;
+    raw[3] = u8('e')!;
+    raw[4] = u8('n')!;
+    raw[5] = u8('-')!;
     usize i = 0;
     u64 hv = h;
-    while i < 16 { u32 nib = u32(hv % 16u64); hv = hv / 16u64; raw[6 + 15 - i] = u8(cache_hex_digit(nib)); i = i + 1; };
+    while i < 16 { u32 nib = u32(hv % 16u64); hv = hv / 16u64; raw[6 + 15 - i] = u8(cache_hex_digit(nib))!; i = i + 1; };
     raw[22] = 0u8;
     raw[23] = 0u8;
     return (c8*)raw;
@@ -1288,6 +1296,11 @@ u32 cache_flags_mask(ast::NodeFlags f) {
     if f.is_paren { m = m + bit; }; bit = bit * 2u32;
     if f.is_override { m = m + bit; }; bit = bit * 2u32;
     if f.is_default_variant { m = m + bit; }; bit = bit * 2u32;
+    if f.is_block_used { m = m + bit; }; bit = bit * 2u32;
+    if f.foreach_break_adjusted { m = m + bit; }; bit = bit * 2u32;
+    if f.safe_decl { m = m + bit; }; bit = bit * 2u32;
+    if f.is_packed { m = m + bit; }; bit = bit * 2u32;
+    if f.is_hint { m = m + bit; }; bit = bit * 2u32;
     return m;
 };
 
@@ -1314,7 +1327,12 @@ ast::NodeFlags cache_flags_from_mask(u32 m) {
     f.is_tag = m % 2u32 == 1u32; m = m / 2u32;
     f.is_paren = m % 2u32 == 1u32; m = m / 2u32;
     f.is_override = m % 2u32 == 1u32; m = m / 2u32;
-    f.is_default_variant = m % 2u32 == 1u32;
+    f.is_default_variant = m % 2u32 == 1u32; m = m / 2u32;
+    f.is_block_used = m % 2u32 == 1u32; m = m / 2u32;
+    f.foreach_break_adjusted = m % 2u32 == 1u32; m = m / 2u32;
+    f.safe_decl = m % 2u32 == 1u32; m = m / 2u32;
+    f.is_packed = m % 2u32 == 1u32; m = m / 2u32;
+    f.is_hint = m % 2u32 == 1u32;
     return f;
 };
 
@@ -1436,61 +1454,27 @@ void cache_interface_hash(Unit& u, libAether::v0::alloc::Arena& a, c8* out65) {
     out65[64] = 0;
 };
 
-// Direct @static_include edges, resolved to normalised paths and tagged with
-// the included unit's current content hash.
+// Direct include edges resolved by load_includes. Each edge is a normalised
+// path tagged with the included unit's current content hash. Library route
+// results are already expanded to their concrete files here.
 CacheDep* cache_collect_unit_deps(Program& p, Unit& u, libAether::v0::alloc::Arena& a, usize& out_len) {
     out_len = 0;
-    ast::AstNode* root = u.unit.get(1);
-    if root == null { return null; };
-    usize count = 0;
-    u32 ch = root->first_child;
-    while ch != 0 {
-        ast::AstNode* attr = u.unit.get(ch);
-        if attr == null { break; };
-        u32 next = attr->next_sibling;
-        if attr->kind == ast::NodeKind::Attribute && text::sv_eq_cstr(attr->text, "static_include") {
-            u32 sc = attr->first_child;
-            while sc != 0 {
-                ast::AstNode* s = u.unit.get(sc);
-                if s == null { break; };
-                if s->kind == ast::NodeKind::StringLit && s->text2.length > 0 { count = count + 1; };
-                sc = s->next_sibling;
-            };
-        };
-        ch = next;
-    };
-    if count == 0 { return null; };
-    CacheDep* deps = libAether::v0::alloc::arena_alloc_type<CacheDep>(a, count);
+    if u.include_paths == null || u.include_len == 0 { return null; };
+    CacheDep* deps = libAether::v0::alloc::arena_alloc_type<CacheDep>(a, u.include_len);
     if deps == null { return null; };
-    libAether::TL::String::View dir = dir_of(u.path);
     usize di = 0;
-    ch = root->first_child;
-    while ch != 0 {
-        ast::AstNode* attr = u.unit.get(ch);
-        if attr == null { break; };
-        u32 next = attr->next_sibling;
-        if attr->kind == ast::NodeKind::Attribute && text::sv_eq_cstr(attr->text, "static_include") {
-            u32 sc = attr->first_child;
-            while sc != 0 {
-                ast::AstNode* s = u.unit.get(sc);
-                if s == null { break; };
-                if s->kind == ast::NodeKind::StringLit && s->text2.length > 0 && di < count {
-                    c8* joined = join_normalise(dir, s->text2, a);
-                    c8* dh = "";
-                    for (usize k = 0; k < p.units.len; k = k + 1) {
-                        if cache_cstr_eq(p.units.data[k].path, joined) && p.units.data[k].cache_hash != null {
-                            dh = p.units.data[k].cache_hash;
-                            break;
-                        };
-                    };
-                    deps[di].path = joined;
-                    deps[di].hash = dh;
-                    di = di + 1;
-                };
-                sc = s->next_sibling;
+    while di < u.include_len {
+        c8* joined = u.include_paths[di];
+        c8* dh = "";
+        for (usize k = 0; k < p.units.len; k = k + 1) {
+            if cache_cstr_eq(p.units.data[k].path, joined) && p.units.data[k].cache_hash != null {
+                dh = p.units.data[k].cache_hash;
+                break;
             };
         };
-        ch = next;
+        deps[di].path = joined;
+        deps[di].hash = dh;
+        di = di + 1;
     };
     out_len = di;
     return deps;

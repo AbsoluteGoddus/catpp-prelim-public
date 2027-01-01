@@ -13,7 +13,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 BIN = ROOT / "build" / "xpp-analysis.exe"
-SHOWCASE = Path("E:/Dev/Catpp-try/showcase/xpp-showcase.xpp")
+SHOWCASE = Path("lsp/tests/showcase/xpp-showcase.xpp")
 GEN_LINES = 5000
 
 
@@ -161,7 +161,7 @@ def main():
         cache_show = td / "cache-showcase.json"
         cache_gen = td / "cache-gen.json"
         rows = []
-        rows += bench_target("showcase", Path("E:/Dev/Catpp-try/showcase"), SHOWCASE,
+        rows += bench_target("showcase", Path("lsp/tests/showcase"), SHOWCASE,
                              cache_show, "markup::GlyphSpan", "markup::double_kib", "GlyphSpan", "glyph")
         rows += bench_target("generated5000", gen_dir, gen_file, cache_gen,
                              "gen::fn_10", "gen::fn_10", "Rec0", "fn_10")

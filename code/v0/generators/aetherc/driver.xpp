@@ -168,6 +168,9 @@ libAether::TL::String::View generate_impl(ast::AstUnit& unit, process::Program* 
     g.tupts = null;
     g.tupt_len = 0;
     g.tupt_cap = 0;
+    g.cabis = null;
+    g.cabi_len = 0;
+    g.cabi_cap = 0;
     g.thread_sigs = null;
     g.thread_sig_len = 0;
     g.thread_sig_cap = 0;
@@ -194,6 +197,7 @@ libAether::TL::String::View generate_impl(ast::AstUnit& unit, process::Program* 
     g.contract_fn_node = 0;
     g.contract_res_active = false;
     g.safe_used = false;
+    g.utf8_used = false;
     g.safe_real = false;
     g.has_hard_ctx = false;
     for (usize hi = 0; hi < unit.len; hi = hi + 1) {
@@ -201,6 +205,7 @@ libAether::TL::String::View generate_impl(ast::AstUnit& unit, process::Program* 
         if hn->kind == ast::NodeKind::Contract || (hn->kind == ast::NodeKind::Block && hn->flags.is_safe) { g.has_hard_ctx = true; break; };
     };
     g.release = prog != null && prog->release;
+    g.checked_index = prog != null && prog->checked_index;
     g.prim_checked = false;
     g.dtor_cache = null;
     g.dtor_cache_len = 0;
@@ -216,7 +221,6 @@ libAether::TL::String::View generate_impl(ast::AstUnit& unit, process::Program* 
     g.resolve_cache_cap = 0;
     g.discard_out = false;
     g.var_helpers = false;
-    g.format_header_emitted = false;
     g.qual_cache = null;
     g.qual_cache_cap = 0;
     g.fold_returned = false;
@@ -228,6 +232,7 @@ libAether::TL::String::View generate_impl(ast::AstUnit& unit, process::Program* 
     g.axiom_targets = null;
     g.axiom_len = 0;
     g.axiom_cap = 0;
+    g.axiom_err_node = 0;
     g.idx_init();
 
     ast::AstNode* root = unit.get(1);
@@ -264,7 +269,6 @@ libAether::TL::String::View generate_impl(ast::AstUnit& unit, process::Program* 
     g.disc_rec = false;
     scratch = g.out;
     text::TextBuf disc_head = g.head;
-    bool disc_fmt = g.format_header_emitted;
     bool uses_var_helpers = g.var_helpers;
     bool disc_had_diags = g.diags->len != dl_before;
     g.discard_out = false;
@@ -295,20 +299,22 @@ libAether::TL::String::View generate_impl(ast::AstUnit& unit, process::Program* 
     };
     // Reset the prelude typedefs so the real pass emits them in order.
     bool safe_need = g.safe_used;
+    bool utf8_need = g.utf8_used;
     bool prim_need = g.prim_checked;
     bool simple_split = split && srout != null && !disc_had_diags && !safe_need && !prim_need && g.lambda_len == 0 && g.axiom_len == 0 && !g.uses_threads && !uses_var_helpers;
     bool reuse_ok = simple_split && !opt_size;
     if opt_size { g.reach_build(scratch.data, usize(scratch.len)); };
     g.safe_used = false;
+    g.utf8_used = utf8_need;
     g.safe_real = safe_need;
     g.head.init();
-    g.format_header_emitted = false;
     if safe_need || prim_need { g.emit_safe_helpers(); };
     if !reuse_ok {
         g.fnptr_len = 0;
         g.mptr_len = 0;
         g.arrt_len = 0;
         g.tupt_len = 0;
+        g.cabi_len = 0;
     };
     g.ctype_cache = null;
     g.ctype_cache_cap = 0;
@@ -324,10 +330,8 @@ libAether::TL::String::View generate_impl(ast::AstUnit& unit, process::Program* 
     inc = g.out;
     g.out = g.head;
     g.emit_type_typedefs();
-    g.emit_lambda_structs();
     if reuse_ok {
         g.out.view_add(arena, disc_head.view());
-        g.format_header_emitted = disc_fmt;
     };
     g.head = g.out;
     bool can_split = simple_split;
@@ -343,6 +347,7 @@ libAether::TL::String::View generate_impl(ast::AstUnit& unit, process::Program* 
         g.oc("
 ");
         g.emit_type_defs();
+        g.emit_lambda_structs();
         g.oc("
 ");
         g.split = true;
@@ -420,6 +425,12 @@ libAether::TL::String::View generate_impl(ast::AstUnit& unit, process::Program* 
                 g.emit_size_support_includes();
                 inc = g.out;
             };
+            if !safe_need && g.safe_used {
+                g.emit_safe_helpers();
+            };
+            if g.utf8_used {
+                g.emit_utf8_helpers();
+            };
             // Compose the final header with the final typedef prelude.
             text::TextBuf header = new_tb();
             header.reserve(arena, usize(inc.len) + usize(g.head.len) + usize(header_tail.len) + 16);
@@ -450,6 +461,12 @@ libAether::TL::String::View generate_impl(ast::AstUnit& unit, process::Program* 
     g.thread_real = true;
     g.emit_core();
     body = g.out;
+    if !safe_need && !prim_need && g.safe_used {
+        g.emit_safe_helpers();
+    };
+    if g.utf8_used {
+        g.emit_utf8_helpers();
+    };
     if g.opt_size {
         g.reset_support_flags();
         g.scan_support_use(body.view());
@@ -544,7 +561,7 @@ pub libAether::TL::String::View generate(ast::AstUnit& unit, source::SourceManag
     prog.reset();
     if arr != null {
         arr[0] = unit;
-        prog = process::analyze(arr, 1, sm, arena, diags, false);
+        prog = process::analyze(arr, 1, sm, arena, diags, false, false);
     };
     return generate_units(prog, &unit, 1, sm, arena, diags);
 };

@@ -3,7 +3,7 @@
 Builds and runs the calculator with AetherC on a bad expression.
 The calculator reads one expression from standard input and reports invalid input.
 
-Command: `-g AetherC --run`.
+Command: `run --backend c`.
 
 Input: `1/0`.
 

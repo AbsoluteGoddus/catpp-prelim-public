@@ -1,0 +1,522 @@
+// libAether::HTML document tree and crude parser/renderer.
+// Included by HTML.xpp. Builder remains the escaping/tag writer.
+pub module libAether {
+    @static_root: true;
+
+    pub module HTML {
+        // One attribute on an element node. Names and values are decoded text.
+        pub struct Attr {
+            private:
+            libAether::TL::String name;
+            libAether::TL::String value;
+
+            public:
+            void destroy() {
+                using this;
+                this.name.destroy();
+                this.value.destroy();
+            };
+        };
+
+        // One parsed HTML node. Text nodes have is_text() true and a text value.
+        // Element nodes have a tag name and attributes; use Document to walk
+        // parent/child links and render.
+        pub struct Node {
+            private:
+            bool text_node;
+            bool self_closed;
+            i32 parent_index;
+            i32 first_child;
+            i32 last_child;
+            i32 next_sibling;
+            libAether::TL::String tag_;
+            libAether::TL::String text_;
+            Attr* attrs;
+            usize attr_len;
+            usize attr_cap;
+
+            void destroy() {
+                using this;
+                this.tag_.destroy();
+                this.text_.destroy();
+                usize i = 0;
+                while i < this.attr_len {
+                    Attr* a = &this.attrs[i];
+                    a->name.destroy();
+                    a->value.destroy();
+                    i = i + 1;
+                };
+                this.attrs = null;
+                this.attr_len = 0;
+                this.attr_cap = 0;
+            };
+
+            public:
+            bool is_text() {
+                using this;
+                return this.text_node;
+            };
+
+            bool is_element() {
+                using this;
+                return !this.text_node;
+            };
+
+            libAether::TL::String::View tag() {
+                using this;
+                return this.tag_.view();
+            };
+
+            libAether::TL::String::View text() {
+                using this;
+                return this.text_.view();
+            };
+
+            usize attr_count() {
+                using this;
+                return this.attr_len;
+            };
+
+            libAether::TL::String::View attr_name(usize index) {
+                using this;
+                if index >= this.attr_len { return libAether::TL::String::View { .data = "", .length = 0 }; };
+                Attr* a = &this.attrs[index];
+                return a->name.view();
+            };
+
+            libAether::TL::String::View attr_value(usize index) {
+                using this;
+                if index >= this.attr_len { return libAether::TL::String::View { .data = "", .length = 0 }; };
+                Attr* a = &this.attrs[index];
+                return a->value.view();
+            };
+
+            // First value for an attribute name, or an empty view.
+            libAether::TL::String::View attr(c8* name) {
+                using this;
+                if name == null { return libAether::TL::String::View { .data = "", .length = 0 }; };
+                usize i = 0;
+                while i < this.attr_len {
+                    Attr* a = &this.attrs[i];
+                    if a->name.equals_cstr(name) { return a->value.view(); };
+                    i = i + 1;
+                };
+                return libAether::TL::String::View { .data = "", .length = 0 };
+            };
+        };
+
+        // Crude HTML document tree: parses tags, attributes, text and the five
+        // standard entities, ignores comments/doctype, and renders back with
+        // default escaping. The root node is a synthetic empty element at
+        // index 0; top-level nodes are its children.
+        pub struct Document {
+            private:
+            libAether::v0::alloc::Arena arena;
+            Node* nodes;
+            usize len_;
+            usize cap_;
+
+            bool match_lit(c8* data, usize pos, usize stop, c8* lit) {
+                using this;
+                usize k = 0;
+                while lit[k] != 0 {
+                    if pos + k >= stop { return false; };
+                    if data[pos + k] != lit[k] { return false; };
+                    k = k + 1;
+                };
+                return true;
+            };
+
+            bool append_decoded(libAether::TL::String& out, c8* data, usize start, usize stop) {
+                using this;
+                usize i = start;
+                while i < stop {
+                    c8 ch = data[i];
+                    if ch == '&' {
+                        if this.match_lit(data, i, stop, "&amp;") { if !out.append_cstr("&") { return false; }; i = i + 5; }
+                        else if this.match_lit(data, i, stop, "&lt;") { if !out.append_cstr("<") { return false; }; i = i + 4; }
+                        else if this.match_lit(data, i, stop, "&gt;") { if !out.append_cstr(">") { return false; }; i = i + 4; }
+                        else if this.match_lit(data, i, stop, "&quot;") { if !out.append_cstr("\"") { return false; }; i = i + 6; }
+                        else if this.match_lit(data, i, stop, "&#39;") { if !out.append_cstr("'") { return false; }; i = i + 5; }
+                        else if this.match_lit(data, i, stop, "&apos;") { if !out.append_cstr("'") { return false; }; i = i + 6; }
+                        else { if !out.append_byte(u8('&')!) { return false; }; i = i + 1; };
+                    } else {
+                        if !out.append_byte(u8(ch)!) { return false; };
+                        i = i + 1;
+                    };
+                };
+                return true;
+            };
+
+            bool is_void_tag(libAether::TL::String::View tag) {
+                using this;
+                if tag.equals("area") || tag.equals("base") || tag.equals("br") || tag.equals("col") || tag.equals("embed") { return true; };
+                if tag.equals("hr") || tag.equals("img") || tag.equals("input") || tag.equals("link") || tag.equals("meta") { return true; };
+                if tag.equals("param") || tag.equals("source") || tag.equals("track") || tag.equals("wbr") { return true; };
+                return false;
+            };
+
+            bool grow_nodes() {
+                using this;
+                usize next = this.cap_;
+                if next == 0 { next = 8; } else { next = next * 2; };
+                Node* fresh = libAether::v0::alloc::arena_alloc_type<Node>(this.arena, next);
+                if fresh == null { return false; };
+                usize i = 0;
+                while i < this.len_ {
+                    fresh[i] = this.nodes[i];
+                    i = i + 1;
+                };
+                this.nodes = fresh;
+                this.cap_ = next;
+                return true;
+            };
+
+            i32 new_node(bool text_node) {
+                using this;
+                if this.len_ == this.cap_ {
+                    if !this.grow_nodes() { return -1; };
+                };
+                i32 idx = i32(this.len_);
+                Node* n = &this.nodes[this.len_];
+                n->text_node = text_node;
+                n->self_closed = false;
+                n->parent_index = -1;
+                n->first_child = -1;
+                n->last_child = -1;
+                n->next_sibling = -1;
+                n->attrs = null;
+                n->attr_len = 0;
+                n->attr_cap = 0;
+                this.len_ = this.len_ + 1;
+                return idx;
+            };
+
+            void link_child(i32 parent, i32 child) {
+                using this;
+                if parent < 0 || child < 0 { return; };
+                this.nodes[usize(child)].parent_index = parent;
+                if this.nodes[usize(parent)].first_child < 0 {
+                    this.nodes[usize(parent)].first_child = child;
+                } else {
+                    i32 last = this.nodes[usize(parent)].last_child;
+                    this.nodes[usize(last)].next_sibling = child;
+                };
+                this.nodes[usize(parent)].last_child = child;
+            };
+
+            bool grow_attrs(i32 node_index) {
+                using this;
+                if node_index < 0 || usize(node_index) >= this.len_ { return false; };
+                usize next = this.nodes[usize(node_index)].attr_cap;
+                if next == 0 { next = 4; } else { next = next * 2; };
+                Attr* fresh = libAether::v0::alloc::arena_alloc_type<Attr>(this.arena, next);
+                if fresh == null { return false; };
+                usize i = 0;
+                while i < this.nodes[usize(node_index)].attr_len {
+                    fresh[i] = this.nodes[usize(node_index)].attrs[i];
+                    i = i + 1;
+                };
+                this.nodes[usize(node_index)].attrs = fresh;
+                this.nodes[usize(node_index)].attr_cap = next;
+                return true;
+            };
+
+            bool add_attr(i32 node_index, c8* data, usize ns, usize ne, usize vs, usize ve) {
+                using this;
+                if this.len_ == 0 || node_index < 0 || usize(node_index) >= this.len_ { return false; };
+                if this.nodes[usize(node_index)].attr_len == this.nodes[usize(node_index)].attr_cap {
+                    if !this.grow_attrs(node_index) { return false; };
+                };
+                usize at = this.nodes[usize(node_index)].attr_len;
+                Attr* a = &this.nodes[usize(node_index)].attrs[at];
+                if !this.append_decoded(a->name, data, ns, ne) { return false; };
+                if !this.append_decoded(a->value, data, vs, ve) { return false; };
+                this.nodes[usize(node_index)].attr_len = at + 1;
+                return true;
+            };
+
+            void clear_tree() {
+                using this;
+                usize i = 0;
+                while i < this.len_ {
+                    Node* n = &this.nodes[i];
+                    n->destroy();
+                    i = i + 1;
+                };
+                this.nodes = null;
+                this.len_ = 0;
+                this.cap_ = 0;
+                this.arena.reset();
+            };
+
+            bool append_text_content(i32 index, libAether::TL::String& out) {
+                using this;
+                if index < 0 || usize(index) >= this.len_ { return true; };
+                Node* n = &this.nodes[usize(index)];
+                if n->text_node {
+                    libAether::TL::String::View v = n->text_.view();
+                    return out.append(v);
+                };
+                i32 child = n->first_child;
+                while child >= 0 {
+                    if !this.append_text_content(child, out) { return false; };
+                    Node* c = &this.nodes[usize(child)];
+                    child = c->next_sibling;
+                };
+                return true;
+            };
+
+            bool render_node(Builder& b, i32 index) {
+                using this;
+                if index < 0 || usize(index) >= this.len_ { return true; };
+                Node* n = &this.nodes[usize(index)];
+                if n->text_node {
+                    return b.text(n->text_.cstr());
+                };
+                if index != 0 {
+                    if !b.begin(n->tag_.cstr()) { return false; };
+                    usize ai = 0;
+                    while ai < n->attr_len {
+                        Attr* a = &n->attrs[ai];
+                        if !b.attr(a->name.cstr(), a->value.cstr()) { return false; };
+                        ai = ai + 1;
+                    };
+                    if n->self_closed {
+                        return b.raw("/>");
+                    };
+                    if !b.end_begin() { return false; };
+                };
+                i32 child = n->first_child;
+                while child >= 0 {
+                    if !this.render_node(b, child) { return false; };
+                    Node* c = &this.nodes[usize(child)];
+                    child = c->next_sibling;
+                };
+                if index != 0 {
+                    if !b.close(n->tag_.cstr()) { return false; };
+                };
+                return true;
+            };
+
+            public:
+            // Parses HTML into the tree, replacing any old tree. Returns false on
+            // malformed markup or out-of-memory.
+            bool parse(c8* html) {
+                using this;
+                this.clear_tree();
+                if html == null { return false; };
+                usize n = 0;
+                while html[n] != 0 { n = n + 1; };
+                i32 root = this.new_node(false);
+                if root < 0 { return false; };
+                i32 current = 0;
+                usize i = 0;
+                while i < n {
+                    if html[i] == '<' {
+                        if i + 3 < n && html[i + 1] == '!' && html[i + 2] == '-' && html[i + 3] == '-' {
+                            i = i + 4;
+                            let found = false;
+                            while i + 2 < n {
+                                if html[i] == '-' && html[i + 1] == '-' && html[i + 2] == '>' { i = i + 3; found = true; break; };
+                                i = i + 1;
+                            };
+                            if !found { return false; };
+                            continue;
+                        };
+                        if i + 1 < n && (html[i + 1] == '!' || html[i + 1] == '?') {
+                            i = i + 2;
+                            let found = false;
+                            while i < n {
+                                if html[i] == '>' { i = i + 1; found = true; break; };
+                                i = i + 1;
+                            };
+                            if !found { return false; };
+                            continue;
+                        };
+                        if i + 1 < n && html[i + 1] == '/' {
+                            i = i + 2;
+                            while i < n && html[i] != '>' { i = i + 1; };
+                            if i >= n { return false; };
+                            i = i + 1;
+                            if current != 0 {
+                                current = this.nodes[usize(current)].parent_index;
+                                if current < 0 { current = 0; };
+                            };
+                            continue;
+                        };
+                        i = i + 1;
+                        usize name_start = i;
+                        while i < n && html[i] != ' ' && html[i] != '\t' && html[i] != '\r' && html[i] != '\n' && html[i] != '>' && html[i] != '/' { i = i + 1; };
+                        if i == name_start { return false; };
+                        i32 idx = this.new_node(false);
+                        if idx < 0 { return false; };
+                        Node* named = &this.nodes[usize(idx)];
+                        if !named->tag_.append_range_bytes(html + name_start, i - name_start) { return false; };
+                        this.link_child(current, idx);
+                        let self_closed = false;
+                        let tag_done = false;
+                        while !tag_done {
+                            while i < n && (html[i] == ' ' || html[i] == '\t' || html[i] == '\r' || html[i] == '\n') { i = i + 1; };
+                            if i >= n { return false; };
+                            if html[i] == '>' { i = i + 1; tag_done = true; break; };
+                            if html[i] == '/' {
+                                if i + 1 < n && html[i + 1] == '>' { self_closed = true; i = i + 2; tag_done = true; break; };
+                                i = i + 1;
+                                continue;
+                            };
+                            usize an = i;
+                            while i < n && html[i] != ' ' && html[i] != '\t' && html[i] != '\r' && html[i] != '\n' && html[i] != '=' && html[i] != '>' && html[i] != '/' { i = i + 1; };
+                            if i == an { return false; };
+                            usize an_stop = i;
+                            while i < n && (html[i] == ' ' || html[i] == '\t' || html[i] == '\r' || html[i] == '\n') { i = i + 1; };
+                            usize vs = i;
+                            usize ve = i;
+                            if i < n && html[i] == '=' {
+                                i = i + 1;
+                                while i < n && (html[i] == ' ' || html[i] == '\t' || html[i] == '\r' || html[i] == '\n') { i = i + 1; };
+                                if i >= n { return false; };
+                                if html[i] == '"' || html[i] == '\'' {
+                                    c8 quote = html[i];
+                                    i = i + 1;
+                                    vs = i;
+                                    while i < n && html[i] != quote { i = i + 1; };
+                                    if i >= n { return false; };
+                                    ve = i;
+                                    i = i + 1;
+                                } else {
+                                    vs = i;
+                                    while i < n && html[i] != ' ' && html[i] != '\t' && html[i] != '\r' && html[i] != '\n' && html[i] != '>' { i = i + 1; };
+                                    ve = i;
+                                };
+                            };
+                            if !this.add_attr(idx, html, an, an_stop, vs, ve) { return false; };
+                        };
+                        Node* opened = &this.nodes[usize(idx)];
+                        if self_closed || this.is_void_tag(opened->tag_.view()) {
+                            opened->self_closed = true;
+                        } else {
+                            current = idx;
+                        };
+                        continue;
+                    };
+                    usize text_start = i;
+                    while i < n && html[i] != '<' { i = i + 1; };
+                    libAether::TL::String decoded;
+                    if !this.append_decoded(decoded, html, text_start, i) { decoded.destroy(); return false; };
+                    if decoded.length() > 0 {
+                        i32 tidx = this.new_node(true);
+                        if tidx < 0 { decoded.destroy(); return false; };
+                        Node* tnode = &this.nodes[usize(tidx)];
+                        tnode->text_.move_from(decoded);
+                        this.link_child(current, tidx);
+                    };
+                    decoded.destroy();
+                };
+                return true;
+            };
+
+            bool parse_string(libAether::TL::String& html) {
+                using this;
+                return this.parse(html.cstr());
+            };
+
+            void destroy() {
+                using this;
+                this.clear_tree();
+            };
+
+            usize node_count() {
+                using this;
+                return this.len_;
+            };
+
+            // Returns a node copy, or an empty node when index is out of range.
+            Node node_at(usize index) {
+                using this;
+                if index >= this.len_ {
+                    Node empty;
+                    return empty;
+                };
+                return this.nodes[index];
+            };
+
+            i32 parent_of(i32 index) {
+                using this;
+                if index < 0 || usize(index) >= this.len_ { return -1; };
+                return this.nodes[usize(index)].parent_index;
+            };
+
+            i32 next_sibling_of(i32 index) {
+                using this;
+                if index < 0 || usize(index) >= this.len_ { return -1; };
+                return this.nodes[usize(index)].next_sibling;
+            };
+
+            usize child_count(i32 index) {
+                using this;
+                if index < 0 || usize(index) >= this.len_ { return 0; };
+                usize count = 0;
+                i32 child = this.nodes[usize(index)].first_child;
+                while child >= 0 {
+                    count = count + 1;
+                    child = this.nodes[usize(child)].next_sibling;
+                };
+                return count;
+            };
+
+            i32 child_at(i32 index, usize n) {
+                using this;
+                if index < 0 || usize(index) >= this.len_ { return -1; };
+                i32 child = this.nodes[usize(index)].first_child;
+                usize k = 0;
+                while child >= 0 && k < n {
+                    child = this.nodes[usize(child)].next_sibling;
+                    k = k + 1;
+                };
+                return child;
+            };
+
+            // First element index with this exact tag name, or -1.
+            i32 find_first(c8* tag) {
+                using this;
+                if tag == null { return -1; };
+                usize i = 1;
+                while i < this.len_ {
+                    Node* n = &this.nodes[i];
+                    if !n->text_node && n->tag_.equals_cstr(tag) { return i32(i); };
+                    i = i + 1;
+                };
+                return -1;
+            };
+
+            // Concatenated text of a node and its descendants (owned string).
+            libAether::TL::String text_content(i32 index) {
+                using this;
+                libAether::TL::String out;
+                this.append_text_content(index, out);
+                return out;
+            };
+
+            // Renders the tree back to HTML with Builder escaping (owned string).
+            libAether::TL::String render() {
+                using this;
+                Builder b;
+                this.render_node(b, 0);
+                libAether::TL::String result = b.build();
+                b.destroy();
+                return result;
+            };
+
+            bool render(libAether::TL::String& out) {
+                using this;
+                Builder b;
+                if !this.render_node(b, 0) { b.destroy(); return false; };
+                libAether::TL::String result = b.build();
+                b.destroy();
+                out.move_from(result);
+                return true;
+            };
+        };
+    };
+};

@@ -1,11 +1,11 @@
 # Cat++ flow IR (version 3)
 
-Design, 2026-12-26, corrected against `claude-work-assignments/02-ir-code-review/Report.md`. Not implemented yet. Where this file and the compiler disagree about existing behaviour, the compiler (AetherC) is right: ask in your `comm.md`.
+Design, 2026-12-26, corrected against the design review notes. Not implemented yet. Where this file and the compiler disagree about existing behaviour, the compiler (AetherC) is right: note the question in the design notes.
 
 ## Rules for implementers
 - Build in the order under "Steps". Build the flow IR only.
 - The IR keeps today's AetherC behaviour, including `safe`, contracts, `?`, `!`, `?!` and `max N`, which exist today.
-- If something cannot be expressed: ask in `comm.md` with a proposed fix and carry on with independent work. Never invent an instruction or type.
+- If something cannot be expressed: ask in the design notes with a proposed fix and carry on with independent work. Never invent an instruction or type.
 
 ## 1. Input
 There is no typed tree and no monomorphised-unit table. Input is the AST units, `process::Program`, the `SourceManager` and arena, after `run_comptime`. Lowering therefore includes building types (from type text and symbols) and instantiating generics, as AetherC does today. The result contains no generics.
@@ -65,16 +65,16 @@ Lowering emits `drop` wherever AetherC does after task 06: every scope exit incl
 The existing AST prover runs before lowering and stays. Proven clauses are not emitted. A prover over the IR is later work.
 
 ## 9. Text form and verifier
-`--dIR` prints the IR, stable across runs, `\n` endings, no addresses or absolute paths.
+`check --emit ir` prints the IR, stable across runs, `\n` endings, no addresses or absolute paths.
 The verifier runs after lowering and after each pass in test builds, and reports all errors: blocks end in exactly one terminator; targets and indices exist; types match; call arguments match the signature (extra ones only if variadic); `check`/`branch` conditions are `bool`; `copy` only on copy types; `%0` is assigned before `return`.
 
 ## 10. Steps
-The IR-to-C path is the default for `-g AetherC`. Source that cannot yet be lowered falls back silently to the old direct C generator. `--use-c` forces the old direct generator. `--use-ir` is accepted as a no-op alias. Set `CATPP_IR_LOG=1` to print every fallback reason and a final `IR_SUMMARY` line with files lowered, files fallen back, and reasons.
+The IR-to-C path is the default for the C backend. Source that cannot yet be lowered falls back silently to the old direct C generator. `--use-c` forces the old direct generator. Set `CATPP_IR_LOG=1` to print every fallback reason and a final `IR_SUMMARY` line with files lowered, files fallen back, and reasons.
 1. Data structures, printer, verifier. Test: hand-built modules, golden dumps, one rejected module per rule.
 2. Types, functions, calls, arithmetic, branches, checks. Test: dumps verify and are identical on two runs.
 3. Everything else in today's language. Test: the same over the test suite.
-4. AetherC emits from the IR. Test: full suite with `--use-ir`; selfhost stages identical.
-5. Make the IR path the default. Done: `--use-c` keeps the old direct generator; `--use-ir` is a no-op alias; the silent fallback stays until step 10.
+4. AetherC emits from the IR. Test: full suite; selfhost stages identical.
+5. Make the IR path the default. Done: `--use-c` keeps the old direct generator; the silent fallback stays until step 10.
 
 Later, each designed first: interpreter on the IR, move check, borrow check, IR prover, LLVM.
 

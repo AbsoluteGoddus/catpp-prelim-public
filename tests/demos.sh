@@ -69,7 +69,7 @@ for d in "${DEMOS[@]}"; do
 
     # Compile to C with Catpp, build with gcc, run.
     catpp_rc=-1
-    ( cd "$dir" && run_with_timeout "$TIMEOUT" "$CATPP" "$d.xpp" -g AetherC --emit-single -o catpp.c >catpp_compile.out 2>catpp_compile.err ) >/dev/null 2>&1
+    ( cd "$dir" && run_with_timeout "$TIMEOUT" "$CATPP" check --emit c --single -o catpp.c "$d.xpp" >catpp_compile.out 2>catpp_compile.err ) >/dev/null 2>&1
     if [ $? -eq 0 ] && [ -f "$dir/catpp.c" ] && ( cd "$dir" && gcc -std=c11 catpp.c -o catpp_prog.exe >catpp_gcc.out 2>catpp_gcc.err ); then
         ( cd "$dir" && run_with_timeout "$TIMEOUT" ./catpp_prog.exe >catpp.stdout 2>catpp.stderr ); catpp_rc=$?
         if [ "$catpp_rc" -ne 124 ] && [ "$catpp_rc" -ne 137 ]; then

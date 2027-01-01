@@ -36,6 +36,7 @@ historical.
 | Generics with explicit `<T: type>` and value parameters, explicit `<...>` calls | yes | Catpp uses generic containers and helpers |
 | Overloading (free functions and methods) | yes | |
 | `operator.` and `operator->` | yes | Member-access fallback and arrow chaining; rules below. |
+| Ternary `cond ? a : b` | yes | C++ precedence and associativity; `bool` condition and same arm type. Rules below. |
 | `extension` / `extend ... by ...` (`require`, `provide`, `define`) | yes (`[agreed]`) | Form: `extension Queue { ... }; extend CircularQueue by Queue;` |
 | Function pointers | yes (`[agreed]`) | |
 | `@static_include` | yes (`[agreed]`) | Compile-time file include, like `#include ""` in C++. Core to the language. See below. |
@@ -205,9 +206,35 @@ Rules:
   or value whose type has its own `operator->`. A chain repeats until a real
   pointer is reached. A missing operator, a broken chain, or a chain that loops
   before reaching a pointer is a compile error (`E4007`).
-- `this` is a pointer, as in rXPP; `this->field` is ordinary pointer member
+- `this` is a pointer, as in rXPP; `this.field` is ordinary pointer member
   access. Runtime reflection is an ordinary `extend Type by runtime` extension
   with an `operator.` implementation, with no compiler privileges.
+
+## Ternary `cond ? a : b` in v0
+
+The conditional operator follows C++ syntax, meaning, precedence and
+associativity:
+
+```xpp
+i32 x = ok ? 10 : 20;
+i32 y = a ? b : c ? d : e; // a ? b : (c ? d : e)
+bool z = flag || other ? true : false; // (flag || other) ? true : false
+```
+
+Rules:
+
+- `?` that has a matching `:` later in the same expression is the ternary
+  operator. A bare postfix `?` with no matching `:` keeps its Result propagation
+  meaning (`value?` and `value?[T]`).
+- Precedence is below `||` and above assignment and `=>`; the operator is
+  right-associative, so nested ternaries group to the right.
+- The condition must be `bool`. There is no implicit integer-to-bool conversion,
+  so `n ? 1 : 2` with `i32 n` is an error (E4014).
+- Both arms must have the same result type. Different arm types are an error
+  (E4014) at the second arm span; there is no common-type fallback.
+- The result is an ordinary value and works in `let`, `return`, call arguments,
+  `switch` arm bodies and `comptime` expressions. Only the selected arm is
+  evaluated.
 
 ## @static_include in v0
 

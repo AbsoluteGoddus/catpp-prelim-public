@@ -10,7 +10,7 @@ bash bench/run.sh ./build/catpp.exe
 
 - Catpp compiler stages: self-compile to C, gcc on that C, tester compile, empty compile, comptime compile, and interpreter runs.
 - Compiler scaling: compile time for generated files with 250, 1000, and 4000 functions.
-- Compiled program performance: 7 benchmark programs built with `-g AetherC` and gcc `-std=c11`, each run 3 times and reporting the best time.
+- Compiled program performance: 7 benchmark programs built with `check --emit c` and gcc `-std=c11`, each run 3 times and reporting the best time.
 - Generated C is written to `build/bench/`.
 
 The benchmark programs return `value % 251`, so a nonzero exit code is expected.
@@ -37,7 +37,7 @@ The build now uses only Catpp: `build.sh --full` copies the stored Catpp binary
 and rebuilds Catpp by Catpp.
 
 Comptime and interpreter:
-- Empty program compile: 79 ms; empty `--interp`: 71 ms.
+- Empty program compile: 79 ms; empty `run`: 71 ms.
 - 200,000-iteration interpreter benchmark: 226 ms.
 - 20,000-iteration comptime loop compile: 91 ms (empty compile 79 ms).
 

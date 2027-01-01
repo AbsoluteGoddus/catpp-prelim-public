@@ -55,6 +55,7 @@ bool has_word(libAether::TL::String::View v, c8* word) {
 
 void append_sig_prefix(libAether::v0::alloc::Arena& a, text::TextBuf& b, query::Symbol& sym) {
     libAether::TL::String::View d = sym.detail;
+    if (sym.flags & query::SF_SAFE) != 0 && !has_word(d, "safe") { jw.str(a, b, "safe "); };
     if (sym.flags & query::SF_EXTERN) != 0 && !has_word(d, "extern") { jw.str(a, b, "extern "); };
     if (sym.flags & query::SF_STATIC) != 0 && !has_word(d, "static") { jw.str(a, b, "static "); };
     if (sym.flags & query::SF_INLINE) != 0 && !has_word(d, "inline") { jw.str(a, b, "inline "); };
@@ -121,7 +122,7 @@ libAether::TL::String::View kind_label(libAether::v0::alloc::Arena& a, Workspace
         };
     } else {
         if sym.scope.length > 0 { base = "local variable"; }
-        else if sym.flags & query::SF_CONST { base = "constant"; }
+        else if (sym.flags & query::SF_CONST) != 0 { base = "constant"; }
         else { base = "global variable"; };
     };
     text::TextBuf b;
@@ -132,7 +133,7 @@ libAether::TL::String::View kind_label(libAether::v0::alloc::Arena& a, Workspace
     return b.view();
 };
 
-libAether::TL::String::View kind_word(u32 k) {
+libAether::TL::String::View kind_code_word(u32 k) {
     if k == query::SK_MODULE { return csv("module"); }
     if k == query::SK_NAMESPACE { return csv("namespace"); }
     if k == query::SK_CLASS { return csv("class"); }
@@ -270,7 +271,7 @@ bool only_space(libAether::TL::String::View text, u32 s, u32 e) {
     usize stop = usize(e);
     if stop > text.length { stop = text.length; };
     while i < stop {
-        u8 c = u8(text.data[i]);
+        u8 c = u8(text.data[i])!;
         if c != 32 && c != 9 && c != 10 && c != 13 { return false; };
         i = i + 1;
     };
@@ -297,7 +298,7 @@ libAether::TL::String::View kind_plain(u32 k) {
 libAether::TL::String::View file_basename(libAether::TL::String::View p) {
     let start = usize(0);
     for (usize i = 0; i < p.length; i = i + 1) {
-        let c = u8(p.data[i]);
+        let c = u8(p.data[i])!;
         if c == 47 || c == 92 { start = i + 1; };
     };
     return libAether::v0::str::slice(p, start, p.length);
@@ -331,7 +332,7 @@ bool layout_type_text(Workspace& s, query::Doc& cur, i64 cur_idx, libAether::TL:
     else if sv_starts(t, "static ") { t = trim_sv(libAether::v0::str::slice(t, 7, t.length)); }
     else if sv_starts(t, "volatile ") { t = trim_sv(libAether::v0::str::slice(t, 9, t.length)); };
     if t.length == 0 { return false; };
-    let lc = u8(t.data[t.length - 1]);
+    let lc = u8(t.data[t.length - 1])!;
     if lc == 42 || lc == 38 { out_sz = 8; out_al = 8; out_pad = 0; return true; };
     let lb = usize(0);
     let has_lb = false;
@@ -344,7 +345,7 @@ bool layout_type_text(Workspace& s, query::Doc& cur, i64 cur_idx, libAether::TL:
         u32 n = 0;
         let any = false;
         while rb < t.length && t.data[rb] != ']' {
-            let c = u8(t.data[rb]);
+            let c = u8(t.data[rb])!;
             if c >= 48 && c <= 57 { n = n * 10 + u32(c - 48); any = true; };
             rb = rb + 1;
         };
@@ -363,7 +364,7 @@ bool layout_type_text(Workspace& s, query::Doc& cur, i64 cur_idx, libAether::TL:
     };
     if has_gt { t = trim_sv(libAether::v0::str::slice(t, 0, gt)); };
     if seqc(t, "u8") || seqc(t, "i8") || seqc(t, "c8") || seqc(t, "bool") { out_sz = 1; out_al = 1; out_pad = 0; return true; };
-    if seqc(t, "u16") || seqc(t, "i16") { out_sz = 2; out_al = 2; out_pad = 0; return true; };
+    if seqc(t, "u16") || seqc(t, "i16") || seqc(t, "c16") { out_sz = 2; out_al = 2; out_pad = 0; return true; };
     if seqc(t, "u32") || seqc(t, "i32") || seqc(t, "f32") || seqc(t, "c32") { out_sz = 4; out_al = 4; out_pad = 0; return true; };
     if seqc(t, "u64") || seqc(t, "i64") || seqc(t, "f64") || seqc(t, "usize") || seqc(t, "isize") { out_sz = 8; out_al = 8; out_pad = 0; return true; };
     SymRef tr = resolve_type_symbol(s, cur, cur_idx, t);
@@ -824,9 +825,835 @@ SymRef ref_none() {
     return SymRef { .ok = false, .doc = -1, .sym = -1 };
 };
 
+bool kind_matches(u32 kind, u32 kind_filter) {
+    if kind_filter == 0 { return true; };
+    if kind_filter == 1 { return is_named_container_kind(kind); };
+    if kind_filter == 2 { return is_type_kind(kind); };
+    return kind == query::SK_FUNCTION || kind == query::SK_TRAIT;
+};
+
+SymRef lookup_pub_qname(Workspace& s, libAether::TL::String::View qn, u32 kind_filter) {
+    for (usize di = 0; di < s.docs.len; di = di + 1) {
+        query::Doc& od = s.docs.data[di];
+        for (usize k = 0; k < od.sym_count; k = k + 1) {
+            query::Symbol& sy = od.syms[k];
+            if !seq(sy.qname, qn) { continue; };
+            if (sy.flags & query::SF_PUB) == 0 { continue; };
+            if !kind_matches(sy.kind, kind_filter) { continue; };
+            return ref_ok(i64(di), i64(k));
+        };
+    };
+    return ref_none();
+};
+
+libAether::TL::String::View scope_parent_q(libAether::TL::String::View q) {
+    let last = i64(-1);
+    for (usize i = 0; i + 1 < q.length; i = i + 1) {
+        if q.data[i] == ':' && q.data[i + 1] == ':' { last = i64(i); };
+    };
+    if last < 0 { return esv(); };
+    return libAether::v0::str::slice(q, 0, usize(last));
+};
+
+bool export_prefix_match(libAether::TL::String::View qn, libAether::TL::String::View scope, libAether::TL::String::View alias, libAether::TL::String::View& rest) {
+    if alias.length == 0 || qn.length == 0 { return false; };
+    libAether::TL::String::View after = qn;
+    if scope.length > 0 {
+        if qn.length <= scope.length + 2 { return false; };
+        if !seq(libAether::v0::str::slice(qn, 0, scope.length), scope) { return false; };
+        if qn.data[scope.length] != ':' || qn.data[scope.length + 1] != ':' { return false; };
+        after = libAether::v0::str::slice(qn, scope.length + 2, qn.length);
+    };
+    if after.length < alias.length { return false; };
+    if !seq(libAether::v0::str::slice(after, 0, alias.length), alias) { return false; };
+    if after.length > alias.length {
+        if after.length <= alias.length + 2 { return false; };
+        if after.data[alias.length] != ':' || after.data[alias.length + 1] != ':' { return false; };
+    };
+    rest = libAether::v0::str::slice(after, alias.length, after.length);
+    return true;
+};
+
+bool is_comptime_type_decl(query::Symbol& sy) {
+    return (sy.flags & query::SF_COMPTIME) != 0 && sv_starts(sy.detail, "type ");
+};
+
+bool sv_has_bracket(libAether::TL::String::View v) {
+    for (usize i = 0; i < v.length; i = i + 1) {
+        if v.data[i] == '[' { return true; };
+    };
+    return false;
+};
+
+pub struct CtVal {
+        public:
+    libAether::TL::String::View s;
+    i64 n;
+    bool is_int;
+    bool ok;
+};
+
+pub struct CtEnv {
+        public:
+    libAether::TL::String::View* names;
+    CtVal* vals;
+    usize n;
+    usize cap;
+    libAether::TL::String::View* anames;
+    CtVal* avals;
+    u32* astart;
+    u32* acount;
+    usize an;
+    usize acap;
+    usize avlen;
+    usize avcap;
+};
+
+pub struct CtFlow {
+        public:
+    CtVal v;
+    bool returned;
+    bool brk;
+    bool cont;
+};
+
+pub CtVal ct_fail() {
+    CtVal v;
+    v.s = esv();
+    v.n = 0;
+    v.is_int = false;
+    v.ok = false;
+    return v;
+};
+
+pub CtVal ct_str(libAether::TL::String::View sv) {
+    CtVal v;
+    v.s = sv;
+    v.n = 0;
+    v.is_int = false;
+    v.ok = true;
+    return v;
+};
+
+CtVal ct_int(i64 n) {
+    CtVal v;
+    v.s = esv();
+    v.n = n;
+    v.is_int = true;
+    v.ok = true;
+    return v;
+};
+
+bool ct_parse_int(libAether::TL::String::View sv, i64& out) {
+    let t = trim_sv(sv);
+    if t.length == 0 { return false; };
+    let i = usize(0);
+    let neg = false;
+    if t.data[0] == '-' { neg = true; i = 1; };
+    if i >= t.length { return false; };
+    let v = i64(0);
+    while i < t.length {
+        let c = u8(t.data[i])!;
+        if c < 48 || c > 57 { return false; };
+        v = v * 10 + i64(c - 48);
+        i = i + 1;
+    };
+    if neg { v = -v; };
+    out = v;
+    return true;
+};
+
+i64 ct_as_int(CtVal v) {
+    if v.is_int { return v.n; };
+    let n = i64(0);
+    if ct_parse_int(v.s, n) { return n; };
+    if seqc(v.s, "true") { return 1; };
+    return 0;
+};
+
+bool ct_truthy(CtVal v) {
+    if !v.ok { return false; };
+    if v.is_int { return v.n != 0; };
+    if seqc(v.s, "true") { return true; };
+    if seqc(v.s, "false") { return false; };
+    let n = i64(0);
+    if ct_parse_int(v.s, n) { return n != 0; };
+    return v.s.length > 0;
+};
+
+bool ct_env_get(CtEnv& env, libAether::TL::String::View name, CtVal& out) {
+    for (usize i = 0; i < env.n; i = i + 1) {
+        if seq(env.names[i], name) { out = env.vals[i]; return true; };
+    };
+    for (usize i = 0; i < env.an; i = i + 1) {
+        if seq(env.anames[i], name) {
+            if env.acount[i] == 1 { out = env.avals[usize(env.astart[i])]; return true; };
+            return false;
+        };
+    };
+    return false;
+};
+
+bool ct_env_get_index(CtEnv& env, libAether::TL::String::View name, i64 idx, CtVal& out) {
+    for (usize i = 0; i < env.an; i = i + 1) {
+        if !seq(env.anames[i], name) { continue; };
+        if idx < 0 || usize(idx) >= usize(env.acount[i]) { return false; };
+        out = env.avals[usize(env.astart[i]) + usize(idx)];
+        return true;
+    };
+    return false;
+};
+
+void ct_env_set(CtEnv& env, libAether::TL::String::View name, CtVal v) {
+    for (usize i = 0; i < env.n; i = i + 1) {
+        if seq(env.names[i], name) { env.vals[i] = v; return; };
+    };
+    if env.n < env.cap {
+        env.names[env.n] = name;
+        env.vals[env.n] = v;
+        env.n = env.n + 1;
+    };
+};
+
+bool ctb_find_fn(Workspace& s, query::Doc& cur, i64 cur_idx, libAether::TL::String::View name, i64& out_di, usize& out_si) {
+    for (usize i = 0; i < cur.sym_count; i = i + 1) {
+        query::Symbol& sy = cur.syms[i];
+        if sy.kind == query::SK_FUNCTION && is_comptime_type_decl(sy) && seq(sy.name, name) {
+            out_di = cur_idx;
+            out_si = i;
+            return true;
+        };
+    };
+    for (usize di = 0; di < s.docs.len; di = di + 1) {
+        if i64(di) == cur_idx { continue; };
+        query::Doc& od = s.docs.data[di];
+        for (usize i = 0; i < od.sym_count; i = i + 1) {
+            query::Symbol& sy = od.syms[i];
+            if sy.kind == query::SK_FUNCTION && is_comptime_type_decl(sy) && seq(sy.name, name) {
+                out_di = i64(di);
+                out_si = i;
+                return true;
+            };
+        };
+    };
+    return false;
+};
+
+u32 ctb_fn_node(query::Doc& d, query::Symbol& sym) {
+    for (u32 ni = 1; ni <= u32(d.unit.len); ni = ni + 1) {
+        ast::AstNode* n = d.unit.get(ni);
+        if n == null { continue; };
+        if n->kind == ast::NodeKind::Function && n->span.start == sym.full_start && n->span.end == sym.full_end && seq(n->text, sym.name) { return ni; };
+    };
+    return 0;
+};
+
+
+bool ctb_call_named(Workspace& s, libAether::v0::alloc::Arena& a, query::Doc& d, i64 di, libAether::TL::String::View name, CtVal* args, u32 argc, u32 depth, CtVal& out) {
+    i64 tdi = -1;
+    let tsi = usize(0);
+    if !ctb_find_fn(s, d, di, name, tdi, tsi) { return false; };
+    if tdi >= i64(s.docs.len) { return false; };
+    query::Doc& td = d;
+    if tdi >= 0 { td = s.docs.data[usize(tdi)]; };
+    if tsi >= td.sym_count { return false; };
+    u32 fnode = ctb_fn_node(td, td.syms[tsi]);
+    if fnode == 0 { return false; };
+    return ctb_eval_function(s, a, td, tdi, fnode, args, argc, depth + 1, out);
+};
+
+pub bool ctb_eval_function(Workspace& s, libAether::v0::alloc::Arena& a, query::Doc& d, i64 di, u32 fn_id, CtVal* args, u32 argc, u32 depth, CtVal& out) {
+    if depth > 24 || fn_id == 0 { return false; };
+    ast::AstNode* fn = d.unit.get(fn_id);
+    if fn == null { return false; };
+    CtEnv env;
+    env.cap = 64;
+    env.names = libAether::v0::alloc::arena_alloc_type<libAether::TL::String::View>(a, env.cap);
+    env.vals = libAether::v0::alloc::arena_alloc_type<CtVal>(a, env.cap);
+    env.n = 0;
+    env.acap = 16;
+    env.anames = libAether::v0::alloc::arena_alloc_type<libAether::TL::String::View>(a, env.acap);
+    env.astart = libAether::v0::alloc::arena_alloc_type<u32>(a, env.acap);
+    env.acount = libAether::v0::alloc::arena_alloc_type<u32>(a, env.acap);
+    env.an = 0;
+    env.avcap = 256;
+    env.avals = libAether::v0::alloc::arena_alloc_type<CtVal>(a, env.avcap);
+    env.avlen = 0;
+    if env.names == null || env.vals == null || env.anames == null || env.astart == null || env.acount == null || env.avals == null { return false; };
+    let cursor = u32(0);
+    let block_id = u32(0);
+    u32 ch = fn->first_child;
+    while ch != 0 {
+        ast::AstNode* c = d.unit.get(ch);
+        if c == null { break; };
+        if c->kind == ast::NodeKind::Block { block_id = ch; break; };
+        if c->kind == ast::NodeKind::TypeParam || c->kind == ast::NodeKind::Param {
+            if c->kind == ast::NodeKind::TypeParam && sv_has_bracket(c->text2) {
+                if env.an < env.acap {
+                    env.anames[env.an] = c->text;
+                    env.astart[env.an] = u32(env.avlen);
+                    let cnt = argc - cursor;
+                    env.acount[env.an] = cnt;
+                    for (u32 k = 0; k < cnt; k = k + 1) {
+                        if env.avlen < env.avcap {
+                            env.avals[env.avlen] = args[usize(cursor + k)];
+                            env.avlen = env.avlen + 1;
+                        };
+                    };
+                    env.an = env.an + 1;
+                    cursor = argc;
+                };
+            } else {
+                if cursor >= argc { return false; };
+                ct_env_set(env, c->text, args[usize(cursor)]);
+                cursor = cursor + 1;
+            };
+        };
+        ch = c->next_sibling;
+    };
+    if block_id == 0 { return false; };
+    CtFlow f;
+    f.v = ct_fail();
+    f.returned = false;
+    f.brk = false;
+    f.cont = false;
+    ctb_exec_node(s, a, d, di, block_id, env, depth, f);
+    if !f.returned || !f.v.ok { return false; };
+    out = f.v;
+    return true;
+};
+
+CtVal ctb_eval_binary(Workspace& s, libAether::v0::alloc::Arena& a, query::Doc& d, i64 di, ast::AstNode* n, CtEnv& env, u32 depth) {
+    if n->text.length == 2 && n->text.data[0] == '?' && n->text.data[1] == ':' {
+        u32 cid = n->first_child;
+        ast::AstNode* cn = d.unit.get(cid);
+        if cn == null { return ct_fail(); };
+        u32 tid = cn->next_sibling;
+        ast::AstNode* tn = d.unit.get(tid);
+        if tn == null { return ct_fail(); };
+        u32 eid = tn->next_sibling;
+        CtVal cv = ctb_eval_expr(s, a, d, di, cid, env, depth + 1);
+        if !cv.ok { return ct_fail(); };
+        if ct_truthy(cv) { return ctb_eval_expr(s, a, d, di, tid, env, depth + 1); };
+        return ctb_eval_expr(s, a, d, di, eid, env, depth + 1);
+    };
+    u32 lid = n->first_child;
+    ast::AstNode* ln = d.unit.get(lid);
+    if ln == null { return ct_fail(); };
+    u32 rid = ln->next_sibling;
+    if seqc(n->text, "&&") || seqc(n->text, "||") {
+        CtVal lv = ctb_eval_expr(s, a, d, di, lid, env, depth + 1);
+        if !lv.ok { return ct_fail(); };
+        let lt = ct_truthy(lv);
+        if seqc(n->text, "&&") && !lt { return ct_int(0); };
+        if seqc(n->text, "||") && lt { return ct_int(1); };
+        CtVal rv = ctb_eval_expr(s, a, d, di, rid, env, depth + 1);
+        if !rv.ok { return ct_fail(); };
+        return ct_int(ct_truthy(rv) ? 1 : 0);
+    };
+    CtVal lv = ctb_eval_expr(s, a, d, di, lid, env, depth + 1);
+    CtVal rv = ctb_eval_expr(s, a, d, di, rid, env, depth + 1);
+    if !lv.ok || !rv.ok { return ct_fail(); };
+    if seqc(n->text, "==") {
+        if lv.is_int || rv.is_int { return ct_int(ct_as_int(lv) == ct_as_int(rv) ? 1 : 0); };
+        return ct_int(seq(lv.s, rv.s) ? 1 : 0);
+    };
+    if seqc(n->text, "!=") {
+        if lv.is_int || rv.is_int { return ct_int(ct_as_int(lv) != ct_as_int(rv) ? 1 : 0); };
+        return ct_int(seq(lv.s, rv.s) ? 0 : 1);
+    };
+    let x = ct_as_int(lv);
+    let y = ct_as_int(rv);
+    if seqc(n->text, "<") { return ct_int(x < y ? 1 : 0); };
+    if seqc(n->text, "<=") { return ct_int(x <= y ? 1 : 0); };
+    if seqc(n->text, ">") { return ct_int(x > y ? 1 : 0); };
+    if seqc(n->text, ">=") { return ct_int(x >= y ? 1 : 0); };
+    if seqc(n->text, "+") { return ct_int(x + y); };
+    if seqc(n->text, "-") { return ct_int(x - y); };
+    if seqc(n->text, "*") { return ct_int(x * y); };
+    if seqc(n->text, "/") { if y == 0 { return ct_fail(); }; return ct_int(x / y); };
+    if seqc(n->text, "%") { if y == 0 { return ct_fail(); }; return ct_int(x % y); };
+    return ct_fail();
+};
+
+CtVal ctb_eval_call(Workspace& s, libAether::v0::alloc::Arena& a, query::Doc& d, i64 di, ast::AstNode* n, CtEnv& env, u32 depth) {
+    if depth > 24 { return ct_fail(); };
+    let src = esv();
+    if n->span.end >= n->span.start && usize(n->span.end) <= usize(d.text.length) {
+        src = libAether::v0::str::slice(d.text, n->span.start, n->span.end);
+    };
+    u32 callee_id = n->first_child;
+    ast::AstNode* callee = d.unit.get(callee_id);
+    if callee == null { return ct_fail(); };
+    let cname = callee->text;
+    let lt = usize(0);
+    let lp = usize(0);
+    let guard = usize(0);
+    while guard < src.length {
+        let ch = u8(src.data[guard])!;
+        if ch == '<' { if lt == 0 && lp == 0 { lt = guard; }; }
+        else if ch == '(' { lp = guard; break; };
+        guard = guard + 1;
+    };
+    if lt != 0 {
+        cname = trim_sv(libAether::v0::str::slice(src, 0, lt));
+    } else if lp != 0 {
+        cname = trim_sv(libAether::v0::str::slice(src, 0, lp));
+    };
+    if cname.length == 0 { return ct_fail(); };
+    CtVal* cargs = libAether::v0::alloc::arena_alloc_type<CtVal>(a, 64);
+    if cargs == null { return ct_fail(); };
+    let argc = u32(0);
+    if lt != 0 {
+        let close = lt + 1;
+        let ang = 0;
+        while close < src.length {
+            let ch = u8(src.data[close])!;
+            if ch == '<' { ang = ang + 1; }
+            else if ch == '>' { if ang == 0 { break; }; ang = ang - 1; };
+            close = close + 1;
+        };
+        if close >= src.length { return ct_fail(); };
+        let seg = lt + 1;
+        let depth2 = 0;
+        let i = seg;
+        while i <= close {
+            let split = i == close;
+            if !split {
+                let ch = u8(src.data[i])!;
+                if ch == '<' || ch == '(' || ch == '[' || ch == '{' { depth2 = depth2 + 1; }
+                else if ch == '>' || ch == ')' || ch == ']' || ch == '}' { if depth2 > 0 { depth2 = depth2 - 1; }; }
+                else if ch == ',' && depth2 == 0 { split = true; };
+            };
+            if split {
+                let raw = trim_sv(libAether::v0::str::slice(src, seg, i));
+                if raw.length > 0 {
+                    CtVal av = ct_fail();
+                    let ev = ct_fail();
+                    if ct_env_get(env, raw, ev) {
+                        av = ev;
+                    } else {
+                        let nv = i64(0);
+                        if ct_parse_int(raw, nv) { av = ct_int(nv); } else { av = ct_str(raw); };
+                    };
+                    if !av.ok { return ct_fail(); };
+                    if argc < 64 { cargs[usize(argc)] = av; argc = argc + 1; };
+                };
+                seg = i + 1;
+            };
+            i = i + 1;
+        };
+    } else {
+        u32 ch = callee->next_sibling;
+        while ch != 0 {
+            ast::AstNode* c = d.unit.get(ch);
+            if c == null { break; };
+            CtVal av = ctb_eval_expr(s, a, d, di, ch, env, depth + 1);
+            if !av.ok { return ct_fail(); };
+            if argc < 64 { cargs[usize(argc)] = av; argc = argc + 1; };
+            ch = c->next_sibling;
+        };
+    };
+    CtVal out = ct_fail();
+    if ctb_call_named(s, a, d, di, cname, cargs, argc, depth, out) { return out; };
+    return ct_fail();
+};
+
+CtVal ctb_eval_expr(Workspace& s, libAether::v0::alloc::Arena& a, query::Doc& d, i64 di, u32 expr_id, CtEnv& env, u32 depth) {
+    if expr_id == 0 || depth > 24 { return ct_fail(); };
+    ast::AstNode* e = d.unit.get(expr_id);
+    if e == null { return ct_fail(); };
+    if e->kind == ast::NodeKind::Ident || e->kind == ast::NodeKind::Path {
+        CtVal v = ct_fail();
+        if ct_env_get(env, e->text, v) { return v; };
+        if seqc(e->text, "true") { return ct_int(1); };
+        if seqc(e->text, "false") { return ct_int(0); };
+        if e->text.length > 0 { return ct_str(e->text); };
+        return ct_fail();
+    };
+    if e->kind == ast::NodeKind::IntLit {
+        let v = i64(0);
+        if ct_parse_int(e->text, v) { return ct_int(v); };
+        return ct_int(i64(e->payload)!);
+    };
+    if e->kind == ast::NodeKind::CharLit { return ct_int(i64(e->payload)!); };
+    if e->kind == ast::NodeKind::BoolLit { return ct_int(e->payload != 0 ? 1 : 0); };
+    if e->kind == ast::NodeKind::StringLit {
+        if e->text2.length > 0 { return ct_str(e->text2); };
+        return ct_str(e->text);
+    };
+    if e->kind == ast::NodeKind::Unary {
+        u32 ch = e->first_child;
+        CtVal v = ctb_eval_expr(s, a, d, di, ch, env, depth + 1);
+        if !v.ok { return ct_fail(); };
+        if seqc(e->text, "!") { return ct_int(ct_truthy(v) ? 0 : 1); };
+        if seqc(e->text, "-") { return ct_int(-ct_as_int(v)); };
+        if seqc(e->text, "+") { return v; };
+        return ct_fail();
+    };
+    if e->kind == ast::NodeKind::Binary { return ctb_eval_binary(s, a, d, di, e, env, depth + 1); };
+    if e->kind == ast::NodeKind::Assign {
+        u32 tid = e->first_child;
+        ast::AstNode* tn = d.unit.get(tid);
+        if tn == null { return ct_fail(); };
+        u32 vid = tn->next_sibling;
+        CtVal v = ctb_eval_expr(s, a, d, di, vid, env, depth + 1);
+        if !v.ok { return ct_fail(); };
+        if tn->kind == ast::NodeKind::Ident || tn->kind == ast::NodeKind::Path {
+            let cur = ct_fail();
+            let old_ok = ct_env_get(env, tn->text, cur);
+            if old_ok && seqc(e->text, "+=") { v = ct_int(ct_as_int(cur) + ct_as_int(v)); }
+            else if old_ok && seqc(e->text, "-=") { v = ct_int(ct_as_int(cur) - ct_as_int(v)); }
+            else if old_ok && seqc(e->text, "*=") { v = ct_int(ct_as_int(cur) * ct_as_int(v)); };
+            ct_env_set(env, tn->text, v);
+            return v;
+        };
+        return ct_fail();
+    };
+    if e->kind == ast::NodeKind::Index {
+        u32 bid = e->first_child;
+        ast::AstNode* bn = d.unit.get(bid);
+        if bn == null || (bn->kind != ast::NodeKind::Ident && bn->kind != ast::NodeKind::Path) { return ct_fail(); };
+        u32 iid = bn->next_sibling;
+        CtVal iv = ctb_eval_expr(s, a, d, di, iid, env, depth + 1);
+        if !iv.ok { return ct_fail(); };
+        CtVal out = ct_fail();
+        if ct_env_get_index(env, bn->text, ct_as_int(iv), out) { return out; };
+        return ct_fail();
+    };
+    if e->kind == ast::NodeKind::Call { return ctb_eval_call(s, a, d, di, e, env, depth + 1); };
+    return ct_fail();
+};
+
+bool ctb_label_matches(CtVal v, libAether::TL::String::View label) {
+    let t = trim_sv(label);
+    if t.length == 0 { return false; };
+    if v.is_int {
+        let n = i64(0);
+        if ct_parse_int(t, n) { return v.n == n; };
+        if seqc(t, "true") { return v.n != 0; };
+        if seqc(t, "false") { return v.n == 0; };
+        return false;
+    };
+    return seq(v.s, t);
+};
+
+void ctb_exec_block(Workspace& s, libAether::v0::alloc::Arena& a, query::Doc& d, i64 di, u32 block_id, CtEnv& env, u32 depth, CtFlow& f) {
+    ast::AstNode* blk = d.unit.get(block_id);
+    if blk == null { return; };
+    u32 ch = blk->first_child;
+    while ch != 0 {
+        if f.returned || f.brk || f.cont { return; };
+        ctb_exec_node(s, a, d, di, ch, env, depth, f);
+        ast::AstNode* cn = d.unit.get(ch);
+        if cn == null { break; };
+        ch = cn->next_sibling;
+    };
+};
+
+void ctb_exec_node(Workspace& s, libAether::v0::alloc::Arena& a, query::Doc& d, i64 di, u32 id, CtEnv& env, u32 depth, CtFlow& f) {
+    if id == 0 || depth > 24 || f.returned || f.brk || f.cont { return; };
+    ast::AstNode* n = d.unit.get(id);
+    if n == null { return; };
+    if n->kind == ast::NodeKind::Block { ctb_exec_block(s, a, d, di, id, env, depth, f); return; };
+    if n->kind == ast::NodeKind::Let {
+        u32 init = n->first_child;
+        CtVal v = ct_fail();
+        if init != 0 { v = ctb_eval_expr(s, a, d, di, init, env, depth + 1); };
+        if v.ok { ct_env_set(env, n->text, v); };
+        return;
+    };
+    if n->kind == ast::NodeKind::Assign {
+        ctb_eval_expr(s, a, d, di, id, env, depth + 1);
+        return;
+    };
+    if n->kind == ast::NodeKind::Return {
+        u32 rid = n->first_child;
+        if rid == 0 { f.v = ct_fail(); f.returned = true; return; };
+        f.v = ctb_eval_expr(s, a, d, di, rid, env, depth + 1);
+        f.returned = true;
+        return;
+    };
+    if n->kind == ast::NodeKind::Break { f.brk = true; return; };
+    if n->kind == ast::NodeKind::Continue { f.cont = true; return; };
+    if n->kind == ast::NodeKind::If {
+        u32 cid = n->first_child;
+        ast::AstNode* cn = d.unit.get(cid);
+        if cn == null { return; };
+        u32 tid = cn->next_sibling;
+        u32 eid = 0;
+        ast::AstNode* tn = d.unit.get(tid);
+        if tn != null { eid = tn->next_sibling; };
+        CtVal cv = ctb_eval_expr(s, a, d, di, cid, env, depth + 1);
+        if !cv.ok { return; };
+        if ct_truthy(cv) {
+            if tid != 0 { ctb_exec_node(s, a, d, di, tid, env, depth + 1, f); };
+        } else {
+            if eid != 0 { ctb_exec_node(s, a, d, di, eid, env, depth + 1, f); };
+        };
+        return;
+    };
+    if n->kind == ast::NodeKind::While {
+        u32 cid = n->first_child;
+        ast::AstNode* cn = d.unit.get(cid);
+        if cn == null { return; };
+        u32 bid = cn->next_sibling;
+        let guard = 0;
+        while guard < 1000 {
+            CtVal cv = ctb_eval_expr(s, a, d, di, cid, env, depth + 1);
+            if !cv.ok || !ct_truthy(cv) { break; };
+            ctb_exec_node(s, a, d, di, bid, env, depth + 1, f);
+            if f.returned { return; };
+            if f.brk { f.brk = false; break; };
+            if f.cont { f.cont = false; };
+            guard = guard + 1;
+        };
+        return;
+    };
+    if n->kind == ast::NodeKind::For {
+        let bits = n->payload;
+        if (bits & u64(8)) != 0 {
+            u32 lo_id = n->first_child;
+            ast::AstNode* lo = d.unit.get(lo_id);
+            if lo == null { return; };
+            u32 hi_id = lo->next_sibling;
+            ast::AstNode* hi = d.unit.get(hi_id);
+            if hi == null { return; };
+            u32 bid = hi->next_sibling;
+            CtVal lv = ctb_eval_expr(s, a, d, di, lo_id, env, depth + 1);
+            CtVal hv = ctb_eval_expr(s, a, d, di, hi_id, env, depth + 1);
+            if !lv.ok || !hv.ok { return; };
+            let x = ct_as_int(lv);
+            let end = ct_as_int(hv);
+            let guard = 0;
+            while x < end && guard < 1000 {
+                ct_env_set(env, n->text, ct_int(x));
+                ctb_exec_node(s, a, d, di, bid, env, depth + 1, f);
+                if f.returned { return; };
+                if f.brk { f.brk = false; break; };
+                if f.cont { f.cont = false; };
+                x = x + 1;
+                guard = guard + 1;
+            };
+            return;
+        };
+        u32 ch = n->first_child;
+        u32 init_id = 0; u32 cond_id = 0; u32 step_id = 0; u32 body_id = 0;
+        if (bits & u64(1)) != 0 { init_id = ch; ast::AstNode* cn = d.unit.get(ch); if cn != null { ch = cn->next_sibling; }; };
+        if (bits & u64(2)) != 0 { cond_id = ch; ast::AstNode* cn = d.unit.get(ch); if cn != null { ch = cn->next_sibling; }; };
+        if (bits & u64(4)) != 0 { step_id = ch; ast::AstNode* cn = d.unit.get(ch); if cn != null { ch = cn->next_sibling; }; };
+        body_id = ch;
+        if init_id != 0 { ctb_exec_node(s, a, d, di, init_id, env, depth + 1, f); };
+        if f.returned { return; };
+        let guard = 0;
+        while guard < 1000 {
+            if cond_id != 0 {
+                CtVal cv = ctb_eval_expr(s, a, d, di, cond_id, env, depth + 1);
+                if !cv.ok || !ct_truthy(cv) { break; };
+            };
+            ctb_exec_node(s, a, d, di, body_id, env, depth + 1, f);
+            if f.returned { return; };
+            if f.brk { f.brk = false; break; };
+            if f.cont { f.cont = false; };
+            if step_id != 0 { ctb_eval_expr(s, a, d, di, step_id, env, depth + 1); };
+            guard = guard + 1;
+        };
+        return;
+    };
+    if n->kind == ast::NodeKind::Switch {
+        u32 vid = n->first_child;
+        ast::AstNode* vn = d.unit.get(vid);
+        if vn == null { return; };
+        CtVal sv = ctb_eval_expr(s, a, d, di, vid, env, depth + 1);
+        if !sv.ok { return; };
+        u32 def_id = 0;
+        u32 ch = vn->next_sibling;
+        while ch != 0 {
+            ast::AstNode* c = d.unit.get(ch);
+            if c == null { break; };
+            if c->kind == ast::NodeKind::DefaultCase {
+                def_id = ch;
+            } else if c->kind == ast::NodeKind::Case {
+                if ctb_label_matches(sv, c->text) {
+                    u32 body = c->first_child;
+                    if body != 0 { ctb_exec_node(s, a, d, di, body, env, depth + 1, f); };
+                    if f.brk { f.brk = false; };
+                    return;
+                };
+            };
+            ch = c->next_sibling;
+        };
+        if def_id != 0 {
+            ast::AstNode* dc = d.unit.get(def_id);
+            if dc != null && dc->first_child != 0 {
+                ctb_exec_node(s, a, d, di, dc->first_child, env, depth + 1, f);
+                if f.brk { f.brk = false; };
+            };
+        };
+        return;
+    };
+    ctb_eval_expr(s, a, d, di, id, env, depth + 1);
+};
+
+libAether::TL::String::View eval_type_fn_expr(query::Doc& d, u32 expr_id, libAether::TL::String::View* names, libAether::TL::String::View* vals, u32* starts, u32* counts, u32* arrays, u32 nb, u32 depth) {
+    if expr_id == 0 || depth > 8 { return esv(); };
+    ast::AstNode* e = d.unit.get(expr_id);
+    if e == null { return esv(); };
+    if e->kind == ast::NodeKind::Ident || e->kind == ast::NodeKind::Path {
+        for (u32 i = 0; i < nb; i = i + 1) {
+            if !seq(e->text, names[i]) { continue; };
+            if arrays[i] != 0 {
+                if counts[i] == 1 { return vals[usize(starts[i])]; };
+                return esv();
+            };
+            return vals[usize(starts[i])];
+        };
+        return esv();
+    };
+    if e->kind == ast::NodeKind::Index {
+        u32 base = e->first_child;
+        if base == 0 { return esv(); };
+        ast::AstNode* bn = d.unit.get(base);
+        if bn == null || (bn->kind != ast::NodeKind::Ident && bn->kind != ast::NodeKind::Path) { return esv(); };
+        u32 ixc = bn->next_sibling;
+        if ixc == 0 { return esv(); };
+        ast::AstNode* ix = d.unit.get(ixc);
+        if ix == null || ix->kind != ast::NodeKind::IntLit { return esv(); };
+        for (u32 i = 0; i < nb; i = i + 1) {
+            if !seq(bn->text, names[i]) { continue; };
+            if arrays[i] == 0 { return esv(); };
+            let pos = usize(ix->payload);
+            if pos >= usize(counts[i]) { return esv(); };
+            return vals[usize(starts[i]) + pos];
+        };
+        return esv();
+    };
+    return esv();
+};
+
+bool resolve_comptime_type_call(Workspace& s, libAether::v0::alloc::Arena& a, query::Doc& d, token::Token t, query::Symbol& sym, libAether::TL::String::View& out) {
+    if !is_comptime_type_decl(sym) { return false; };
+    if t.span.start == sym.start && t.span.end == sym.end { return false; };
+    let fn_id = u32(0);
+    for (u32 ni = 1; ni <= u32(d.unit.len); ni = ni + 1) {
+        ast::AstNode* n = d.unit.get(ni);
+        if n == null { continue; };
+        if n->kind == ast::NodeKind::Function && n->span.start == sym.full_start && n->span.end == sym.full_end && seq(n->text, sym.name) { fn_id = ni; break; };
+    };
+    if fn_id == 0 { return false; };
+    ast::AstNode* fn = d.unit.get(fn_id);
+    if fn == null { return false; };
+    let argc = u32(0);
+    libAether::TL::String::View* args = libAether::v0::alloc::arena_alloc_type<libAether::TL::String::View>(a, 64);
+    let ti = query::token_lower_bound(d, t.span.start);
+    if ti >= d.tokens.len { return false; };
+    if d.tokens.items[ti].span.start != t.span.start { return false; };
+    if ti + 1 < d.tokens.len && d.tokens.items[ti + 1].kind == token::TokenKind::Lt {
+        let depth = 0;
+        let close = usize(0);
+        let k = ti + 1;
+        while k < d.tokens.len {
+            token::TokenKind tk = d.tokens.items[k].kind;
+            if tk == token::TokenKind::Eof { break; };
+            if tk == token::TokenKind::Lt { depth = depth + 1; }
+            else if tk == token::TokenKind::Gt { depth = depth - 1; if depth == 0 { close = k; break; }; };
+            k = k + 1;
+        };
+        if close == 0 { return false; };
+        libAether::TL::String::View raw = libAether::v0::str::slice(d.text, d.tokens.items[ti + 1].span.end, d.tokens.items[close].span.start);
+        let seg = usize(0);
+        let cdepth = 0;
+        let i = usize(0);
+        while i <= raw.length {
+            if i == raw.length {
+                if argc < 64 {
+                    let piece = trim_sv(libAether::v0::str::slice(raw, seg, i));
+                    if piece.length > 0 { args[usize(argc)] = piece; argc = argc + 1; };
+                };
+                break;
+            };
+            u8 c = raw.data[i];
+            if c == '<' || c == '(' || c == '[' || c == '{' { cdepth = cdepth + 1; }
+            else if c == '>' || c == ')' || c == ']' || c == '}' { if cdepth > 0 { cdepth = cdepth - 1; }; }
+            else if c == ',' && cdepth == 0 {
+                if argc < 64 {
+                    let piece = trim_sv(libAether::v0::str::slice(raw, seg, i));
+                    if piece.length > 0 { args[usize(argc)] = piece; argc = argc + 1; };
+                };
+                seg = i + 1;
+            };
+            i = i + 1;
+        };
+    };
+    CtVal* cargs = libAether::v0::alloc::arena_alloc_type<CtVal>(a, 64);
+    if cargs == null { return false; };
+    for (u32 i = 0; i < argc; i = i + 1) { cargs[usize(i)] = ct_str(args[usize(i)]); };
+    CtVal rv = ct_fail();
+    if !ctb_eval_function(s, a, d, -1, u32(fn_id), cargs, argc, 0, rv) { return false; };
+    if !rv.ok || rv.is_int || rv.s.length == 0 { return false; };
+    out = rv.s;
+    return true;
+};
+
+usize export_edge_total(Workspace& s) {
+    usize n = 0;
+    for (usize di = 0; di < s.docs.len; di = di + 1) { n = n + s.docs.data[di].export_count; };
+    return n;
+};
+
+libAether::TL::String::View resolve_export_target(Workspace& s, libAether::v0::alloc::Arena& a, libAether::TL::String::View scope, libAether::TL::String::View path, usize depth) {
+    if depth > export_edge_total(s) || path.length == 0 { return esv(); };
+    let cur = scope;
+    let guard = 0;
+    while guard < 40 {
+        libAether::TL::String::View cand = path;
+        if cur.length > 0 { cand = query::join_qname(s.meta, cur, path); }
+        SymRef r = lookup_pub_qname(s, cand, 1);
+        if r.ok {
+            query::Symbol& sy = s.docs.data[usize(r.doc)].syms[usize(r.sym)];
+            if sy.kind == query::SK_MODULE || sy.kind == query::SK_NAMESPACE { return sy.qname; };
+        };
+        libAether::TL::String::View canon = canonical_export_qname(s, cand, depth + 1);
+        if !seq(canon, cand) {
+            SymRef cr = lookup_pub_qname(s, canon, 1);
+            if cr.ok {
+                query::Symbol& sy2 = s.docs.data[usize(cr.doc)].syms[usize(cr.sym)];
+                if sy2.kind == query::SK_MODULE || sy2.kind == query::SK_NAMESPACE { return sy2.qname; };
+            };
+        };
+        if cur.length == 0 { break; };
+        cur = scope_parent_q(cur);
+        guard = guard + 1;
+    };
+    return esv();
+};
+
+libAether::TL::String::View canonical_export_qname(Workspace& s, libAether::TL::String::View qn, usize depth) {
+    if depth > export_edge_total(s) || qn.length == 0 { return qn; };
+    for (usize di = 0; di < s.docs.len; di = di + 1) {
+        query::Doc& od = s.docs.data[di];
+        for (usize ei = 0; ei < od.export_count; ei = ei + 1) {
+            libAether::TL::String::View es = od.exports[ei].scope;
+            libAether::TL::String::View ep = od.exports[ei].path;
+            libAether::TL::String::View alias = last_qname_seg(ep);
+            libAether::TL::String::View rest = esv();
+            if !export_prefix_match(qn, es, alias, rest) { continue; };
+            if lookup_pub_qname(s, qn, 0).ok { return qn; };
+            libAether::TL::String::View target = resolve_export_target(s, s.meta, es, ep, depth);
+            if target.length == 0 { continue; };
+            libAether::TL::String::View cand = target;
+            if rest.length > 2 { cand = query::join_qname(s.meta, target, libAether::v0::str::slice(rest, 2, rest.length)); };
+            if seq(cand, qn) { continue; };
+            return canonical_export_qname(s, cand, depth + 1);
+        };
+    };
+    return qn;
+};
 // Looks up `name` in `scope`: current document first, then all workspace documents.
 // kind_filter: 0 any, 1 named container, 2 type, 3 function/trait.
 SymRef lookup_scoped_kind(Workspace& s, query::Doc& cur, i64 cur_idx, libAether::TL::String::View name, libAether::TL::String::View scope, u32 kind_filter) {
+    let orig_scope = scope;
+    scope = canonical_export_qname(s, scope, 0);
     for (usize i = 0; i < cur.sym_count; i = i + 1) {
         query::Symbol& sy = cur.syms[i];
         if !seq(sy.name, name) || !seq(sy.scope, scope) { continue; };
@@ -847,6 +1674,14 @@ SymRef lookup_scoped_kind(Workspace& s, query::Doc& cur, i64 cur_idx, libAether:
             return ref_ok(i64(di), i64(k));
         };
     };
+    libAether::TL::String::View cand = name;
+    if scope.length > 0 { cand = query::join_qname(s.meta, scope, name); };
+    libAether::TL::String::View canon = canonical_export_qname(s, cand, 0);
+    if !seq(canon, cand) {
+        SymRef ar = lookup_pub_qname(s, canon, kind_filter);
+        if ar.ok { return ar; };
+    };
+    if !seq(orig_scope, scope) { return ref_none(); };
     return ref_none();
 };
 
@@ -865,7 +1700,7 @@ libAether::TL::String::View clean_type_text(libAether::TL::String::View t) {
         changed = false;
         while r.length > 0 && (r.data[0] == 32 || r.data[0] == 9) { r = libAether::v0::str::slice(r, 1, r.length); changed = true; };
         while r.length > 0 {
-            let c = u8(r.data[r.length - 1]);
+            let c = u8(r.data[r.length - 1])!;
             if c == 32 || c == 9 || c == 42 || c == 38 || c == 41 { r = libAether::v0::str::slice(r, 0, r.length - 1); changed = true; }
             else { break; };
         };
@@ -875,7 +1710,7 @@ libAether::TL::String::View clean_type_text(libAether::TL::String::View t) {
         else if sv_starts(r, "pub ") { r = libAether::v0::str::slice(r, 4, r.length); changed = true; };
     };
     for (usize i = 0; i < r.length; i = i + 1) {
-        let c = u8(r.data[i]);
+        let c = u8(r.data[i])!;
         if c == 60 || c == 91 || c == 40 { return libAether::v0::str::slice(r, 0, i); };
     };
     return r;
@@ -919,6 +1754,13 @@ pub SymRef resolve_type_symbol(Workspace& s, query::Doc& cur, i64 cur_idx, libAe
     if ty.length == 0 { return ref_none(); };
     SymRef ex = lookup_type_qname(s, cur, cur_idx, ty);
     if ex.ok { return ex; };
+    if !ex.ok {
+        libAether::TL::String::View canon = canonical_export_qname(s, ty, 0);
+        if !seq(canon, ty) {
+            SymRef ar = lookup_pub_qname(s, canon, 2);
+            if ar.ok { return ar; }
+        }
+    };
     let name = last_qname_seg(ty);
     let pstart = usize(0);
     for (usize i = 0; i + 1 < ty.length; i = i + 1) {
@@ -959,6 +1801,7 @@ pub SymRef resolve_chain_range(Workspace& s, query::Doc& d, i64 doc_idx, usize s
     if d.tokens.items[start_tok].kind != token::TokenKind::Ident { return ref_none(); };
     SymRef cur = lookup_scoped_kind(s, d, doc_idx, d.tokens.items[start_tok].text, esv(), 1);
     if !cur.ok { return cur; };
+    let via_export = false;
     let k = start_tok + 2;
     while k <= end_tok {
         let cont = k < end_tok || container_final;
@@ -966,8 +1809,13 @@ pub SymRef resolve_chain_range(Workspace& s, query::Doc& d, i64 doc_idx, usize s
         if cont { filter = 1; };
         query::Doc& cd = s.docs.data[usize(cur.doc)];
         query::Symbol& ps = cd.syms[usize(cur.sym)];
+        libAether::TL::String::View req_q = query::join_qname(s.meta, ps.qname, d.tokens.items[k].text);
         cur = lookup_scoped_kind(s, s.docs.data[usize(doc_idx)], doc_idx, d.tokens.items[k].text, ps.qname, filter);
         if !cur.ok { return cur; };
+        query::Doc& rd = s.docs.data[usize(cur.doc)];
+        query::Symbol& rs = rd.syms[usize(cur.sym)];
+        if !seq(rs.qname, req_q) { via_export = true; };
+        if via_export && (rs.flags & query::SF_PUB) == 0 { return ref_none(); };
         k = k + 2;
     };
     return cur;
@@ -1041,6 +1889,56 @@ libAether::TL::String::View enclosing_type_qname(query::Doc& d, u32 off) {
     return q;
 };
 
+SymRef resolve_type_or_alias(Workspace& s, query::Doc& cur, i64 cur_idx, libAether::TL::String::View tq, u32 depth) {
+    if depth > 8 || tq.length == 0 { return ref_none(); };
+    SymRef tr = resolve_type_symbol(s, cur, cur_idx, tq);
+    if tr.ok { return tr; };
+    let ty = clean_type_text(tq);
+    let name = last_qname_seg(ty);
+    if name.length == 0 { return ref_none(); };
+    for (usize i = 0; i < cur.sym_count; i = i + 1) {
+        query::Symbol& sy = cur.syms[i];
+        if is_comptime_type_decl(sy) && (seq(sy.name, name) || seq(sy.qname, ty)) { return ref_ok(cur_idx, i64(i)); };
+    };
+    for (usize di = 0; di < s.docs.len; di = di + 1) {
+        if i64(di) == cur_idx { continue; };
+        query::Doc& od = s.docs.data[di];
+        for (usize i = 0; i < od.sym_count; i = i + 1) {
+            query::Symbol& sy = od.syms[i];
+            if is_comptime_type_decl(sy) && (seq(sy.name, name) || seq(sy.qname, ty)) { return ref_ok(i64(di), i64(i)); };
+        };
+    };
+    return ref_none();
+};
+
+pub libAether::TL::String::View type_owner_qname(Workspace& s, query::Doc& d, i64 di, query::Symbol& sy, u32 depth) {
+    if depth > 8 { return esv(); };
+    if is_type_kind(sy.kind) || sy.kind == query::SK_EXTENSION || sy.kind == query::SK_TRAIT { return sy.qname; };
+    if is_comptime_type_decl(sy) {
+        u32 fn_id = ctb_fn_node(d, sy);
+        if fn_id == 0 { return esv(); };
+        CtVal rv = ct_fail();
+        if !ctb_eval_function(s, s.meta, d, di, fn_id, null, 0, 0, rv) { return esv(); };
+        if !rv.ok || rv.is_int || rv.s.length == 0 { return esv(); };
+        SymRef tr = resolve_type_or_alias(s, d, di, rv.s, depth + 1);
+        if !tr.ok || tr.doc < 0 || usize(tr.doc) >= s.docs.len { return esv(); };
+        query::Doc& td = s.docs.data[usize(tr.doc)];
+        if tr.sym < 0 || usize(tr.sym) >= td.sym_count { return esv(); };
+        return type_owner_qname(s, td, tr.doc, td.syms[usize(tr.sym)], depth + 1);
+    };
+    if sy.kind == query::SK_VARIABLE || sy.kind == query::SK_FIELD || sy.kind == query::SK_PROPERTY || sy.kind == query::SK_PARAM {
+        let ty = symbol_type_text(sy);
+        if ty.length == 0 || sv_starts(sy.detail, "let ") { ty = let_type_text(s, d, di, sy); };
+        if ty.length == 0 { return esv(); };
+        SymRef tr = resolve_type_or_alias(s, d, di, ty, depth + 1);
+        if !tr.ok || tr.doc < 0 || usize(tr.doc) >= s.docs.len { return esv(); };
+        query::Doc& td = s.docs.data[usize(tr.doc)];
+        if tr.sym < 0 || usize(tr.sym) >= td.sym_count { return esv(); };
+        return type_owner_qname(s, td, tr.doc, td.syms[usize(tr.sym)], depth + 1);
+    };
+    return esv();
+};
+
 SymRef lookup_member_in_extensions(Workspace& s, query::Doc& cur, i64 cur_idx, libAether::TL::String::View owner_qname, libAether::TL::String::View name) {
     let oname = last_qname_seg(owner_qname);
     for (usize di = 0; di < s.docs.len; di = di + 1) {
@@ -1080,6 +1978,164 @@ SymRef lookup_member_in_extensions(Workspace& s, query::Doc& cur, i64 cur_idx, l
     return ref_none();
 };
 
+SymRef ext_find_named(Workspace& s, libAether::TL::String::View name) {
+    for (usize di = 0; di < s.docs.len; di = di + 1) {
+        query::Doc& od = s.docs.data[di];
+        for (usize i = 0; i < od.sym_count; i = i + 1) {
+            query::Symbol& sy = od.syms[i];
+            if sy.kind == query::SK_EXTENSION && seq(sy.name, name) { return ref_ok(i64(di), i64(i)); };
+        };
+    };
+    return ref_none();
+};
+
+// Docs from an extension symbol: the extension itself or one of its members.
+libAether::TL::String::View ext_doc_ref(Workspace& s, SymRef ex, libAether::TL::String::View member_name, bool type_level) {
+    if !ex.ok || ex.doc < 0 || usize(ex.doc) >= s.docs.len { return esv(); };
+    query::Doc& ed = s.docs.data[usize(ex.doc)];
+    if ex.sym < 0 || usize(ex.sym) >= ed.sym_count { return esv(); };
+    query::Symbol& es = ed.syms[usize(ex.sym)];
+    if es.kind != query::SK_EXTENSION { return esv(); };
+    if type_level { return es.doc; };
+    for (usize k = 0; k < ed.sym_count; k = k + 1) {
+        query::Symbol& m = ed.syms[k];
+        if !seq(m.scope, es.qname) || !seq(m.name, member_name) { continue; };
+        if m.kind != query::SK_FUNCTION && m.kind != query::SK_PROPERTY && m.kind != query::SK_FIELD { continue; };
+        if m.doc.length > 0 { return m.doc; };
+    };
+    return esv();
+};
+
+bool ext_target_is(libAether::TL::String::View raw, libAether::TL::String::View tq, libAether::TL::String::View tname) {
+    let clean = clean_type_text(trim_sv(raw));
+    if seq(clean, tq) || seq(clean, tname) { return true; };
+    if seq(last_qname_seg(clean), tname) { return true; };
+    return false;
+};
+
+// Find docs from extensions applied with `extend Target by Ext;`.
+libAether::TL::String::View ext_doc_from_extends(Workspace& s, libAether::TL::String::View tq, libAether::TL::String::View tname, libAether::TL::String::View member_name, bool type_level) {
+    for (usize di = 0; di < s.docs.len; di = di + 1) {
+        query::Doc& od = s.docs.data[di];
+        for (usize j = 1; j + 2 < od.tokens.len; j = j + 1) {
+            token::Token et = od.tokens.items[j];
+            if et.kind != token::TokenKind::Ident || !seqc(et.text, "extend") { continue; };
+            let by = j + 1;
+            let found_by = false;
+            while by < od.tokens.len && by < j + 24 {
+                token::TokenKind bk = od.tokens.items[by].kind;
+                if bk == token::TokenKind::Semi || bk == token::TokenKind::Eof || bk == token::TokenKind::LBrace { break; };
+                if bk == token::TokenKind::Ident && seqc(od.tokens.items[by].text, "by") { found_by = true; break; };
+                by = by + 1;
+            };
+            if !found_by || by <= j + 1 { continue; };
+            let tgt = libAether::v0::str::slice(od.text, et.span.end, od.tokens.items[by].span.start);
+            if !ext_target_is(tgt, tq, tname) { continue; };
+            let k = by + 1;
+            while k < od.tokens.len {
+                token::TokenKind kk = od.tokens.items[k].kind;
+                if kk == token::TokenKind::Semi || kk == token::TokenKind::Eof { break; };
+                if kk == token::TokenKind::Ident {
+                    let e_end = k;
+                    while e_end + 2 < od.tokens.len && od.tokens.items[e_end + 1].kind == token::TokenKind::ColonColon && od.tokens.items[e_end + 2].kind == token::TokenKind::Ident { e_end = e_end + 2; };
+                    SymRef ex = resolve_chain_loose(s, od, i64(di), k, e_end);
+                    if ex.ok {
+                        let d = ext_doc_ref(s, ex, member_name, type_level);
+                        if d.length > 0 { return d; };
+                    };
+                    k = e_end + 1;
+                } else { k = k + 1; };
+            };
+        };
+    };
+    return esv();
+};
+
+// Find docs from extension bounds on a type parameter, for example `<T: Bar>`.
+libAether::TL::String::View ext_doc_from_bound(Workspace& s, query::Doc& sd, query::Symbol& tp, libAether::TL::String::View member_name, bool type_level) {
+    let ds = u32(0);
+    let de = u32(0);
+    let found = false;
+    for (usize i = 0; i < sd.sym_count && !found; i = i + 1) {
+        query::Symbol& sy = sd.syms[i];
+        if !seq(sy.qname, tp.scope) { continue; };
+        if sy.full_start <= tp.start && tp.end <= sy.full_end {
+            ds = sy.full_start; de = sy.full_end; found = true;
+        };
+    };
+    if !found { return esv(); };
+    usize i = query::token_lower_bound(sd, ds);
+    while i + 1 < sd.tokens.len {
+        token::Token t = sd.tokens.items[i];
+        if t.span.start >= de { break; };
+        if t.kind == token::TokenKind::Ident && t.span.start == tp.start && t.span.end == tp.end && sd.tokens.items[i + 1].kind == token::TokenKind::Colon {
+            let j = i + 2;
+            let pd = i32(0);
+            while j < sd.tokens.len {
+                token::Token bt = sd.tokens.items[j];
+                if bt.span.start >= de { break; };
+                token::TokenKind bk = bt.kind;
+                if bk == token::TokenKind::LParen { pd = pd + 1; j = j + 1; continue; };
+                if bk == token::TokenKind::RParen {
+                    if pd > 0 { pd = pd - 1; j = j + 1; continue; }
+                    break;
+                };
+                if pd == 0 && (bk == token::TokenKind::Comma || bk == token::TokenKind::Gt) { break; };
+                if bk == token::TokenKind::Ident && !seqc(bt.text, "type") {
+                    SymRef ex = ext_find_named(s, bt.text);
+                    if ex.ok {
+                        let d = ext_doc_ref(s, ex, member_name, type_level);
+                        if d.length > 0 { return d; };
+                    };
+                };
+                j = j + 1;
+            };
+            return esv();
+        };
+        i = i + 1;
+    };
+    return esv();
+};
+
+libAether::TL::String::View ext_doc_from_type_params(Workspace& s, query::Doc& sd, query::Symbol& sym, libAether::TL::String::View member_name, bool type_level) {
+    for (usize i = 0; i < sd.sym_count; i = i + 1) {
+        query::Symbol& tp = sd.syms[i];
+        if tp.kind != query::SK_TYPE_PARAM || !seq(tp.scope, sym.qname) { continue; };
+        let d = ext_doc_from_bound(s, sd, tp, member_name, type_level);
+        if d.length > 0 { return d; };
+    };
+    return esv();
+};
+
+// Effective hover/completion doc for a symbol. Own doc wins; otherwise the
+// applied extension (explicit `extend` or template bound) supplies the doc.
+pub libAether::TL::String::View symbol_doc_fallback(Workspace& s, query::Doc& sd, query::Symbol& sym) {
+    if sym.doc.length > 0 { return sym.doc; };
+    if sym.kind == query::SK_CLASS || sym.kind == query::SK_STRUCT || sym.kind == query::SK_ENUM {
+        let d = ext_doc_from_extends(s, sym.qname, sym.name, esv(), true);
+        if d.length > 0 { return d; };
+        return ext_doc_from_type_params(s, sd, sym, esv(), true);
+    };
+    if sym.kind == query::SK_TYPE_PARAM {
+        return ext_doc_from_bound(s, sd, sym, esv(), true);
+    };
+    if sym.scope.length > 0 && (sym.kind == query::SK_FUNCTION || sym.kind == query::SK_FIELD || sym.kind == query::SK_PROPERTY || sym.kind == query::SK_ENUM_MEMBER) {
+        let d = ext_doc_from_extends(s, sym.scope, last_qname_seg(sym.scope), sym.name, false);
+        if d.length > 0 { return d; };
+        for (usize di = 0; di < s.docs.len; di = di + 1) {
+            query::Doc& od = s.docs.data[di];
+            for (usize i = 0; i < od.sym_count; i = i + 1) {
+                query::Symbol& sy = od.syms[i];
+                if sy.kind != query::SK_CLASS && sy.kind != query::SK_STRUCT && sy.kind != query::SK_ENUM { continue; };
+                if !seq(sy.qname, sym.scope) { continue; };
+                let d2 = ext_doc_from_type_params(s, od, sy, sym.name, false);
+                if d2.length > 0 { return d2; };
+            };
+        };
+    };
+    return esv();
+};
+
 SymRef lookup_member(Workspace& s, query::Doc& cur, i64 cur_idx, libAether::TL::String::View owner_qname, libAether::TL::String::View name) {
     SymRef r = lookup_scoped_kind(s, cur, cur_idx, name, owner_qname, 0);
     if r.ok { return r; };
@@ -1094,6 +2150,32 @@ pub SymRef resolve_ref(Workspace& s, query::Doc& d, usize ti, u32 off, i64 doc_i
     if at >= 0 { return ref_ok(doc_idx, at); };
     if ti >= 2 {
         token::TokenKind pk = d.tokens.items[ti - 1].kind;
+        token::TokenKind pk2 = token::TokenKind::Bof;
+        if ti >= 2 { pk2 = d.tokens.items[ti - 2].kind; };
+        if pk == token::TokenKind::ColonColon && ti >= 2 && pk2 == token::TokenKind::Gt {
+            // Generic owner: `Result<u32, E>::Value` or `Option<u32>::Empty`.
+            let depth = i32(0);
+            let j = ti - 2;
+            let found = false;
+            while j > 0 {
+                j = j - 1;
+                token::TokenKind jk = d.tokens.items[j].kind;
+                if jk == token::TokenKind::Gt { depth = depth + 1; }
+                else if jk == token::TokenKind::Lt { depth = depth - 1; if depth <= 0 { found = true; break; }; };
+            };
+            if found && j > 0 && d.tokens.items[j - 1].kind == token::TokenKind::Ident {
+                SymRef gr = resolve_ref(s, d, j - 1, off, doc_idx);
+                if gr.ok {
+                    query::Doc& gd = s.docs.data[usize(gr.doc)];
+                    query::Symbol& gs = gd.syms[usize(gr.sym)];
+                    let gq = type_owner_qname(s, gd, gr.doc, gs, 0);
+                    if gq.length > 0 {
+                        SymRef mr = lookup_member(s, d, doc_idx, gq, t.text);
+                        if mr.ok { return mr; };
+                    };
+                };
+            };
+        };
         if pk == token::TokenKind::ColonColon {
             usize start = colon_chain_start(d, ti);
             return resolve_chain_range(s, d, doc_idx, start, ti, false);
@@ -1110,14 +2192,7 @@ pub SymRef resolve_ref(Workspace& s, query::Doc& d, usize ti, u32 off, i64 doc_i
                         query::Doc& rd = s.docs.data[usize(rr.doc)];
                         query::Symbol& rs = rd.syms[usize(rr.sym)];
                         if rs.kind == query::SK_VARIABLE && rs.anon_c8 && sv_starts(rs.detail, "anonymous type ") { owner_q = rs.qname; }
-                        else if is_type_kind(rs.kind) || rs.kind == query::SK_EXTENSION || rs.kind == query::SK_TRAIT { owner_q = rs.qname; }
-                        else {
-                            let ty = symbol_type_text(rs);
-                            if ty.length > 0 {
-                                SymRef tr = resolve_type_symbol(s, rd, rr.doc, ty);
-                                if tr.ok { owner_q = s.docs.data[usize(tr.doc)].syms[usize(tr.sym)].qname; };
-                            };
-                        };
+                        else { owner_q = type_owner_qname(s, rd, rr.doc, rs, 0); };
                     };
                 };
             };
@@ -1164,6 +2239,17 @@ pub SymRef resolve_ref(Workspace& s, query::Doc& d, usize ti, u32 off, i64 doc_i
         for (usize i = 0; i < d.sym_count; i = i + 1) {
             query::Symbol& sy = d.syms[i];
             if seq(sy.name, t.text) && (sy.kind == query::SK_FUNCTION || sy.kind == query::SK_TRAIT) { return ref_ok(doc_idx, i64(i)); };
+        };
+    };
+    for (usize i = 0; i < d.sym_count; i = i + 1) {
+        query::Symbol& sy = d.syms[i];
+        if seq(sy.name, t.text) && is_comptime_type_decl(sy) { return ref_ok(doc_idx, i64(i)); };
+    };
+    for (usize di = 0; di < s.docs.len; di = di + 1) {
+        query::Doc& od = s.docs.data[di];
+        for (usize i = 0; i < od.sym_count; i = i + 1) {
+            query::Symbol& sy = od.syms[i];
+            if seq(sy.name, t.text) && is_comptime_type_decl(sy) { return ref_ok(i64(di), i64(i)); };
         };
     };
     for (usize i = 0; i < d.sym_count; i = i + 1) {

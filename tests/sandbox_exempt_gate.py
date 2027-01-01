@@ -99,7 +99,7 @@ def module_intervals(text, stripped, depths):
 
 def parse_exempt_sources():
     attrs = []
-    for base in (ROOT / "code", ROOT / "include"):
+    for base in (ROOT / "code", ROOT / "include", ROOT / "libs" / "libAether" / "0.4.0"):
         for path in sorted(base.rglob("*.xpp")):
             text = path.read_text(encoding="utf-8", errors="replace")
             if "@sandbox_exempt" not in text:

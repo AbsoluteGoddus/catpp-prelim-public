@@ -3,7 +3,7 @@
 Status: `[proposed]`. We build only after the plan is settled.
 
 Note: rXPP is retired and is no longer part of the build or tests. The
-build uses the stored Catpp binary in `../catpp_binaries` and Catpp builds
+build uses the stored Catpp binary in the binary store and Catpp builds
 itself. Older rXPP steps below are historical.
 
 ## Principle

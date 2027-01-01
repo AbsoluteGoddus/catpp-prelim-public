@@ -12,11 +12,11 @@ pub bool mono_text_int(libAether::TL::String::View s, i64& out) {
     if t.length == 0 { return false; };
     usize i = 0;
     let neg = false;
-    if u8(t.data[0]) == 45 { neg = true; i = 1; };
+    if u8(t.data[0])! == 45 { neg = true; i = 1; };
     if i >= t.length { return false; };
     i64 v = 0;
     while i < t.length {
-        u8 c = u8(t.data[i]);
+        u8 c = u8(t.data[i])!;
         if c < 48 || c > 57 { return false; };
         v = v * 10 + i64(c - 48);
         i = i + 1;
@@ -35,7 +35,7 @@ pub class Comptime {
     public:
     void skip() {
         using this;
-        while pos < s.length && (u8(s.data[pos]) == 32 || u8(s.data[pos]) == 9) { pos = pos + 1; };
+        while pos < s.length && (u8(s.data[pos])! == 32 || u8(s.data[pos])! == 9) { pos = pos + 1; };
 };
 
     bool peek(libAether::TL::String::View op) {
@@ -43,7 +43,7 @@ pub class Comptime {
         this.skip();
     if pos + op.length > s.length { return false; };
     for (usize i = 0; i < op.length; i = i + 1) {
-        if u8(s.data[pos + i]) != u8(op.data[i]) { return false; };
+        if u8(s.data[pos + i])! != u8(op.data[i])! { return false; };
     };
     return true;
 };
@@ -131,12 +131,12 @@ pub class Comptime {
         using this;
         this.skip();
     if pos >= s.length { return false; };
-    if u8(s.data[pos]) == 40 {
+    if u8(s.data[pos])! == 40 {
         pos = pos + 1;
         i64 r = 0;
         if !this.or_(r) { return false; };
         this.skip();
-        if pos >= s.length || u8(s.data[pos]) != 41 { return false; };
+        if pos >= s.length || u8(s.data[pos])! != 41 { return false; };
         pos = pos + 1;
         out = r;
         return true;
@@ -144,11 +144,11 @@ pub class Comptime {
     if this.peek(sv_lit("true")) { pos = pos + 4; out = 1; return true; };
     if this.peek(sv_lit("false")) { pos = pos + 5; out = 0; return true; };
     let neg = false;
-    if u8(s.data[pos]) == 45 { neg = true; pos = pos + 1; };
+    if u8(s.data[pos])! == 45 { neg = true; pos = pos + 1; };
     usize st = pos;
     i64 v = 0;
     while pos < s.length {
-        u8 c = u8(s.data[pos]);
+        u8 c = u8(s.data[pos])!;
         if c >= 48 && c <= 57 { v = v * 10 + i64(c - 48); pos = pos + 1; } else { break; };
     };
     if pos == st { return false; };
@@ -186,13 +186,138 @@ pub libAether::TL::String::View mono_fold_text(libAether::v0::alloc::Arena& a, l
     return b.view();
 };
 
+libAether::TL::String::View where_scan_top(libAether::TL::String::View s, libAether::TL::String::View op, usize& at) {
+    i32 depth = 0;
+    usize i = 0;
+    while i + op.length <= s.length {
+        u8 c = u8(s.data[i])!;
+        if c == 40 { depth = depth + 1; i = i + 1; continue; };
+        if c == 41 { if depth > 0 { depth = depth - 1; }; i = i + 1; continue; };
+        if depth == 0 && i + op.length <= s.length {
+            let hit = true;
+            for (usize k = 0; k < op.length; k = k + 1) { if u8(s.data[i + k])! != u8(op.data[k])! { hit = false; break; }; };
+            if hit { at = i; return s; };
+        };
+        i = i + 1;
+    };
+    return libAether::v0::str::slice(s, 0, 0);
+};
+
+bool where_is_int_text(libAether::TL::String::View s, i64& out) {
+    libAether::TL::String::View t = proc_trim(s);
+    if t.length == 0 { return false; };
+    usize i = 0;
+    let neg = false;
+    if u8(t.data[0])! == 45 { neg = true; i = 1; };
+    if i >= t.length { return false; };
+    i64 v = 0;
+    while i < t.length {
+        u8 c = u8(t.data[i])!;
+        if c < 48 || c > 57 { return false; };
+        v = v * 10 + i64(c - 48);
+        i = i + 1;
+    };
+    out = neg ? 0 - v : v;
+    return true;
+};
+
+pub i64 where_eval_text(libAether::TL::String::View raw) {
+    libAether::TL::String::View s = proc_trim(raw);
+    if s.length == 0 { return 0; };
+    while s.length >= 2 && u8(s.data[0])! == 40 && u8(s.data[s.length - 1])! == 41 {
+        // Strip outer parentheses only when they match each other.
+        i32 d = 0;
+        let wrapped = true;
+        for (usize i = 0; i < s.length; i = i + 1) {
+            u8 c = u8(s.data[i])!;
+            if c == 40 { d = d + 1; }
+            else if c == 41 { d = d - 1; if d == 0 && i + 1 < s.length { wrapped = false; break; }; };
+        };
+        if !wrapped { break; };
+        s = proc_trim(libAether::v0::str::slice(s, 1, s.length - 1));
+    };
+    usize at = 0;
+    if where_scan_top(s, libAether::v0::str::from_cstr("||"), at).length > 0 {
+        i64 l = where_eval_text(libAether::v0::str::slice(s, 0, at));
+        i64 r = where_eval_text(libAether::v0::str::slice(s, at + 2, s.length));
+        return (l != 0 || r != 0) ? 1 : 0;
+    };
+    if where_scan_top(s, libAether::v0::str::from_cstr("&&"), at).length > 0 {
+        i64 l = where_eval_text(libAether::v0::str::slice(s, 0, at));
+        i64 r = where_eval_text(libAether::v0::str::slice(s, at + 2, s.length));
+        return (l != 0 && r != 0) ? 1 : 0;
+    };
+    if where_scan_top(s, libAether::v0::str::from_cstr("=="), at).length > 0 {
+        libAether::TL::String::View l = proc_trim(libAether::v0::str::slice(s, 0, at));
+        libAether::TL::String::View r = proc_trim(libAether::v0::str::slice(s, at + 2, s.length));
+        i64 li = 0; i64 ri = 0;
+        let ln = where_is_int_text(l, li); let rn = where_is_int_text(r, ri);
+        if ln && rn { return li == ri ? 1 : 0; };
+        return libAether::v0::str::eq(l, r) ? 1 : 0;
+    };
+    if where_scan_top(s, libAether::v0::str::from_cstr("!="), at).length > 0 {
+        libAether::TL::String::View l = proc_trim(libAether::v0::str::slice(s, 0, at));
+        libAether::TL::String::View r = proc_trim(libAether::v0::str::slice(s, at + 2, s.length));
+        i64 li = 0; i64 ri = 0;
+        let ln = where_is_int_text(l, li); let rn = where_is_int_text(r, ri);
+        if ln && rn { return li != ri ? 1 : 0; };
+        return libAether::v0::str::eq(l, r) ? 0 : 1;
+    };
+    if where_scan_top(s, libAether::v0::str::from_cstr("<="), at).length > 0 {
+        i64 l = 0; i64 r = 0;
+        if where_is_int_text(libAether::v0::str::slice(s, 0, at), l) && where_is_int_text(libAether::v0::str::slice(s, at + 2, s.length), r) { return l <= r ? 1 : 0; };
+        return 0;
+    };
+    if where_scan_top(s, libAether::v0::str::from_cstr(">="), at).length > 0 {
+        i64 l = 0; i64 r = 0;
+        if where_is_int_text(libAether::v0::str::slice(s, 0, at), l) && where_is_int_text(libAether::v0::str::slice(s, at + 2, s.length), r) { return l >= r ? 1 : 0; };
+        return 0;
+    };
+    if where_scan_top(s, libAether::v0::str::from_cstr("<"), at).length > 0 {
+        i64 l = 0; i64 r = 0;
+        if where_is_int_text(libAether::v0::str::slice(s, 0, at), l) && where_is_int_text(libAether::v0::str::slice(s, at + 1, s.length), r) { return l < r ? 1 : 0; };
+        return 0;
+    };
+    if where_scan_top(s, libAether::v0::str::from_cstr(">"), at).length > 0 {
+        i64 l = 0; i64 r = 0;
+        if where_is_int_text(libAether::v0::str::slice(s, 0, at), l) && where_is_int_text(libAether::v0::str::slice(s, at + 1, s.length), r) { return l > r ? 1 : 0; };
+        return 0;
+    };
+    if u8(s.data[0])! == 33 { return where_eval_text(libAether::v0::str::slice(s, 1, s.length)) == 0 ? 1 : 0; };
+    if text::sv_eq_cstr(s, "true") { return 1; };
+    if text::sv_eq_cstr(s, "false") { return 0; };
+    i64 v = 0;
+    if where_is_int_text(s, v) { return v != 0 ? 1 : 0; };
+    return 0;
+};
+
+pub libAether::TL::String::View mono_node_where_cond(ast::AstUnit& unit, u32 fn_id) {
+    ast::AstNode* fn = unit.get(fn_id);
+    if fn == null { return sv_empty(); };
+    u32 ch = fn->first_child;
+    while ch != 0 {
+        ast::AstNode* cn = unit.get(ch);
+        if cn == null { break; };
+        if cn->kind == ast::NodeKind::Where { return cn->text; };
+        ch = cn->next_sibling;
+    };
+    return sv_empty();
+};
+
+pub bool mono_where_false(ast::AstUnit& unit, u32 fn_id, libAether::v0::alloc::Arena& a, process::MonoSubst* subs, usize nsubs) {
+    libAether::TL::String::View cond = mono_node_where_cond(unit, fn_id);
+    if cond.length == 0 { return false; };
+    libAether::TL::String::View sub = mono_subst(a, cond, subs, nsubs);
+    return where_eval_text(sub) == 0;
+};
+
 // Evaluates a substituted constant AST expression (integers, bools, unary and
 // binary operators). Returns false when the node is not a constant.
 pub bool mono_eval_ast(ast::AstUnit& unit, u32 id, i64& out) {
     ast::AstNode* n = unit.get(id);
     if n == null { return false; };
     if n->kind == ast::NodeKind::IntLit || n->kind == ast::NodeKind::CharLit || n->kind == ast::NodeKind::BoolLit {
-        out = i64(n->payload);
+        out = i64(n->payload)!;
         return true;
     };
     if n->kind == ast::NodeKind::Unary {
@@ -213,7 +338,7 @@ pub bool mono_eval_ast(ast::AstUnit& unit, u32 id, i64& out) {
                 if tan != null && tan->kind == ast::NodeKind::TypeArg {
                     libAether::TL::String::View t = proc_trim(tan->text);
                     for (usize i = 0; i < usize(t.length); i = i + 1) {
-                        if u8(t.data[i]) == 40 {
+                        if u8(t.data[i])! == 40 {
                             libAether::TL::String::View ret = proc_trim(libAether::v0::str::slice(t, 0, i));
                             if text::sv_eq_cstr(ret, "void") { out = 1; } else { out = 0; };
                             return true;
@@ -228,13 +353,24 @@ pub bool mono_eval_ast(ast::AstUnit& unit, u32 id, i64& out) {
     };
     if n->kind == ast::NodeKind::Binary {
         if n->first_child == 0 { return false; };
+        libAether::TL::String::View op = proc_trim(n->text);
         ast::AstNode* l = unit.get(n->first_child);
-        if l == null || l->next_sibling == 0 { return false; };
+        if l == null { return false; };
+        if text::sv_eq_cstr(op, "?:") {
+            u32 then_id = l->next_sibling;
+            ast::AstNode* tn = unit.get(then_id);
+            if tn == null { return false; };
+            u32 else_id = tn->next_sibling;
+            i64 c = 0;
+            if !mono_eval_ast(unit, n->first_child, c) { return false; };
+            if c != 0 { return mono_eval_ast(unit, then_id, out); };
+            return mono_eval_ast(unit, else_id, out);
+        };
+        if l->next_sibling == 0 { return false; };
         i64 x = 0;
         i64 y = 0;
         if !mono_eval_ast(unit, n->first_child, x) { return false; };
         if !mono_eval_ast(unit, l->next_sibling, y) { return false; };
-        libAether::TL::String::View op = proc_trim(n->text);
         if text::sv_eq_cstr(op, "+") { out = x + y; return true; };
         if text::sv_eq_cstr(op, "-") { out = x - y; return true; };
         if text::sv_eq_cstr(op, "*") { out = x * y; return true; };
@@ -259,7 +395,7 @@ pub libAether::TL::String::View mono_qualify_arg(process::Program& prog, libAeth
     libAether::TL::String::View t = proc_trim(arg);
     if t.length == 0 { return t; };
     for (usize i = 0; i < t.length; i = i + 1) {
-        u8 c = u8(t.data[i]);
+        u8 c = u8(t.data[i])!;
         if c == 60 || c == 40 || c == 41 || c == 62 { return t; };
     };
     i32 hit = prog.resolve_name(a, scope, t);
@@ -370,6 +506,10 @@ pub u32 mono_clone(ast::AstUnit& unit, libAether::v0::alloc::Arena& a, u32 id, p
     copy.first_child = 0;
     copy.last_child = 0;
     copy.next_sibling = 0;
+    let fn_absent = false;
+    if copy.kind == ast::NodeKind::Function && mono_node_where_cond(unit, id).length > 0 {
+        if mono_where_false(unit, id, a, subs, nsubs) { fn_absent = true; copy.flags.where_absent = true; };
+    };
     if nsubs > 0 {
         switch (copy.kind) {
             ast::NodeKind::Function: { copy.text2 = mono_subst(a, copy.text2, subs, nsubs); break; };
@@ -441,6 +581,7 @@ pub u32 mono_clone(ast::AstUnit& unit, libAether::v0::alloc::Arena& a, u32 id, p
         ast::AstNode* oldn = unit.get(ch);
         if oldn == null { break; };
         u32 next = oldn->next_sibling;
+        if fn_absent && oldn->kind == ast::NodeKind::Block { ch = next; continue; };
         u32 cid = mono_clone(unit, a, ch, subs, nsubs);
         if cid == 0 { break; };
         ast::AstNode* cn = unit.get(cid);
@@ -544,6 +685,283 @@ pub u32 mono_clone_node(ast::AstUnit& unit, libAether::v0::alloc::Arena& a, u32 
 };
 
 // Instantiates a generic function (or generic method) for `targs` and caches it.
+usize mono_list_count(libAether::TL::String::View joined) {
+    libAether::TL::String::View t = proc_trim(joined);
+    if t.length == 0 { return 0; };
+    usize n = 1;
+    usize i = 0;
+    i32 depth = 0;
+    while i < t.length {
+        u8 c = u8(t.data[i])!;
+        if c == 60 || c == 40 || c == 123 || c == 91 { depth = depth + 1; }
+        else if c == 62 || c == 41 || c == 125 || c == 93 { if depth > 0 { depth = depth - 1; }; }
+        else if c == 44 && depth == 0 { n = n + 1; };
+        i = i + 1;
+    };
+    return n;
+};
+
+bool mono_text_top_comma(libAether::TL::String::View t) {
+    usize i = 0;
+    i32 depth = 0;
+    while i < t.length {
+        u8 c = u8(t.data[i])!;
+        if c == 60 || c == 40 || c == 123 || c == 91 { depth = depth + 1; }
+        else if c == 62 || c == 41 || c == 125 || c == 93 { if depth > 0 { depth = depth - 1; }; }
+        else if c == 44 && depth == 0 { return true; };
+        i = i + 1;
+    };
+    return false;
+};
+
+// Expands `Ts args` params in a cloned generic function into concrete params
+// and rewrites `args[i]`, `args.length` and `args...` in the clone body.
+void mono_pack_walk(ast::AstUnit& unit, libAether::v0::alloc::Arena& a, u32 id, libAether::TL::String::View pname, libAether::TL::String::View* names, usize n) {
+    ast::AstNode* node = unit.get(id);
+    if node == null { return; };
+    if node->kind == ast::NodeKind::Member && text::sv_eq_cstr(proc_trim(node->text), "length") {
+        u32 bc = node->first_child;
+        ast::AstNode* bn = unit.get(bc);
+        if bn != null && bn->kind == ast::NodeKind::Ident && libAether::v0::str::eq(bn->text, pname) {
+            node->kind = ast::NodeKind::IntLit;
+            node->text = sv_empty();
+            node->text2 = sv_empty();
+            node->payload = u64(n);
+            node->first_child = 0;
+            node->last_child = 0;
+            return;
+        };
+    };
+    if node->kind == ast::NodeKind::Index {
+        u32 bc = node->first_child;
+        ast::AstNode* bn = unit.get(bc);
+        if bn != null && bn->kind == ast::NodeKind::Ident && libAether::v0::str::eq(bn->text, pname) {
+            ast::AstNode* ix = unit.get(bn->next_sibling);
+            if ix != null {
+                i64 iv = 0;
+                if mono_eval_ast(unit, bn->next_sibling, iv) && iv >= 0 && usize(iv) < n {
+                    node->kind = ast::NodeKind::Ident;
+                    node->text = names[usize(iv)];
+                    node->text2 = sv_empty();
+                    node->payload = 0;
+                    node->first_child = 0;
+                    node->last_child = 0;
+                    return;
+                };
+            };
+        };
+    };
+    u32 ch = node->first_child;
+    u32 prev = 0;
+    while ch != 0 {
+        ast::AstNode* cn = unit.get(ch);
+        if cn == null { break; };
+        u32 next = cn->next_sibling;
+        let replaced = false;
+        u32 repl_first = 0;
+        u32 repl_last = 0;
+        if cn->kind == ast::NodeKind::TypeArg && proc_trim(cn->text).length == 0 {
+            // An expanded empty pack leaves no type arguments. Keep the call
+            // marked as an explicit empty angle list.
+            if node->kind == ast::NodeKind::Call { node->payload = node->payload | 1; };
+            if prev == 0 { node->first_child = next; }
+            else { ast::AstNode* pn = unit.get(prev); if pn != null { pn->next_sibling = next; } };
+            ch = next;
+            continue;
+        };
+        if cn->kind == ast::NodeKind::TypeArg && mono_text_top_comma(cn->text) {
+            libAether::TL::String::View txt = cn->text;
+            usize cnt = mono_list_count(txt);
+            usize k = 0;
+            while k < cnt {
+                libAether::TL::String::View piece = mono_nth_arg(txt, k);
+                ast::AstNode nc = *cn;
+                nc.text = piece;
+                nc.text2 = sv_empty();
+                nc.parent = id;
+                nc.first_child = 0;
+                nc.last_child = 0;
+                nc.next_sibling = 0;
+                u32 nid = mono_append_node(unit, a, nc);
+                if nid == 0 { break; };
+                if repl_first == 0 { repl_first = nid; } else { ast::AstNode* pr = unit.get(repl_last); if pr != null { pr->next_sibling = nid; } };
+                repl_last = nid;
+                k = k + 1;
+            };
+            if repl_first != 0 { replaced = true; };
+        } else if cn->kind == ast::NodeKind::Unary && text::sv_eq_cstr(proc_trim(cn->text), "...") {
+            u32 pc = cn->first_child;
+            ast::AstNode* pn = unit.get(pc);
+            if pn != null && pn->kind == ast::NodeKind::Ident && libAether::v0::str::eq(pn->text, pname) {
+                usize k = 0;
+                while k < n {
+                    ast::AstNode nc = *pn;
+                    nc.kind = ast::NodeKind::Ident;
+                    nc.text = names[k];
+                    nc.text2 = sv_empty();
+                    nc.parent = id;
+                    nc.first_child = 0;
+                    nc.last_child = 0;
+                    nc.next_sibling = 0;
+                    u32 nid = mono_append_node(unit, a, nc);
+                    if nid == 0 { break; };
+                    if repl_first == 0 { repl_first = nid; } else { ast::AstNode* pr = unit.get(repl_last); if pr != null { pr->next_sibling = nid; } };
+                    repl_last = nid;
+                    k = k + 1;
+                };
+                replaced = true;
+            };
+        };
+        if replaced {
+            if repl_first != 0 {
+                if prev == 0 { node->first_child = repl_first; } else { ast::AstNode* pn = unit.get(prev); if pn != null { pn->next_sibling = repl_first; } };
+                ast::AstNode* rl = unit.get(repl_last);
+                if rl != null { rl->next_sibling = next; };
+                prev = repl_last;
+            } else {
+                if prev == 0 { node->first_child = next; } else { ast::AstNode* pn = unit.get(prev); if pn != null { pn->next_sibling = next; } };
+            };
+            ch = next;
+            continue;
+        };
+        mono_pack_walk(unit, a, ch, pname, names, n);
+        prev = ch;
+        ch = next;
+    };
+    u32 lc = 0;
+    u32 scan = node->first_child;
+    while scan != 0 {
+        lc = scan;
+        ast::AstNode* sn = unit.get(scan);
+        if sn == null { break; };
+        scan = sn->next_sibling;
+    };
+    node->last_child = lc;
+};
+
+void mono_typearr_len_walk(ast::AstUnit& unit, libAether::v0::alloc::Arena& a, u32 id, libAether::TL::String::View tname, libAether::TL::String::View joined, usize n) {
+    ast::AstNode* node = unit.get(id);
+    if node == null { return; };
+    if node->kind == ast::NodeKind::Member && text::sv_eq_cstr(proc_trim(node->text), "length") {
+        u32 bc = node->first_child;
+        ast::AstNode* bn = unit.get(bc);
+        if bn != null && bn->kind == ast::NodeKind::Ident && (libAether::v0::str::eq(bn->text, tname) || libAether::v0::str::eq(bn->text, joined)) {
+            node->kind = ast::NodeKind::IntLit;
+            node->text = sv_empty();
+            node->text2 = sv_empty();
+            node->payload = u64(n);
+            node->first_child = 0;
+            node->last_child = 0;
+            return;
+        };
+    };
+    u32 ch = node->first_child;
+    while ch != 0 {
+        ast::AstNode* cn = unit.get(ch);
+        if cn == null { break; };
+        u32 next = cn->next_sibling;
+        mono_typearr_len_walk(unit, a, ch, tname, joined, n);
+        ch = next;
+    };
+};
+
+void mono_expand_pack_params(ast::AstUnit& unit, libAether::v0::alloc::Arena& a, u32 orig_fn, u32 clone, MonoSubst* subs, usize nsubs) {
+    ast::AstNode* ofn = unit.get(orig_fn);
+    ast::AstNode* cfn = unit.get(clone);
+    if ofn == null || cfn == null { return; };
+    libAether::TL::String::View pname = sv_empty();
+    libAether::TL::String::View joined = sv_empty();
+    let found = false;
+    u32 ch = ofn->first_child;
+    while ch != 0 {
+        ast::AstNode* pn = unit.get(ch);
+        if pn == null { break; };
+        if pn->kind == ast::NodeKind::Param && pn->text.length > 0 {
+            libAether::TL::String::View pt = proc_trim(pn->text2);
+            for (usize k = 0; k < nsubs; k = k + 1) {
+                if subs[k].is_array && libAether::v0::str::eq(pt, subs[k].from) {
+                    if !found {
+                        pname = pn->text;
+                        joined = subs[k].to;
+                        found = true;
+                    };
+                    break;
+                };
+            };
+        };
+        ch = pn->next_sibling;
+    };
+    if !found { return; };
+    usize n = mono_list_count(joined);
+    if n > 64 { n = 64; };
+    libAether::TL::String::View* names = libAether::v0::alloc::arena_alloc_type<libAether::TL::String::View>(a, n + 1);
+    if names == null { return; };
+    usize i = 0;
+    while i < n {
+        text::TextBuf nb;
+        nb.init();
+        nb.str(a, "__pack_");
+        nb.view_add(a, pname);
+        nb.putc(a, '_');
+        nb.add_u32(a, u32(i));
+        names[i] = nb.view();
+        i = i + 1;
+    };
+    ch = cfn->first_child;
+    let prev = false;
+    u32 prev_id = 0;
+    while ch != 0 {
+        ast::AstNode* pn = unit.get(ch);
+        if pn == null { break; };
+        u32 next = pn->next_sibling;
+        if pn->kind == ast::NodeKind::Param && libAether::v0::str::eq(pn->text, pname) {
+            u32 first_new = 0;
+            u32 last_new = 0;
+            usize k = 0;
+            while k < n {
+                ast::AstNode np = *pn;
+                np.kind = ast::NodeKind::Param;
+                np.text = names[k];
+                np.text2 = mono_nth_arg(joined, k);
+                np.parent = clone;
+                np.first_child = 0;
+                np.last_child = 0;
+                np.next_sibling = 0;
+                np.payload = 0;
+                u32 nid = mono_append_node(unit, a, np);
+                if nid == 0 { break; };
+                if first_new == 0 { first_new = nid; } else { ast::AstNode* pr = unit.get(last_new); if pr != null { pr->next_sibling = nid; } };
+                last_new = nid;
+                k = k + 1;
+            };
+            if first_new != 0 {
+                if !prev { cfn->first_child = first_new; } else { ast::AstNode* pr = unit.get(prev_id); if pr != null { pr->next_sibling = first_new; } };
+                ast::AstNode* ln = unit.get(last_new);
+                if ln != null { ln->next_sibling = next; };
+                prev_id = last_new;
+                prev = true;
+            } else {
+                if !prev { cfn->first_child = next; } else { ast::AstNode* pr = unit.get(prev_id); if pr != null { pr->next_sibling = next; } };
+            };
+            ch = next;
+            continue;
+        };
+        prev = true;
+        prev_id = ch;
+        ch = next;
+    };
+    u32 lc = 0;
+    u32 scan = cfn->first_child;
+    while scan != 0 {
+        lc = scan;
+        ast::AstNode* sn = unit.get(scan);
+        if sn == null { break; };
+        scan = sn->next_sibling;
+    };
+    cfn->last_child = lc;
+    mono_pack_walk(unit, a, clone, pname, names, n);
+};
+
 pub u32 mono_fn(ast::AstUnit& unit, libAether::v0::alloc::Arena& a, Mono& cache, u32 fn_node, libAether::TL::String::View* targs, usize ntargs) {
     text::TextBuf kb;
     kb.init();
@@ -569,14 +987,19 @@ pub u32 mono_fn(ast::AstUnit& unit, libAether::v0::alloc::Arena& a, Mono& cache,
         if tn != null && tn->kind == ast::NodeKind::TypeParam {
             if is_type_array_constraint(tn->text2) {
                 // Variadic type parameter: one name binds all remaining args.
-                if ti < ntargs {
-                    text::TextBuf jb;
-                    jb.init();
-                    for (usize aj = ti; aj < ntargs; aj = aj + 1) {
-                        if aj > ti { jb.putc(a, ','); };
-                        jb.view_add(a, targs[aj]);
+                // Zero remaining args bind an empty pack.
+                if ti <= ntargs {
+                    if ti < ntargs {
+                        text::TextBuf jb;
+                        jb.init();
+                        for (usize aj = ti; aj < ntargs; aj = aj + 1) {
+                            if aj > ti { jb.putc(a, ','); };
+                            jb.view_add(a, targs[aj]);
+                        };
+                        subs[nsubs] = MonoSubst { .from = tn->text, .to = jb.view(), .is_value = false, .is_array = true };
+                    } else {
+                        subs[nsubs] = MonoSubst { .from = tn->text, .to = sv_empty(), .is_value = false, .is_array = true };
                     };
-                    subs[nsubs] = MonoSubst { .from = tn->text, .to = jb.view(), .is_value = false, .is_array = true };
                     nsubs = nsubs + 1;
                 };
                 ti = ntargs;
@@ -592,7 +1015,16 @@ pub u32 mono_fn(ast::AstUnit& unit, libAether::v0::alloc::Arena& a, Mono& cache,
         ch = tn->next_sibling;
     };
     u32 inst = mono_clone(unit, a, fn_node, subs, nsubs);
-    if inst != 0 { cache.put(a, key, inst); };
+    if inst != 0 {
+        for (usize sk = 0; sk < nsubs; sk = sk + 1) {
+            if subs[sk].is_array {
+                usize tn = mono_list_count(subs[sk].to);
+                mono_typearr_len_walk(unit, a, inst, subs[sk].from, subs[sk].to, tn);
+            };
+        };
+        mono_expand_pack_params(unit, a, fn_node, inst, subs, nsubs);
+        cache.put(a, key, inst);
+    };
     return inst;
 };
 
@@ -602,8 +1034,8 @@ pub usize mono_parse_params_u(ast::AstUnit* unit, libAether::TL::String::View t2
     libAether::TL::String::View t = proc_trim(t2);
     usize a = 0;
     usize b = t.length;
-    if b > 0 && u8(t.data[0]) == 60 { a = 1; };
-    if b > a && u8(t.data[b - 1]) == 62 { b = b - 1; };
+    if b > 0 && u8(t.data[0])! == 60 { a = 1; };
+    if b > a && u8(t.data[b - 1])! == 62 { b = b - 1; };
     libAether::TL::String::View inner = libAether::v0::str::slice(t, a, b);
     usize outn = 0;
     usize seg = 0;
@@ -612,7 +1044,7 @@ pub usize mono_parse_params_u(ast::AstUnit* unit, libAether::TL::String::View t2
         let sep = false;
         if i == inner.length { sep = true; }
         else {
-            u8 c = u8(inner.data[i]);
+            u8 c = u8(inner.data[i])!;
             if c == 60 || c == 40 { depth = depth + 1; }
             else if c == 62 || c == 41 { if depth > 0 { depth = depth - 1; }; }
             else if c == 44 && depth == 0 { sep = true; };
@@ -623,7 +1055,7 @@ pub usize mono_parse_params_u(ast::AstUnit* unit, libAether::TL::String::View t2
             if part.length == 0 { continue; };
             usize col = part.length;
             for (usize k = 0; k < part.length; k = k + 1) {
-                if u8(part.data[k]) == 58 { col = k; break; };
+                if u8(part.data[k])! == 58 { col = k; break; };
             };
             libAether::TL::String::View nm = proc_trim(libAether::v0::str::slice(part, 0, col));
             bool isval = false;
@@ -652,8 +1084,8 @@ pub usize mono_parse_params_bound(ast::AstUnit* unit, libAether::TL::String::Vie
     libAether::TL::String::View t = proc_trim(t2);
     usize a = 0;
     usize b = t.length;
-    if b > 0 && u8(t.data[0]) == 60 { a = 1; };
-    if b > a && u8(t.data[b - 1]) == 62 { b = b - 1; };
+    if b > 0 && u8(t.data[0])! == 60 { a = 1; };
+    if b > a && u8(t.data[b - 1])! == 62 { b = b - 1; };
     libAether::TL::String::View inner = libAether::v0::str::slice(t, a, b);
     usize outn = 0;
     usize seg = 0;
@@ -662,7 +1094,7 @@ pub usize mono_parse_params_bound(ast::AstUnit* unit, libAether::TL::String::Vie
         let sep = false;
         if i == inner.length { sep = true; }
         else {
-            u8 c = u8(inner.data[i]);
+            u8 c = u8(inner.data[i])!;
             if c == 60 || c == 40 { depth = depth + 1; }
             else if c == 62 || c == 41 { if depth > 0 { depth = depth - 1; }; }
             else if c == 44 && depth == 0 { sep = true; };
@@ -673,7 +1105,7 @@ pub usize mono_parse_params_bound(ast::AstUnit* unit, libAether::TL::String::Vie
             if part.length == 0 { continue; };
             usize col = part.length;
             for (usize k = 0; k < part.length; k = k + 1) {
-                if u8(part.data[k]) == 58 { col = k; break; };
+                if u8(part.data[k])! == 58 { col = k; break; };
             };
             libAether::TL::String::View nm = proc_trim(libAether::v0::str::slice(part, 0, col));
             bool isval = false;
@@ -703,7 +1135,7 @@ pub usize mono_parse_params(libAether::TL::String::View t2, libAether::TL::Strin
 bool tmpl_builtin_type(libAether::TL::String::View b) {
     if text::sv_eq_cstr(b, "u8") || text::sv_eq_cstr(b, "u16") || text::sv_eq_cstr(b, "u32") || text::sv_eq_cstr(b, "u64") { return true; };
     if text::sv_eq_cstr(b, "i8") || text::sv_eq_cstr(b, "i16") || text::sv_eq_cstr(b, "i32") || text::sv_eq_cstr(b, "i64") { return true; };
-    if text::sv_eq_cstr(b, "f32") || text::sv_eq_cstr(b, "f64") || text::sv_eq_cstr(b, "bool") || text::sv_eq_cstr(b, "c8") { return true; };
+    if text::sv_eq_cstr(b, "f32") || text::sv_eq_cstr(b, "f64") || text::sv_eq_cstr(b, "bool") || text::sv_eq_cstr(b, "c8") || text::sv_eq_cstr(b, "c16") || text::sv_eq_cstr(b, "c32") { return true; };
     if text::sv_eq_cstr(b, "usize") || text::sv_eq_cstr(b, "isize") || text::sv_eq_cstr(b, "str") { return true; };
     return false;
 };
@@ -719,9 +1151,9 @@ bool tmpl_primitive_method(libAether::TL::String::View m) {
 
 libAether::TL::String::View tmpl_base_of(libAether::TL::String::View t) {
     libAether::TL::String::View x = proc_trim(t);
-    if x.length > 0 && u8(x.data[0]) == 38 { x = proc_trim(libAether::v0::str::slice(x, 1, x.length)); };
+    if x.length > 0 && u8(x.data[0])! == 38 { x = proc_trim(libAether::v0::str::slice(x, 1, x.length)); };
     for (usize i = 0; i < x.length; i = i + 1) {
-        if u8(x.data[i]) == 60 || u8(x.data[i]) == 91 || u8(x.data[i]) == 42 || u8(x.data[i]) == 38 || u8(x.data[i]) == 32 { return proc_trim(libAether::v0::str::slice(x, 0, i)); };
+        if u8(x.data[i])! == 60 || u8(x.data[i])! == 91 || u8(x.data[i])! == 42 || u8(x.data[i])! == 38 || u8(x.data[i])! == 32 { return proc_trim(libAether::v0::str::slice(x, 0, i)); };
     };
     return x;
 };
@@ -754,7 +1186,7 @@ BoundNode* tb_node(libAether::v0::alloc::Arena& a, u8 kind) {
 
 void tb_skip_ws(libAether::TL::String::View s, usize* pos) {
     while *pos < s.length {
-        u8 c = u8(s.data[*pos]);
+        u8 c = u8(s.data[*pos])!;
         if c == 32 || c == 9 || c == 10 || c == 13 { *pos = *pos + 1; } else { break; };
     };
 };
@@ -762,13 +1194,13 @@ void tb_skip_ws(libAether::TL::String::View s, usize* pos) {
 BoundNode* tb_parse_atom(libAether::TL::String::View s, usize* pos, libAether::v0::alloc::Arena& a) {
     tb_skip_ws(s, pos);
     if *pos >= s.length { return null; };
-    u8 c0 = u8(s.data[*pos]);
+    u8 c0 = u8(s.data[*pos])!;
     if c0 == 40 {
         *pos = *pos + 1;
         BoundNode* inner = tb_parse_or(s, pos, a);
         if inner == null { return null; };
         tb_skip_ws(s, pos);
-        if *pos >= s.length || u8(s.data[*pos]) != 41 { return null; };
+        if *pos >= s.length || u8(s.data[*pos])! != 41 { return null; };
         *pos = *pos + 1;
         return inner;
     };
@@ -776,7 +1208,7 @@ BoundNode* tb_parse_atom(libAether::TL::String::View s, usize* pos, libAether::v
     i32 ad = 0;
     i32 pd = 0;
     while *pos < s.length {
-        u8 c = u8(s.data[*pos]);
+        u8 c = u8(s.data[*pos])!;
         if ad == 0 && pd == 0 {
             if c == 43 || c == 124 || c == 41 || c == 32 || c == 9 || c == 10 || c == 13 { break; };
         };
@@ -801,7 +1233,7 @@ BoundNode* tb_parse_and(libAether::TL::String::View s, usize* pos, libAether::v0
     while true {
         usize save = *pos;
         tb_skip_ws(s, pos);
-        if *pos >= s.length || u8(s.data[*pos]) != 43 { *pos = save; break; };
+        if *pos >= s.length || u8(s.data[*pos])! != 43 { *pos = save; break; };
         *pos = *pos + 1;
         BoundNode* r = tb_parse_atom(s, pos, a);
         if r == null { return null; };
@@ -820,7 +1252,7 @@ BoundNode* tb_parse_or(libAether::TL::String::View s, usize* pos, libAether::v0:
     while true {
         usize save = *pos;
         tb_skip_ws(s, pos);
-        if *pos >= s.length || u8(s.data[*pos]) != 124 { *pos = save; break; };
+        if *pos >= s.length || u8(s.data[*pos])! != 124 { *pos = save; break; };
         *pos = *pos + 1;
         BoundNode* r = tb_parse_and(s, pos, a);
         if r == null { return null; };
@@ -848,10 +1280,10 @@ pub BoundNode* tb_parse_bound(libAether::v0::alloc::Arena& a, libAether::TL::Str
 libAether::TL::String::View tb_atom_short(libAether::TL::String::View atom) {
     libAether::TL::String::View t = proc_trim(atom);
     for (usize i = 0; i < t.length; i = i + 1) {
-        if u8(t.data[i]) == 60 { t = proc_trim(libAether::v0::str::slice(t, 0, i)); break; };
+        if u8(t.data[i])! == 60 { t = proc_trim(libAether::v0::str::slice(t, 0, i)); break; };
     };
     for (usize i = 0; i + 2 <= t.length; i = i + 1) {
-        if u8(t.data[i]) == 58 && u8(t.data[i + 1]) == 58 { t = proc_trim(libAether::v0::str::slice(t, i + 2, t.length)); };
+        if u8(t.data[i])! == 58 && u8(t.data[i + 1])! == 58 { t = proc_trim(libAether::v0::str::slice(t, i + 2, t.length)); };
     };
     return t;
 };
@@ -865,7 +1297,7 @@ u32 tb_find_trait_id(ast::AstUnit& unit, libAether::TL::String::View atom) {
     libAether::TL::String::View full = proc_trim(atom);
     libAether::TL::String::View base = full;
     for (usize i = 0; i < full.length; i = i + 1) {
-        if u8(full.data[i]) == 60 { base = proc_trim(libAether::v0::str::slice(full, 0, i)); break; };
+        if u8(full.data[i])! == 60 { base = proc_trim(libAether::v0::str::slice(full, 0, i)); break; };
     };
     libAether::TL::String::View last = tb_atom_short(full);
     for (usize i = 0; i < unit.len; i = i + 1) {
@@ -1071,7 +1503,7 @@ bool tb_bound_top_mix(libAether::TL::String::View text) {
     let plus = false;
     let pipe = false;
     for (usize i = 0; i < s.length; i = i + 1) {
-        u8 c = u8(s.data[i]);
+        u8 c = u8(s.data[i])!;
         if c == 40 { pd = pd + 1; }
         else if c == 41 { if pd > 0 { pd = pd - 1; }; }
         else if c == 60 && pd == 0 { ad = ad + 1; }
@@ -1084,7 +1516,7 @@ bool tb_bound_top_mix(libAether::TL::String::View text) {
 
 bool tb_text_has_bound_ops(libAether::TL::String::View text) {
     for (usize i = 0; i < text.length; i = i + 1) {
-        u8 c = u8(text.data[i]);
+        u8 c = u8(text.data[i])!;
         if c == 43 || c == 124 || c == 40 || c == 41 { return true; };
     };
     return false;
@@ -1099,14 +1531,14 @@ bool tb_constraint_is_bound_expr(ast::AstUnit& unit, libAether::TL::String::View
     let trait_atoms = false;
     usize i = 0;
     while i < s.length {
-        u8 c = u8(s.data[i]);
+        u8 c = u8(s.data[i])!;
         if c == 32 || c == 9 || c == 10 || c == 13 || c == 43 || c == 124 { i = i + 1; continue; };
         if c == 40 { pd = pd + 1; i = i + 1; continue; };
         if c == 41 { if pd == 0 { return false; }; pd = pd - 1; i = i + 1; continue; };
         usize st = i;
         i32 adepth = 0;
         while i < s.length {
-            u8 x = u8(s.data[i]);
+            u8 x = u8(s.data[i])!;
             if adepth == 0 && (x == 32 || x == 9 || x == 10 || x == 13 || x == 43 || x == 124 || x == 40 || x == 41) { break; };
             if x == 60 { adepth = adepth + 1; }
             else if x == 62 { if adepth > 0 { adepth = adepth - 1; }; };
@@ -1126,7 +1558,7 @@ bool tmpl_concrete_has_member(ast::AstUnit& unit, libAether::TL::String::View co
     libAether::TL::String::View base = tmpl_base_of(concrete);
     libAether::TL::String::View last = base;
     for (usize i = 0; i + 2 <= base.length; i = i + 1) {
-        if u8(base.data[i]) == 58 && u8(base.data[i + 1]) == 58 { last = libAether::v0::str::slice(base, i + 2, base.length); };
+        if u8(base.data[i])! == 58 && u8(base.data[i + 1])! == 58 { last = libAether::v0::str::slice(base, i + 2, base.length); };
     };
     if tmpl_builtin_type(base) || tmpl_builtin_type(last) { return tmpl_primitive_method(member); };
     for (usize i = 0; i < unit.len; i = i + 1) {
@@ -1203,7 +1635,7 @@ void tmpl_walk_members(ast::AstUnit& unit, u32 id, libAether::TL::String::View* 
                     bool is_trait = tmpl_constraint_is_trait(unit, cons);
                     libAether::TL::String::View cdisp = tmpl_base_of(concrete);
                     for (usize ci = 0; ci + 2 <= cdisp.length; ci = ci + 1) {
-                        if u8(cdisp.data[ci]) == 58 && u8(cdisp.data[ci + 1]) == 58 { cdisp = libAether::v0::str::slice(cdisp, ci + 2, cdisp.length); };
+                        if u8(cdisp.data[ci])! == 58 && u8(cdisp.data[ci + 1])! == 58 { cdisp = libAether::v0::str::slice(cdisp, ci + 2, cdisp.length); };
                     };
                     text::TextBuf mb;
                     mb.init();
@@ -1254,7 +1686,143 @@ void tmpl_walk_members(ast::AstUnit& unit, u32 id, libAether::TL::String::View* 
     };
 };
 
+libAether::TL::String::View tmpl_short_name(libAether::TL::String::View t) {
+    libAether::TL::String::View x = proc_trim(t);
+    for (usize i = 0; i + 2 <= x.length; i = i + 1) {
+        if u8(x.data[i])! == 58 && u8(x.data[i + 1])! == 58 { x = proc_trim(libAether::v0::str::slice(x, i + 2, x.length)); };
+    };
+    return x;
+};
+u32 tmpl_ext_find(ast::AstUnit& unit, libAether::TL::String::View atom) {
+    libAether::TL::String::View full = proc_trim(atom);
+    libAether::TL::String::View last = tmpl_short_name(full);
+    for (usize i = 0; i < unit.len; i = i + 1) {
+        ast::AstNode* n = &unit.nodes[i];
+        if n->kind != ast::NodeKind::Extension { continue; };
+        if libAether::v0::str::eq(n->text, full) || libAether::v0::str::eq(n->text, last) { return u32(i + 1); };
+    };
+    return 0;
+};
+u32 tmpl_fn_param_count(ast::AstUnit& unit, u32 fn_id) {
+    ast::AstNode* f = unit.get(fn_id);
+    if f == null { return 0; };
+    u32 n = 0;
+    u32 ch = f->first_child;
+    while ch != 0 {
+        ast::AstNode* c = unit.get(ch);
+        if c == null { break; };
+        if c->kind == ast::NodeKind::Param { n = n + 1; };
+        ch = c->next_sibling;
+    };
+    return n;
+};
+bool tmpl_extend_has_ext(ast::AstUnit& unit, libAether::TL::String::View target, libAether::TL::String::View ext) {
+    libAether::TL::String::View tb = tmpl_short_name(tmpl_base_of(target));
+    libAether::TL::String::View eb = tmpl_short_name(ext);
+    for (usize i = 0; i < unit.len; i = i + 1) {
+        ast::AstNode* n = &unit.nodes[i];
+        if n->kind != ast::NodeKind::Extend { continue; };
+        if !libAether::v0::str::eq(tmpl_short_name(tmpl_base_of(n->text)), tb) { continue; };
+        u32 ch = n->first_child;
+        while ch != 0 {
+            ast::AstNode* c = unit.get(ch);
+            if c == null { break; };
+            if (c->kind == ast::NodeKind::Ident || c->kind == ast::NodeKind::Path) && libAether::v0::str::eq(tmpl_short_name(c->text), eb) { return true; };
+            ch = c->next_sibling;
+        };
+    };
+    return false;
+};
+bool tmpl_type_has_ctor(ast::AstUnit& unit, libAether::TL::String::View concrete, u32 want_params) {
+    libAether::TL::String::View tb = tmpl_short_name(tmpl_base_of(concrete));
+    for (usize i = 0; i < unit.len; i = i + 1) {
+        ast::AstNode* n = &unit.nodes[i];
+        if n->kind != ast::NodeKind::Struct && n->kind != ast::NodeKind::EnumStruct { continue; };
+        if !libAether::v0::str::eq(tmpl_short_name(n->text), tb) { continue; };
+        u32 ch = n->first_child;
+        while ch != 0 {
+            ast::AstNode* c = unit.get(ch);
+            if c == null { break; };
+            if c->kind == ast::NodeKind::Function && (c->payload == 4 || libAether::v0::str::eq(c->text, n->text)) {
+                if tmpl_fn_param_count(unit, ch) == want_params { return true; };
+            };
+            ch = c->next_sibling;
+        };
+        // Constructor provided by an extension applied to this type.
+        for (usize j = 0; j < unit.len; j = j + 1) {
+            ast::AstNode* ex = &unit.nodes[j];
+            if ex->kind != ast::NodeKind::Extension { continue; };
+            if !tmpl_extend_has_ext(unit, concrete, ex->text) { continue; };
+            u32 ec = ex->first_child;
+            while ec != 0 {
+                ast::AstNode* ef = unit.get(ec);
+                if ef == null { break; };
+                if ef->kind == ast::NodeKind::Function && (ef->payload == 7 || ef->payload == 8) && tmpl_fn_param_count(unit, ec) == want_params { return true; };
+                ec = ef->next_sibling;
+            };
+        };
+        return false;
+    };
+    return true;
+};
+void tmpl_check_ext_ctor_bounds(ast::AstUnit& unit, libAether::TL::String::View* tnames, libAether::TL::String::View* tcons, libAether::TL::String::View* tconcrete, usize ntp, libAether::TL::String::View tmpl_name, libAether::v0::alloc::Arena& a, diag::DiagList& diags, source::Span sp) {
+    for (usize k = 0; k < ntp; k = k + 1) {
+        libAether::TL::String::View cons = proc_trim(tcons[k]);
+        if cons.length == 0 { continue; };
+        let seen_pipe = false;
+        for (usize pi = 0; pi < cons.length; pi = pi + 1) { if u8(cons.data[pi])! == 124 { seen_pipe = true; break; }; };
+        if seen_pipe { continue; };
+        usize pos = 0;
+        while pos < cons.length {
+            while pos < cons.length {
+                u8 cc = u8(cons.data[pos])!;
+                if cc == 32 || cc == 9 || cc == 10 || cc == 13 || cc == 43 || cc == 40 || cc == 41 { pos = pos + 1; } else { break; };
+            };
+            usize st = pos;
+            i32 ad = 0;
+            while pos < cons.length {
+                u8 cc = u8(cons.data[pos])!;
+                if ad == 0 && (cc == 32 || cc == 9 || cc == 10 || cc == 13 || cc == 43 || cc == 40 || cc == 41) { break; };
+                if cc == 60 { ad = ad + 1; } else if cc == 62 { if ad > 0 { ad = ad - 1; }; };
+                pos = pos + 1;
+            };
+            if pos == st { pos = pos + 1; continue; };
+            libAether::TL::String::View atom = proc_trim(libAether::v0::str::slice(cons, st, pos));
+            if text::sv_eq_cstr(atom, "type") { continue; };
+            u32 ex_id = tmpl_ext_find(unit, atom);
+            if ex_id == 0 { continue; };
+            ast::AstNode* ex = unit.get(ex_id);
+            if ex == null { continue; };
+            u32 ch = ex->first_child;
+            while ch != 0 {
+                ast::AstNode* f = unit.get(ch);
+                if f == null { break; };
+                if f->kind == ast::NodeKind::Function && f->payload == 6 && libAether::v0::str::eq(f->text, sv_lit("Self")) {
+                    u32 pc = tmpl_fn_param_count(unit, ch);
+                    if !tmpl_type_has_ctor(unit, tconcrete[k], pc) {
+                        text::TextBuf mb;
+                        mb.init();
+                        mb.str(a, "template `");
+                        mb.view_add(a, tmpl_name);
+                        mb.str(a, "`: parameter `");
+                        mb.view_add(a, tnames[k]);
+                        mb.str(a, "` breaks bound `");
+                        mb.view_add(a, cons);
+                        mb.str(a, "`: type `");
+                        mb.view_add(a, tmpl_short_name(tmpl_base_of(tconcrete[k])));
+                        mb.str(a, "` lacks the required constructor `Self(...)`");
+                        proc_err(diags, a, 3007, sp, mb.view(), sv_lit("add the required constructor to the type, or provide it with a bound extension"));
+                        return;
+                    };
+                };
+                ch = f->next_sibling;
+            };
+        };
+    };
+};
 void tmpl_check_fn_node(ast::AstUnit& unit, u32 fn_id, libAether::TL::String::View* tnames, libAether::TL::String::View* tcons, libAether::TL::String::View* tconcrete, usize ntp, libAether::TL::String::View tmpl_name, libAether::v0::alloc::Arena& a, diag::DiagList& diags, source::Span sp) {
+    tmpl_check_ext_ctor_bounds(unit, tnames, tcons, tconcrete, ntp, tmpl_name, a, diags, sp);
+    if diags.len > 0 { return; };
     ast::AstNode* fn = unit.get(fn_id);
     if fn == null || fn->kind != ast::NodeKind::Function { return; };
     libAether::TL::String::View* pvalnames = libAether::v0::alloc::arena_alloc_type<libAether::TL::String::View>(a, 16);
@@ -1309,6 +1877,7 @@ bool tb_safe_in_ancestors(ast::AstUnit& unit, u32 id) {
     while cur != 0 && guard < 64 {
         if usize(cur) > unit.len { break; };
         ast::AstNode* n = &unit.nodes[usize(cur - 1)];
+        if n->kind == ast::NodeKind::Function && n->flags.is_lax { return false; };
         if n->flags.is_safe { return true; };
         cur = n->parent;
         guard = guard + 1;
@@ -1320,7 +1889,7 @@ bool tb_param_type_matches(libAether::TL::String::View pt, libAether::TL::String
     libAether::TL::String::View t = proc_trim(pt);
     if libAether::v0::str::eq(t, tname) { return true; };
     if t.length > 6 && libAether::v0::str::eq(libAether::v0::str::slice(t, 0, 6), sv_lit("const ")) { t = proc_trim(libAether::v0::str::slice(t, 6, t.length)); };
-    if t.length > 0 && (u8(t.data[t.length - 1]) == 38 || u8(t.data[t.length - 1]) == 42) { t = proc_trim(libAether::v0::str::slice(t, 0, t.length - 1)); };
+    if t.length > 0 && (u8(t.data[t.length - 1])! == 38 || u8(t.data[t.length - 1])! == 42) { t = proc_trim(libAether::v0::str::slice(t, 0, t.length - 1)); };
     if t.length > 5 && libAether::v0::str::eq(libAether::v0::str::slice(t, 0, 5), sv_lit("safe ")) { t = proc_trim(libAether::v0::str::slice(t, 5, t.length)); };
     return libAether::v0::str::eq(t, tname);
 };
@@ -1342,7 +1911,7 @@ bool tb_marker_param(libAether::TL::String::View text, libAether::TL::String::Vi
     libAether::TL::String::View pre = sv_lit("comptime_bound:");
     if text.length <= pre.length { return false; };
     for (usize i = 0; i < pre.length; i = i + 1) {
-        if u8(text.data[i]) != u8(pre.data[i]) { return false; };
+        if u8(text.data[i])! != u8(pre.data[i])! { return false; };
     };
     *out = proc_trim(libAether::v0::str::slice(text, pre.length, text.length));
     return true;
@@ -1380,7 +1949,7 @@ usize tb_find_local_tp(TbLocal* locs, usize nlocs, libAether::TL::String::View n
 };
 
 // Returns the type-parameter index when `base_id` is a local of a generic type
-// parameter, or `this->field` for a field of that generic type.
+// parameter, or `this.field` for a field of that generic type.
 usize tb_member_base_tp(ast::AstUnit& unit, u32 base_id, TbLocal* locs, usize nlocs, libAether::TL::String::View* fnames, usize* ftps, usize nfields) {
     ast::AstNode* bn = unit.get(base_id);
     if bn == null { return 64; };
@@ -1458,7 +2027,7 @@ void tb_walk_safe(ast::AstUnit& unit, u32 id, libAether::TL::String::View* tname
             };
         };
     };
-    if now_safe && (n->kind == ast::NodeKind::Binary || n->kind == ast::NodeKind::Unary) {
+    if now_safe && ((n->kind == ast::NodeKind::Binary && !text::sv_eq_cstr(proc_trim(n->text), "?:")) || n->kind == ast::NodeKind::Unary) {
         libAether::TL::String::View ops = n->text;
         if ops.length > 0 {
             text::TextBuf mb;
@@ -1617,8 +2186,12 @@ void tb_check_safe_fn(ast::AstUnit& unit, u32 fn_id, libAether::v0::alloc::Arena
             if c->kind == ast::NodeKind::Param && nlocs < 64 {
                 for (usize k = 0; k < ntp; k = k + 1) {
                     if tb_param_type_matches(c->text2, tnames[k]) {
-                        locs[nlocs] = TbLocal { .name = c->text, .tp = k };
-                        nlocs = nlocs + 1;
+                        // A `Ts args` pack provides indexing and length as part
+                        // of the variadic feature, without a trait bound.
+                        if !process::is_type_array_constraint(proc_trim(tcons[k])) {
+                            locs[nlocs] = TbLocal { .name = c->text, .tp = k };
+                            nlocs = nlocs + 1;
+                        };
                         break;
                     };
                 };
@@ -1728,7 +2301,7 @@ pub void tmpl_emit_fallback(ast::AstUnit& unit, libAether::v0::alloc::Arena& a, 
     if ntargs > 0 {
         conc = tmpl_base_of(proc_trim(targs[0]));
         for (usize ci = 0; ci + 2 <= conc.length; ci = ci + 1) {
-            if u8(conc.data[ci]) == 58 && u8(conc.data[ci + 1]) == 58 { conc = libAether::v0::str::slice(conc, ci + 2, conc.length); };
+            if u8(conc.data[ci])! == 58 && u8(conc.data[ci + 1])! == 58 { conc = libAether::v0::str::slice(conc, ci + 2, conc.length); };
         };
     };
     ast::AstNode* dn = unit.get(decl_node);
@@ -1869,6 +2442,9 @@ u32 mono_struct_impl(ast::AstUnit& unit, libAether::v0::alloc::Arena& a, Mono& c
                 subs[nsubs] = MonoSubst { .from = pnames[ti], .to = jb.view(), .is_value = false, .is_array = true };
                 nsubs = nsubs + 1;
                 ai = ntargs;
+            } else if ai == ti && ai == ntargs {
+                subs[nsubs] = MonoSubst { .from = pnames[ti], .to = sv_empty(), .is_value = false, .is_array = true };
+                nsubs = nsubs + 1;
             };
         } else if ai < ntargs {
             subs[nsubs] = MonoSubst { .from = pnames[ti], .to = targs[ai], .is_value = pisvals[ti], .is_array = false };
@@ -1985,7 +2561,7 @@ pub libAether::TL::String::View mono_ext_binding_qname(Program& prog, usize inde
 // Scope text of an `extend` symbol qname (`<scope>#extend:<target>` -> `<scope>`).
 pub libAether::TL::String::View extend_scope(libAether::TL::String::View qname) {
     for (usize i = 0; i + 8 <= qname.length; i = i + 1) {
-        if u8(qname.data[i]) == 35 && u8(qname.data[i + 1]) == 101 && u8(qname.data[i + 2]) == 120 && u8(qname.data[i + 3]) == 116 && u8(qname.data[i + 4]) == 101 && u8(qname.data[i + 5]) == 110 && u8(qname.data[i + 6]) == 100 && u8(qname.data[i + 7]) == 58 {
+        if u8(qname.data[i])! == 35 && u8(qname.data[i + 1])! == 101 && u8(qname.data[i + 2])! == 120 && u8(qname.data[i + 3])! == 116 && u8(qname.data[i + 4])! == 101 && u8(qname.data[i + 5])! == 110 && u8(qname.data[i + 6])! == 100 && u8(qname.data[i + 7])! == 58 {
             return libAether::v0::str::slice(qname, 0, i);
         };
     };
@@ -2015,11 +2591,11 @@ libAether::TL::String::View tf_trim(libAether::TL::String::View s) {
     usize a = 0;
     usize b = s.length;
     while a < b {
-        u8 c = u8(s.data[a]);
+        u8 c = u8(s.data[a])!;
         if c == 32 || c == 9 || c == 10 || c == 13 { a = a + 1; } else { break; };
     };
     while b > a {
-        u8 c = u8(s.data[b - 1]);
+        u8 c = u8(s.data[b - 1])!;
         if c == 32 || c == 9 || c == 10 || c == 13 { b = b - 1; } else { break; };
     };
     return libAether::TL::String::View { .data = s.data + a, .length = b - a };
@@ -2028,15 +2604,15 @@ libAether::TL::String::View tf_trim(libAether::TL::String::View s) {
 bool tf_contains(libAether::TL::String::View s, c8* needle) {
     libAether::TL::String::View nd = libAether::v0::str::from_cstr(needle);
     if nd.length == 0 || s.length < nd.length { return false; };
-    u8 first = u8(nd.data[0]);
+    u8 first = u8(nd.data[0])!;
     usize limit = usize(s.length - nd.length);
     usize i = 0;
     while i <= limit {
-        if u8(s.data[i]) == first {
+        if u8(s.data[i])! == first {
             let ok = true;
             usize j = 1;
             while j < usize(nd.length) {
-                if u8(s.data[i + j]) != u8(nd.data[j]) { ok = false; break; };
+                if u8(s.data[i + j])! != u8(nd.data[j])! { ok = false; break; };
                 j = j + 1;
             };
             if ok { return true; };
@@ -2052,7 +2628,7 @@ libAether::TL::String::View tf_base(Program& prog, libAether::v0::alloc::Arena& 
     usize fi = 0;
     let is_plain = true;
     while fi < t.length {
-        u8 fc = u8(t.data[fi]);
+        u8 fc = u8(t.data[fi])!;
         if !((fc >= 65 && fc <= 90) || (fc >= 97 && fc <= 122) || (fc >= 48 && fc <= 57) || fc == 95 || fc == 58) { is_plain = false; break; };
         fi = fi + 1;
     };
@@ -2061,18 +2637,18 @@ libAether::TL::String::View tf_base(Program& prog, libAether::v0::alloc::Arena& 
     // Common suffix/generic forms need only the head scan, not a full parse.
     let complex = false;
     for (usize ci = 0; ci < t.length; ci = ci + 1) {
-        u8 cc = u8(t.data[ci]);
+        u8 cc = u8(t.data[ci])!;
         if cc == 40 || cc == 41 || cc == 91 || cc == 93 || cc == 123 || cc == 125 || cc == 34 || cc == 39 { complex = true; break; };
     };
     if !complex {
         usize lt = t.length;
         for (usize ci = 0; ci < t.length; ci = ci + 1) {
-            if u8(t.data[ci]) == 60 { lt = ci; break; };
+            if u8(t.data[ci])! == 60 { lt = ci; break; };
         };
         libAether::TL::String::View head = tf_trim(libAether::v0::str::slice(t, 0, lt));
         usize hb = head.length;
         while hb > 0 {
-            u8 ec = u8(head.data[hb - 1]);
+            u8 ec = u8(head.data[hb - 1])!;
             if ec == 42 || ec == 38 || ec == 32 { hb = hb - 1; } else { break; };
         };
         head = tf_trim(libAether::v0::str::slice(head, 0, hb));
@@ -2091,7 +2667,7 @@ bool tf_is_type_name(Program& prog, libAether::v0::alloc::Arena& a, libAether::T
     if tf_contains(t, "typeof(") { return false; };
     libAether::TL::String::View last = b;
     for (usize i = 0; i + 1 < b.length; i = i + 1) {
-        if u8(b.data[i]) == 58 && u8(b.data[i + 1]) == 58 {
+        if u8(b.data[i])! == 58 && u8(b.data[i + 1])! == 58 {
             last = libAether::TL::String::View { .data = b.data + (i + 2), .length = b.length - i - 2 };
         };
     };
@@ -2144,22 +2720,36 @@ bool tf_name_unresolved(Program& prog, libAether::TL::String::View t) {
 // Program sym index (1-based) of the struct, enum struct or variant whose base
 // type text is `bt`, or 0.
 u32 tf_find_owner_sym(Program& prog, libAether::TL::String::View bt) {
+    libAether::TL::String::View alt = libAether::v0::str::from_cstr("");
+    if libAether::v0::str::eq(bt, libAether::v0::str::from_cstr("Result")) { alt = libAether::v0::str::from_cstr("libAether::TL::Result"); };
+    if libAether::v0::str::eq(bt, libAether::v0::str::from_cstr("Option")) { alt = libAether::v0::str::from_cstr("libAether::TL::Option"); };
     if prog.sym_key_ready {
         u32 si = prog.sym_bucket_head(bt);
         while si != 0 {
             u32 sidx = sym_node_idx(si);
             ProcSym sy = prog.syms[usize(sidx - 1)];
             if (sy.kind == ProcKind::PKStruct || sy.kind == ProcKind::PKEnumStruct) {
-                if libAether::v0::str::eq(sy.name, bt) || libAether::v0::str::eq(sy.qname, bt) { return sidx; };
+                if libAether::v0::str::eq(sy.name, bt) || libAether::v0::str::eq(sy.qname, bt) || (alt.length > 0 && libAether::v0::str::eq(sy.qname, alt)) { return sidx; }
             };
             si = prog.sym_next_in_bucket(si);
+        };
+        if alt.length > 0 {
+            u32 si2 = prog.sym_bucket_head(alt);
+            while si2 != 0 {
+                u32 sidx2 = sym_node_idx(si2);
+                ProcSym sy2 = prog.syms[usize(sidx2 - 1)];
+                if (sy2.kind == ProcKind::PKEnumStruct || sy2.kind == ProcKind::PKStruct) {
+                    if libAether::v0::str::eq(sy2.qname, alt) { return sidx2; }
+                };
+                si2 = prog.sym_next_in_bucket(si2);
+            };
         };
         si = prog.sym_bucket_head(bt);
         while si != 0 {
             u32 sidx = sym_node_idx(si);
             ProcSym sy = prog.syms[usize(sidx - 1)];
             if sy.kind == ProcKind::PKVariant {
-                if libAether::v0::str::eq(sy.name, bt) || libAether::v0::str::eq(sy.qname, bt) { return sidx; };
+                if libAether::v0::str::eq(sy.name, bt) || libAether::v0::str::eq(sy.qname, bt) { return sidx; }
             };
             si = prog.sym_next_in_bucket(si);
         };
@@ -2168,13 +2758,13 @@ u32 tf_find_owner_sym(Program& prog, libAether::TL::String::View bt) {
     for (usize i = 0; i < prog.len; i = i + 1) {
         ProcSym sy = prog.syms[i];
         if (sy.kind == ProcKind::PKStruct || sy.kind == ProcKind::PKEnumStruct) {
-            if libAether::v0::str::eq(sy.name, bt) || libAether::v0::str::eq(sy.qname, bt) { return u32(i + 1); };
+            if libAether::v0::str::eq(sy.name, bt) || libAether::v0::str::eq(sy.qname, bt) || (alt.length > 0 && libAether::v0::str::eq(sy.qname, alt)) { return u32(i + 1); }
         };
     };
     for (usize i = 0; i < prog.len; i = i + 1) {
         ProcSym sy = prog.syms[i];
         if (sy.kind == ProcKind::PKVariant) {
-            if libAether::v0::str::eq(sy.name, bt) || libAether::v0::str::eq(sy.qname, bt) { return u32(i + 1); };
+            if libAether::v0::str::eq(sy.name, bt) || libAether::v0::str::eq(sy.qname, bt) { return u32(i + 1); }
         };
     };
     return 0;
@@ -2223,12 +2813,12 @@ u32 tf_find_method_sym(Program& prog, u32 owner, libAether::TL::String::View nam
 libAether::TL::String::View tf_elem_type(libAether::TL::String::View bt) {
     libAether::TL::String::View t = tf_trim(bt);
     if t.length == 0 { return sv_empty(); };
-    u8 last = u8(t.data[t.length - 1]);
+    u8 last = u8(t.data[t.length - 1])!;
     if last == 42 || last == 38 { t.length = t.length - 1; return tf_trim(t); };
     if last == 93 {
         i32 open = -1;
         for (usize i = 0; i < t.length; i = i + 1) {
-            if u8(t.data[i]) == 91 { open = i32(i); };
+            if u8(t.data[i])! == 91 { open = i32(i); };
         };
         if open >= 0 { return tf_trim(libAether::v0::str::slice(t, 0, usize(open))); };
     };
@@ -2280,7 +2870,7 @@ bool proc_lit_value(ast::AstUnit& u, u32 id, i64& out) {
     if n == null { return false; };
     if n->kind == ast::NodeKind::IntLit {
         if n->payload > 9223372036854775807 { return false; };
-        out = i64(n->payload);
+        out = i64(n->payload)!;
         return true;
     };
     if n->kind == ast::NodeKind::Unary {
@@ -2309,7 +2899,7 @@ bool proc_lit_fits_type(ast::AstUnit& u, u32 id, libAether::TL::String::View t) 
     };
     if text::sv_eq_cstr(b, "u8") || text::sv_eq_cstr(b, "c8") { bits = 8; }
     else if text::sv_eq_cstr(b, "i8") { bits = 8; sg = true; }
-    else if text::sv_eq_cstr(b, "u16") { bits = 16; }
+    else if text::sv_eq_cstr(b, "u16") || text::sv_eq_cstr(b, "c16") { bits = 16; }
     else if text::sv_eq_cstr(b, "i16") { bits = 16; sg = true; }
     else if text::sv_eq_cstr(b, "u32") { bits = 32; }
     else if text::sv_eq_cstr(b, "i32") || text::sv_eq_cstr(b, "c32") { bits = 32; sg = true; }
@@ -2364,7 +2954,7 @@ libAether::TL::String::View tf_infer(Program& prog, u32 self, ast::AstUnit& tmp,
     if n->kind == ast::NodeKind::Ident || n->kind == ast::NodeKind::Path {
         libAether::TL::String::View nm = n->text;
         for (usize i = 0; i + 1 < nm.length; i = i + 1) {
-            if u8(nm.data[i]) == 58 && u8(nm.data[i + 1]) == 58 {
+            if u8(nm.data[i])! == 58 && u8(nm.data[i + 1])! == 58 {
                 nm = libAether::TL::String::View { .data = nm.data + (i + 2), .length = nm.length - i - 2 };
             };
         };
@@ -2477,13 +3067,22 @@ libAether::TL::String::View tf_infer(Program& prog, u32 self, ast::AstUnit& tmp,
         };
         if text::sv_eq_cstr(op, "*") {
             libAether::TL::String::View t = tf_trim(inner);
-            if t.length > 0 && u8(t.data[t.length - 1]) == 42 { t.length = t.length - 1; };
+            if t.length > 0 && u8(t.data[t.length - 1])! == 42 { t.length = t.length - 1; };
             return tf_trim(t);
         };
         return inner;
     };
     if n->kind == ast::NodeKind::Binary {
         libAether::TL::String::View op = tf_trim(n->text);
+        if text::sv_eq_cstr(op, "?:") {
+            u32 c = n->first_child;
+            if c == 0 { return sv_empty(); };
+            ast::AstNode* cn = tmp.get(c);
+            u32 then_id = 0;
+            if cn != null { then_id = cn->next_sibling; };
+            if then_id == 0 { return sv_empty(); };
+            return tf_infer(prog, self, tmp, then_id, locals, nlocals, a, sm, diags);
+        };
         if text::sv_eq_cstr(op, "<") || text::sv_eq_cstr(op, ">") || text::sv_eq_cstr(op, "<=") || text::sv_eq_cstr(op, ">=") || text::sv_eq_cstr(op, "==") || text::sv_eq_cstr(op, "!=") || text::sv_eq_cstr(op, "&&") || text::sv_eq_cstr(op, "||") { return sv_lit("bool"); };
         u32 l = n->first_child;
         u32 r = 0;
@@ -2565,11 +3164,11 @@ libAether::TL::String::View tf_resolve(Program& prog, ast::AstUnit* units, usize
         steps = steps + 1;
         let matched = false;
         if i + 7 <= usize(text.length) {
-            if u8(text.data[i]) == 116 && u8(text.data[i + 1]) == 121 && u8(text.data[i + 2]) == 112 && u8(text.data[i + 3]) == 101 && u8(text.data[i + 4]) == 111 && u8(text.data[i + 5]) == 102 && u8(text.data[i + 6]) == 40 {
+            if u8(text.data[i])! == 116 && u8(text.data[i + 1])! == 121 && u8(text.data[i + 2])! == 112 && u8(text.data[i + 3])! == 101 && u8(text.data[i + 4])! == 111 && u8(text.data[i + 5])! == 102 && u8(text.data[i + 6])! == 40 {
                 usize j = i + 7;
                 usize depth = 0;
                 while j < usize(text.length) {
-                    u8 c = u8(text.data[j]);
+                    u8 c = u8(text.data[j])!;
                     if c == 40 { depth = depth + 1; }
                     else if c == 41 {
                         if depth == 0 { j = j + 1; break; };
@@ -2578,7 +3177,7 @@ libAether::TL::String::View tf_resolve(Program& prog, ast::AstUnit* units, usize
                     j = j + 1;
                 };
                 usize close = j;
-                if close > i + 7 && u8(text.data[close - 1]) == 41 { close = close - 1; };
+                if close > i + 7 && u8(text.data[close - 1])! == 41 { close = close - 1; };
                 usize ilen = 0;
                 if close > i + 7 { ilen = close - (i + 7); };
                 libAether::TL::String::View inner = tf_trim(libAether::TL::String::View { .data = text.data + (i + 7), .length = ilen });
@@ -2757,9 +3356,9 @@ void let_scan_returns(Program& prog, u32 self, libAether::v0::alloc::Arena& a, s
         };
         return;
     };
-    if n->kind == ast::NodeKind::Block || n->kind == ast::NodeKind::If || n->kind == ast::NodeKind::While
+    if (n->kind == ast::NodeKind::Block || n->kind == ast::NodeKind::If || n->kind == ast::NodeKind::While
         || n->kind == ast::NodeKind::For || n->kind == ast::NodeKind::Switch || n->kind == ast::NodeKind::Case
-        || n->kind == ast::NodeKind::DefaultCase {
+        || n->kind == ast::NodeKind::DefaultCase) {
         u32 ch = n->first_child;
         while ch != 0 {
             ast::AstNode* cn = u.get(ch);
@@ -2786,14 +3385,7 @@ struct LetFnList {
     public:
     bool push(libAether::v0::alloc::Arena& a, LetFn item) {
         using this;
-        LetFn* p = items;
-        usize l = len;
-        usize c = cap;
-        if !libAether::v0::vec::append<LetFn>(a, &p, l, c, item, 16) { return false; };
-        items = p;
-        len = l;
-        cap = c;
-        return true;
+        return libAether::v0::vec::append<LetFn>(a, &items, len, cap, item, 16);
     };
 };
 
@@ -2965,9 +3557,30 @@ bool tc_ident_cont(u8 c) {
 bool tc_has_angle(libAether::TL::String::View t) {
     if t.data == null { return false; };
     for (usize i = 0; i < t.length; i = i + 1) {
-        if u8(t.data[i]) == 60 { return true; };
+        if u8(t.data[i])! == 60 { return true; };
     };
     return false;
+};
+
+// Case- and underscore-insensitive name compare for comptime type functions:
+// `GetFirstType` matches legacy `get_first_type`.
+bool tc_name_eq(libAether::TL::String::View a, libAether::TL::String::View b) {
+    if a.data == null || b.data == null { return false; };
+    usize ai = 0;
+    usize bi = 0;
+    while true {
+        while ai < a.length && u8(a.data[ai])! == 95 { ai = ai + 1; };
+        while bi < b.length && u8(b.data[bi])! == 95 { bi = bi + 1; };
+        if ai >= a.length || bi >= b.length { break; };
+        u8 ac = u8(a.data[ai])!;
+        u8 bc = u8(b.data[bi])!;
+        if ac >= 65 && ac <= 90 { ac = ac + 32; };
+        if bc >= 65 && bc <= 90 { bc = bc + 32; };
+        if ac != bc { return false; };
+        ai = ai + 1;
+        bi = bi + 1;
+    };
+    return ai >= a.length && bi >= b.length;
 };
 
 // Collects the symbols of comptime functions whose return type is exactly
@@ -2979,7 +3592,7 @@ void tc_build_type_fns(Program& prog, libAether::v0::alloc::Arena& a) {
         ProcSym* s = &prog.syms[i];
         i = i + 1;
         if s->kind != ProcKind::PKFunction { continue; };
-        if s->owner != 0 || s->node == 0 { continue; };
+        if s->node == 0 { continue; };
         if !s->flags.is_comptime { continue; };
         if !text::sv_eq_cstr(proc_trim(s->type_text), "type") { continue; };
         u32* p = prog.type_fn_syms;
@@ -3001,7 +3614,7 @@ u32 tc_find_type_fn(Program& prog, libAether::v0::alloc::Arena& a, libAether::TL
         while i < prog.type_fn_len {
             u32 sid = prog.type_fn_syms[i];
             ProcSym* s = &prog.syms[usize(sid - 1)];
-            if libAether::v0::str::eq(s->name, name) || libAether::v0::str::eq(s->qname, name) { return sid; };
+            if tc_name_eq(s->name, name) || libAether::v0::str::eq(s->qname, name) { return sid; };
             i = i + 1;
         };
         return 0;
@@ -3009,10 +3622,10 @@ u32 tc_find_type_fn(Program& prog, libAether::v0::alloc::Arena& a, libAether::TL
     for (usize i = 0; i < prog.len; i = i + 1) {
         ProcSym* s = &prog.syms[i];
         if s->kind != ProcKind::PKFunction { continue; };
-        if s->owner != 0 || s->node == 0 { continue; };
+        if s->node == 0 { continue; };
         if !s->flags.is_comptime { continue; };
         if !text::sv_eq_cstr(proc_trim(s->type_text), "type") { continue; };
-        if libAether::v0::str::eq(s->name, name) || libAether::v0::str::eq(s->qname, name) { return u32(i + 1); };
+        if tc_name_eq(s->name, name) || libAether::v0::str::eq(s->qname, name) { return u32(i + 1); };
     };
     return 0;
 };
@@ -3024,7 +3637,7 @@ usize tc_split_args(libAether::TL::String::View inner, libAether::TL::String::Vi
     i32 depth = 0;
     for (usize i = 0; i <= inner.length; i = i + 1) {
         u8 c = 0;
-        if i < inner.length { c = u8(inner.data[i]); };
+        if i < inner.length { c = u8(inner.data[i])!; };
         if i == inner.length || (c == 44 && depth == 0) {
             libAether::TL::String::View part = proc_trim(libAether::v0::str::slice(inner, st, i));
             if part.length > 0 && n < cap { out[n] = part; n = n + 1; };
@@ -3054,6 +3667,99 @@ usize tc_find_bind(TypeCallCtx* ctx, libAether::TL::String::View name) {
     return 0;
 };
 
+bool tc_text_i64(libAether::TL::String::View t, i64& out) {
+    t = proc_trim(t);
+    if t.length == 0 { return false; };
+    usize i = 0;
+    bool neg = false;
+    if u8(t.data[0])! == 45 { neg = true; i = 1; };
+    if i >= t.length { return false; };
+    i64 v = 0;
+    while i < t.length {
+        u8 c = u8(t.data[i])!;
+        if c < 48 || c > 57 { return false; };
+        v = v * 10 + i64(c - 48);
+        i = i + 1;
+    };
+    if neg { v = 0 - v; };
+    out = v;
+    return true;
+};
+
+bool tc_eval_num(ast::AstUnit& u, u32 id, TypeCallCtx* ctx, i64& out) {
+    ast::AstNode* n = u.get(id);
+    if n == null { return false; };
+    if n->kind == ast::NodeKind::IntLit { out = i64(n->payload)!; return true; };
+    if n->kind == ast::NodeKind::Unary {
+        u32 ch = n->first_child;
+        i64 v = 0;
+        if !tc_eval_num(u, ch, ctx, v) { return false; };
+        if text::sv_eq_cstr(proc_trim(n->text), "-") { out = 0 - v; return true; };
+        if text::sv_eq_cstr(proc_trim(n->text), "+") { out = v; return true; };
+        return false;
+    };
+    if n->kind == ast::NodeKind::Ident || n->kind == ast::NodeKind::Path {
+        usize bi = tc_find_bind(ctx, n->text);
+        if bi != 0 && !ctx->items[bi - 1].is_array { return tc_text_i64(ctx->items[bi - 1].joined, out); };
+        return tc_text_i64(n->text, out);
+    };
+    if n->kind == ast::NodeKind::Member {
+        u32 bc = n->first_child;
+        ast::AstNode* bn = u.get(bc);
+        if bn == null || (bn->kind != ast::NodeKind::Ident && bn->kind != ast::NodeKind::Path) { return false; };
+        if !text::sv_eq_cstr(proc_trim(n->text), "length") { return false; };
+        usize bi = tc_find_bind(ctx, bn->text);
+        if bi == 0 || !ctx->items[bi - 1].is_array { return false; };
+        out = i64(mono_list_count(ctx->items[bi - 1].joined));
+        return true;
+    };
+    if n->kind == ast::NodeKind::Binary {
+        u32 lc = n->first_child;
+        ast::AstNode* ln = u.get(lc);
+        if ln == null { return false; };
+        u32 rc = ln->next_sibling;
+        i64 lv = 0;
+        i64 rv = 0;
+        if !tc_eval_num(u, lc, ctx, lv) || !tc_eval_num(u, rc, ctx, rv) { return false; };
+        libAether::TL::String::View op = proc_trim(n->text);
+        if text::sv_eq_cstr(op, "+") { out = lv + rv; return true; };
+        if text::sv_eq_cstr(op, "-") { out = lv - rv; return true; };
+        if text::sv_eq_cstr(op, "*") { out = lv * rv; return true; };
+        if text::sv_eq_cstr(op, "/") { if rv == 0 { return false; }; out = lv / rv; return true; };
+        if text::sv_eq_cstr(op, "%") { if rv == 0 { return false; }; out = lv % rv; return true; };
+        return false;
+    };
+    return false;
+};
+
+bool tc_eval_cond(ast::AstUnit& u, u32 id, TypeCallCtx* ctx) {
+    ast::AstNode* n = u.get(id);
+    if n == null { return false; };
+    if n->kind == ast::NodeKind::BoolLit { return n->payload != 0; };
+    i64 v = 0;
+    if tc_eval_num(u, id, ctx, v) { return v != 0; };
+    if n->kind == ast::NodeKind::Binary {
+        u32 lc = n->first_child;
+        ast::AstNode* ln = u.get(lc);
+        if ln == null { return false; };
+        u32 rc = ln->next_sibling;
+        i64 lv = 0;
+        i64 rv = 0;
+        if !tc_eval_num(u, lc, ctx, lv) || !tc_eval_num(u, rc, ctx, rv) { return false; };
+        libAether::TL::String::View op = proc_trim(n->text);
+        if text::sv_eq_cstr(op, "==") { return lv == rv; };
+        if text::sv_eq_cstr(op, "!=") { return lv != rv; };
+        if text::sv_eq_cstr(op, "<") { return lv < rv; };
+        if text::sv_eq_cstr(op, "<=") { return lv <= rv; };
+        if text::sv_eq_cstr(op, ">") { return lv > rv; };
+        if text::sv_eq_cstr(op, ">=") { return lv >= rv; };
+        if text::sv_eq_cstr(op, "&&") { return lv != 0 && rv != 0; };
+        if text::sv_eq_cstr(op, "||") { return lv != 0 || rv != 0; };
+        return false;
+    };
+    return false;
+};
+
 libAether::TL::String::View tc_eval_expr(Program& prog, ast::AstUnit* units, usize count, libAether::v0::alloc::Arena& a, ast::AstUnit& u, u32 id, TypeCallCtx* ctx, diag::DiagList& diags, source::Span sp, usize depth, bool& bad) {
     ast::AstNode* n = u.get(id);
     if n == null { bad = true; return sv_empty(); };
@@ -3063,6 +3769,14 @@ libAether::TL::String::View tc_eval_expr(Program& prog, ast::AstUnit* units, usi
         return n->text;
     };
     if n->kind == ast::NodeKind::TypeRef { return n->text; };
+    if n->kind == ast::NodeKind::Member || n->kind == ast::NodeKind::Binary || n->kind == ast::NodeKind::Unary {
+        i64 nv = 0;
+        if !tc_eval_num(u, id, ctx, nv) { bad = true; return sv_empty(); };
+        text::TextBuf nb;
+        nb.init();
+        nb.add_i64(a, nv);
+        return nb.view();
+    };
     if n->kind == ast::NodeKind::Index {
         u32 base = n->first_child;
         ast::AstNode* bn = u.get(base);
@@ -3071,9 +3785,9 @@ libAether::TL::String::View tc_eval_expr(Program& prog, ast::AstUnit* units, usi
         if bi == 0 { bad = true; return sv_empty(); };
         TypeCallBind b = ctx->items[bi - 1];
         u32 ix = bn->next_sibling;
-        ast::AstNode* xn = u.get(ix);
-        if xn == null || xn->kind != ast::NodeKind::IntLit { bad = true; return sv_empty(); };
-        usize idx = usize(xn->payload);
+        i64 idxv = 0;
+        if !tc_eval_num(u, ix, ctx, idxv) || idxv < 0 { bad = true; return sv_empty(); };
+        usize idx = usize(idxv);
         if !b.is_array {
             if idx != 0 { bad = true; return sv_empty(); };
             return b.joined;
@@ -3144,9 +3858,9 @@ libAether::TL::String::View tc_eval_block(Program& prog, ast::AstUnit* units, us
                 ast::AstNode* tn = u.get(thenb);
                 if tn != null { elseb = tn->next_sibling; };
             };
-            if cn != null && cn->kind == ast::NodeKind::BoolLit {
+            if cn != null {
                 u32 chosen = 0;
-                if cn->payload != 0 { chosen = thenb; } else { chosen = elseb; };
+                if tc_eval_cond(u, cond, ctx) { chosen = thenb; } else { chosen = elseb; };
                 if chosen != 0 {
                     libAether::TL::String::View r = tc_eval_block(prog, units, count, a, u, chosen, ctx, diags, sp, depth, bad, returned);
                     if returned || bad { return r; };
@@ -3196,7 +3910,7 @@ libAether::TL::String::View tc_eval_type_fn(Program& prog, ast::AstUnit* units, 
         } else if tp->kind == ast::NodeKind::Block { body = ch; };
         ch = tp->next_sibling;
     };
-    if body == 0 { bad = true; return sv_empty(); };
+    if body == 0 { return s.name; };
     bool returned = false;
     libAether::TL::String::View res = tc_eval_block(prog, units, count, a, u, body, &ctx, diags, sp, depth + 1, bad, returned);
     if !returned || bad { bad = true; return sv_empty(); };
@@ -3204,37 +3918,40 @@ libAether::TL::String::View tc_eval_type_fn(Program& prog, ast::AstUnit* units, 
 };
 
 libAether::TL::String::View tc_resolve_text(Program& prog, ast::AstUnit* units, usize count, libAether::v0::alloc::Arena& a, libAether::TL::String::View text, diag::DiagList& diags, source::Span sp, usize depth) {
-    if depth > 12 || text.length == 0 || text.data == null || !tc_has_angle(text) { return proc_trim(text); };
+    if depth > 12 || text.length == 0 || text.data == null { return proc_trim(text); };
+    if !prog.type_fn_ready { tc_build_type_fns(prog, a); };
+    if prog.type_fn_len == 0 { return proc_trim(text); };
     text::TextBuf out;
     out.init();
     usize i = 0;
     usize guard = 0;
     while i < usize(text.length) && guard < 1024 {
         guard = guard + 1;
-        u8 c = u8(text.data[i]);
+        u8 c = u8(text.data[i])!;
         if tc_ident_start(c) {
             usize j = i + 1;
             while j < usize(text.length) {
-                u8 cj = u8(text.data[j]);
+                u8 cj = u8(text.data[j])!;
                 if tc_ident_cont(cj) {
                     j = j + 1;
-                } else if cj == 58 && j + 2 < usize(text.length) && u8(text.data[j + 1]) == 58 && tc_ident_start(u8(text.data[j + 2])) {
+                } else if cj == 58 && j + 2 < usize(text.length) && u8(text.data[j + 1])! == 58 && tc_ident_start(u8(text.data[j + 2])!) {
                     j = j + 2;
-                    while j < usize(text.length) && tc_ident_cont(u8(text.data[j])) { j = j + 1; };
+                    while j < usize(text.length) && tc_ident_cont(u8(text.data[j])!) { j = j + 1; };
                 } else {
                     break;
                 };
             };
             libAether::TL::String::View name = libAether::v0::str::slice(text, i, j);
             usize k = j;
-            while k < usize(text.length) && (u8(text.data[k]) == 32 || u8(text.data[k]) == 9) { k = k + 1; };
-            if k < usize(text.length) && u8(text.data[k]) == 60 {
-                u32 symi = tc_find_type_fn(prog, a, name);
+            while k < usize(text.length) && (u8(text.data[k])! == 32 || u8(text.data[k])! == 9) { k = k + 1; };
+            u32 symi0 = tc_find_type_fn(prog, a, name);
+            if k < usize(text.length) && u8(text.data[k])! == 60 {
+                u32 symi = symi0;
                 if symi != 0 {
                     usize m = k + 1;
                     i32 dep = 1;
                     while m < usize(text.length) && dep > 0 {
-                        u8 mc = u8(text.data[m]);
+                        u8 mc = u8(text.data[m])!;
                         if mc == 60 { dep = dep + 1; }
                         else if mc == 62 { dep = dep - 1; };
                         if dep > 0 { m = m + 1; };
@@ -3254,7 +3971,11 @@ libAether::TL::String::View tc_resolve_text(Program& prog, ast::AstUnit* units, 
                             libAether::TL::String::View res = tc_eval_type_fn(prog, units, count, a, symi, rargs, nr, diags, sp, depth + 1, bad);
                             if !bad && res.length > 0 {
                                 out.view_add(a, res);
-                                i = m + 1;
+                                let ne = m + 1;
+                                let p2 = ne;
+                                while p2 < usize(text.length) && (u8(text.data[p2])! == 32 || u8(text.data[p2])! == 9) { p2 = p2 + 1; };
+                                if p2 + 1 < usize(text.length) && u8(text.data[p2])! == 40 && u8(text.data[p2 + 1])! == 41 { ne = p2 + 2; };
+                                i = ne;
                                 continue;
                             };
                         };
@@ -3267,6 +3988,17 @@ libAether::TL::String::View tc_resolve_text(Program& prog, ast::AstUnit* units, 
                         i = m + 1;
                         continue;
                     };
+                };
+            } else if symi0 != 0 {
+                let paren = k + 1 < usize(text.length) && u8(text.data[k])! == 40 && u8(text.data[k + 1])! == 41;
+                libAether::TL::String::View* zargs = libAether::v0::alloc::arena_alloc_type<libAether::TL::String::View>(a, 1);
+                bool bad = false;
+                libAether::TL::String::View res = tc_eval_type_fn(prog, units, count, a, symi0, zargs, 0, diags, sp, depth + 1, bad);
+                if !bad && res.length > 0 {
+                    out.view_add(a, res);
+                    i = j;
+                    if paren { i = k + 2; };
+                    continue;
                 };
             };
             out.view_add(a, name);
@@ -3285,8 +4017,8 @@ void tc_sync_sym(Program& prog, u32 unit_idx, u32 node_id, libAether::TL::String
     for (usize i = 0; i < prog.len; i = i + 1) {
         ProcSym s = prog.syms[i];
         if (s.unit != unit_idx || s.node != node_id) { continue; };
-        if s.kind == ProcKind::PKFunction || s.kind == ProcKind::PKExternFn || s.kind == ProcKind::PKField
-            || s.kind == ProcKind::PKGlobal || s.kind == ProcKind::PKTypeAlias {
+        if (s.kind == ProcKind::PKFunction || s.kind == ProcKind::PKExternFn || s.kind == ProcKind::PKField
+            || s.kind == ProcKind::PKGlobal || s.kind == ProcKind::PKTypeAlias) {
             prog.syms[usize(i)].type_text = nt;
         };
     };
@@ -3297,16 +4029,16 @@ void tc_walk(Program& prog, ast::AstUnit* units, usize count, libAether::v0::all
     while id <= u32(au.len) {
     ast::NodeKind k = au.nodes[usize(id - 1)].kind;
     source::Span sp = au.nodes[usize(id - 1)].span;
-    if k == ast::NodeKind::Function || k == ast::NodeKind::ExternFn || k == ast::NodeKind::Param
+    if (k == ast::NodeKind::Function || k == ast::NodeKind::ExternFn || k == ast::NodeKind::Param
         || k == ast::NodeKind::Field || k == ast::NodeKind::Let || k == ast::NodeKind::Global
-        || k == ast::NodeKind::TypeAlias {
-        if tc_has_angle(au.nodes[usize(id - 1)].text2) {
+        || k == ast::NodeKind::TypeAlias) {
+        if au.nodes[usize(id - 1)].text2.length > 0 && prog.type_fn_len > 0 {
             libAether::TL::String::View nt = tc_resolve_text(prog, units, count, a, au.nodes[usize(id - 1)].text2, diags, sp, 0);
             au.nodes[usize(id - 1)].text2 = nt;
             tc_sync_sym(prog, unit_idx, id, nt);
         };
     } else if k == ast::NodeKind::TypeRef || k == ast::NodeKind::TypeArg || k == ast::NodeKind::StructInit {
-        if tc_has_angle(au.nodes[usize(id - 1)].text) {
+        if au.nodes[usize(id - 1)].text.length > 0 && prog.type_fn_len > 0 {
             au.nodes[usize(id - 1)].text = tc_resolve_text(prog, units, count, a, au.nodes[usize(id - 1)].text, diags, sp, 0);
         };
     } else if k == ast::NodeKind::Call {
@@ -3376,39 +4108,39 @@ void tc_walk(Program& prog, ast::AstUnit* units, usize count, libAether::v0::all
 bool vta_word_at(libAether::TL::String::View t, usize p, libAether::TL::String::View w) {
     if p + usize(w.length) > usize(t.length) { return false; };
     for (usize i = 0; i < usize(w.length); i = i + 1) {
-        if u8(t.data[p + i]) != u8(w.data[i]) { return false; };
+        if u8(t.data[p + i])! != u8(w.data[i])! { return false; };
     };
-    if p > 0 && tc_ident_cont(u8(t.data[p - 1])) { return false; };
-    if p + usize(w.length) < usize(t.length) && tc_ident_cont(u8(t.data[p + usize(w.length)])) { return false; };
+    if p > 0 && tc_ident_cont(u8(t.data[p - 1])!) { return false; };
+    if p + usize(w.length) < usize(t.length) && tc_ident_cont(u8(t.data[p + usize(w.length)])!) { return false; };
     return true;
 };
 
 bool vta_indexed_at(libAether::TL::String::View t, usize p) {
     usize q = p;
-    while q < usize(t.length) && (u8(t.data[q]) == 32 || u8(t.data[q]) == 9) { q = q + 1; };
-    if q >= usize(t.length) || u8(t.data[q]) != 91 { return false; };
+    while q < usize(t.length) && (u8(t.data[q])! == 32 || u8(t.data[q])! == 9) { q = q + 1; };
+    if q >= usize(t.length) || u8(t.data[q])! != 91 { return false; };
     q = q + 1;
     let any = false;
-    while q < usize(t.length) && u8(t.data[q]) >= 48 && u8(t.data[q]) <= 57 { any = true; q = q + 1; };
+    while q < usize(t.length) && u8(t.data[q])! >= 48 && u8(t.data[q])! <= 57 { any = true; q = q + 1; };
     if !any { return false; };
-    return q < usize(t.length) && u8(t.data[q]) == 93;
+    return q < usize(t.length) && u8(t.data[q])! == 93;
 };
 
 bool vta_pack_at(libAether::TL::String::View t, usize p) {
     usize q = p;
-    while q < usize(t.length) && (u8(t.data[q]) == 32 || u8(t.data[q]) == 9) { q = q + 1; };
+    while q < usize(t.length) && (u8(t.data[q])! == 32 || u8(t.data[q])! == 9) { q = q + 1; };
     if q + 2 >= usize(t.length) { return false; };
-    return u8(t.data[q]) == 46 && u8(t.data[q + 1]) == 46 && u8(t.data[q + 2]) == 46;
+    return u8(t.data[q])! == 46 && u8(t.data[q + 1])! == 46 && u8(t.data[q + 2])! == 46;
 };
 
 bool vta_bad_in_text(libAether::TL::String::View t, libAether::TL::String::View* names, usize nn, libAether::TL::String::View& which) {
     if t.data == null || t.length == 0 { return false; };
     usize i = 0;
     while i < usize(t.length) {
-        u8 c = u8(t.data[i]);
+        u8 c = u8(t.data[i])!;
         if tc_ident_start(c) {
             usize j = i + 1;
-            while j < usize(t.length) && tc_ident_cont(u8(t.data[j])) { j = j + 1; };
+            while j < usize(t.length) && tc_ident_cont(u8(t.data[j])!) { j = j + 1; };
             for (usize k = 0; k < nn; k = k + 1) {
                 if vta_word_at(t, i, names[k]) {
                     usize after = i + usize(names[k].length);
@@ -3441,8 +4173,8 @@ void vta_scan(ast::AstUnit& u, u32 id, libAether::TL::String::View* names, usize
     if id == 0 || usize(id) > u.len { return; };
     ast::AstNode* n = &u.nodes[usize(id - 1)];
     ast::NodeKind k = n->kind;
-    if k == ast::NodeKind::Struct || k == ast::NodeKind::EnumStruct || k == ast::NodeKind::EnumDecl
-        || k == ast::NodeKind::Extension || k == ast::NodeKind::ExternFn || k == ast::NodeKind::ExternBlock {
+    if (k == ast::NodeKind::Struct || k == ast::NodeKind::EnumStruct || k == ast::NodeKind::EnumDecl
+        || k == ast::NodeKind::Extension || k == ast::NodeKind::ExternFn || k == ast::NodeKind::ExternBlock) {
         return;
     };
     if k == ast::NodeKind::Function {
@@ -3456,9 +4188,16 @@ void vta_scan(ast::AstUnit& u, u32 id, libAether::TL::String::View* names, usize
         };
         if own { return; };
         vta_check_text(u, id, n->text2, names, nn, a, diags);
-    } else if k == ast::NodeKind::Param || k == ast::NodeKind::Field || k == ast::NodeKind::Let
-        || k == ast::NodeKind::Global || k == ast::NodeKind::TypeAlias {
-        vta_check_text(u, id, n->text2, names, nn, a, diags);
+    } else if (k == ast::NodeKind::Param || k == ast::NodeKind::Field || k == ast::NodeKind::Let
+        || k == ast::NodeKind::Global || k == ast::NodeKind::TypeAlias) {
+        let skip_pack = false;
+        if k == ast::NodeKind::Param && n->text.length > 0 {
+            libAether::TL::String::View pt = proc_trim(n->text2);
+            for (usize kk = 0; kk < nn; kk = kk + 1) {
+                if libAether::v0::str::eq(pt, names[kk]) { skip_pack = true; break; };
+            };
+        };
+        if !skip_pack { vta_check_text(u, id, n->text2, names, nn, a, diags); };
     } else if k == ast::NodeKind::TypeRef || k == ast::NodeKind::TypeArg || k == ast::NodeKind::StructInit {
         vta_check_text(u, id, n->text, names, nn, a, diags);
     };
@@ -3480,21 +4219,21 @@ void vta_add_param_text(libAether::TL::String::View t2, libAether::TL::String::V
     if t.length == 0 { return; };
     usize a = 0;
     usize b = usize(t.length);
-    if b > a && u8(t.data[0]) == 60 { a = 1; };
-    if b > a && u8(t.data[b - 1]) == 62 { b = b - 1; };
+    if b > a && u8(t.data[0])! == 60 { a = 1; };
+    if b > a && u8(t.data[b - 1])! == 62 { b = b - 1; };
     usize st = a;
     i32 depth = 0;
     for (usize i = a; i <= b; i = i + 1) {
         u8 c = 0;
-        if i < b { c = u8(t.data[i]); };
+        if i < b { c = u8(t.data[i])!; };
         if i == b || (c == 44 && depth == 0) {
             libAether::TL::String::View seg = proc_trim(libAether::v0::str::slice(t, st, i));
             if seg.length > 0 && nn < cap {
                 usize e = 0;
-                while e < usize(seg.length) && tc_ident_cont(u8(seg.data[e])) { e = e + 1; };
+                while e < usize(seg.length) && tc_ident_cont(u8(seg.data[e])!) { e = e + 1; };
                 libAether::TL::String::View pname = libAether::v0::str::slice(seg, 0, e);
                 usize col = e;
-                while col < usize(seg.length) && u8(seg.data[col]) != 58 { col = col + 1; };
+                while col < usize(seg.length) && u8(seg.data[col])! != 58 { col = col + 1; };
                 if pname.length > 0 && col < usize(seg.length) {
                     libAether::TL::String::View cons = proc_trim(libAether::v0::str::slice(seg, col + 1, usize(seg.length)));
                     if is_type_array_constraint(cons) {
@@ -3514,8 +4253,8 @@ void vta_walk(ast::AstUnit& u, u32 id, libAether::v0::alloc::Arena& a, diag::Dia
     while id <= u32(u.len) {
     ast::AstNode* n = &u.nodes[usize(id - 1)];
     ast::NodeKind k = n->kind;
-    if k == ast::NodeKind::Struct || k == ast::NodeKind::EnumStruct || k == ast::NodeKind::EnumDecl
-        || k == ast::NodeKind::Function || k == ast::NodeKind::ExternFn || k == ast::NodeKind::Extension {
+    if (k == ast::NodeKind::Struct || k == ast::NodeKind::EnumStruct || k == ast::NodeKind::EnumDecl
+        || k == ast::NodeKind::Function || k == ast::NodeKind::ExternFn || k == ast::NodeKind::Extension) {
         libAether::TL::String::View* names = libAether::v0::alloc::arena_alloc_type<libAether::TL::String::View>(a, 16);
         if names != null {
             usize nn = 0;
@@ -3551,6 +4290,399 @@ void vta_walk(ast::AstUnit& u, u32 id, libAether::v0::alloc::Arena& a, diag::Dia
     };
 };
 
+u8 vp_type_category(libAether::TL::String::View raw) {
+    libAether::TL::String::View t = proc_trim(raw);
+    if t.length == 0 { return 0; };
+    for (usize i = 0; i < t.length; i = i + 1) {
+        if u8(t.data[i])! == 42 { return 4; };
+    };
+    if libAether::v0::str::eq(t, libAether::v0::str::from_cstr("str")) || libAether::v0::str::eq(t, libAether::v0::str::from_cstr("c8*")) || libAether::v0::str::eq(t, libAether::v0::str::from_cstr("String::View")) || libAether::v0::str::eq(t, libAether::v0::str::from_cstr("String")) { return 4; };
+    if libAether::v0::str::eq(t, libAether::v0::str::from_cstr("bool")) { return 3; };
+    if libAether::v0::str::eq(t, libAether::v0::str::from_cstr("f32")) || libAether::v0::str::eq(t, libAether::v0::str::from_cstr("f64")) { return 2; };
+    if libAether::v0::str::eq(t, libAether::v0::str::from_cstr("c8")) || libAether::v0::str::eq(t, libAether::v0::str::from_cstr("c16")) || libAether::v0::str::eq(t, libAether::v0::str::from_cstr("c32")) || libAether::v0::str::eq(t, libAether::v0::str::from_cstr("char")) { return 5; };
+    if (libAether::v0::str::eq(t, libAether::v0::str::from_cstr("u8")) || libAether::v0::str::eq(t, libAether::v0::str::from_cstr("i8")) || libAether::v0::str::eq(t, libAether::v0::str::from_cstr("u16")) || libAether::v0::str::eq(t, libAether::v0::str::from_cstr("i16"))
+        || libAether::v0::str::eq(t, libAether::v0::str::from_cstr("u32")) || libAether::v0::str::eq(t, libAether::v0::str::from_cstr("i32")) || libAether::v0::str::eq(t, libAether::v0::str::from_cstr("u64")) || libAether::v0::str::eq(t, libAether::v0::str::from_cstr("i64"))
+        || libAether::v0::str::eq(t, libAether::v0::str::from_cstr("usize")) || libAether::v0::str::eq(t, libAether::v0::str::from_cstr("isize"))) { return 1; };
+    return 0;
+};
+
+u8 vp_ident_category(ast::AstUnit& u, libAether::TL::String::View name) {
+    usize len = u.len;
+    usize i = 0;
+    while i < len {
+        ast::AstNode& n = u.nodes[i];
+        if (n.kind == ast::NodeKind::Let || n.kind == ast::NodeKind::Param || n.kind == ast::NodeKind::Global) && libAether::v0::str::eq(n.text, name) {
+            u8 c = vp_type_category(n.text2);
+            if c != 0 { return c; };
+        };
+        i = i + 1;
+    };
+    return 0;
+};
+
+u8 vp_arg_category(ast::AstUnit& u, u32 id, libAether::TL::String::View& out_type) {
+    out_type = sv_empty();
+    ast::AstNode* n = u.get(id);
+    if n == null { return 0; };
+    if n->kind == ast::NodeKind::StringLit { out_type = libAether::v0::str::from_cstr("string"); return 4; };
+    if n->kind == ast::NodeKind::BoolLit { out_type = libAether::v0::str::from_cstr("bool"); return 3; };
+    if n->kind == ast::NodeKind::CharLit { out_type = libAether::v0::str::from_cstr("char"); return 5; };
+    if n->kind == ast::NodeKind::FloatLit { out_type = libAether::v0::str::from_cstr("float"); return 2; };
+    if n->kind == ast::NodeKind::IntLit { out_type = libAether::v0::str::from_cstr("integer"); return 1; };
+    if n->kind == ast::NodeKind::NullLit { out_type = libAether::v0::str::from_cstr("null"); return 6; };
+    if n->kind == ast::NodeKind::Unary {
+        if libAether::v0::str::eq(proc_trim(n->text), libAether::v0::str::from_cstr("&")) { out_type = libAether::v0::str::from_cstr("pointer"); return 4; };
+        if n->first_child != 0 { return vp_arg_category(u, n->first_child, out_type); };
+    };
+    if n->kind == ast::NodeKind::Ident {
+        u8 c = vp_ident_category(u, n->text);
+        out_type = n->text;
+        return c;
+    };
+    if n->kind == ast::NodeKind::Cast {
+        // `T(x)` conversion: the result has the cast type.
+        u32 ch = n->first_child;
+        ast::AstNode* tn = u.get(ch);
+        if tn != null {
+            u8 c = vp_type_category(tn->text);
+            out_type = tn->text;
+            return c;
+        };
+    };
+    return 0;
+};
+
+void vp_check_pack_indices(ast::AstUnit& u, u32 id, libAether::TL::String::View arr_name, libAether::TL::String::View pack_name, u32 pack_count, libAether::v0::alloc::Arena& a, diag::DiagList& diags) {
+    ast::AstNode* n = u.get(id);
+    if n == null { return; };
+    if n->kind == ast::NodeKind::TypeRef || n->kind == ast::NodeKind::TypeArg || n->kind == ast::NodeKind::StructInit {
+        libAether::TL::String::View t = proc_trim(n->text);
+        usize pos = 0;
+        while pos + 1 < t.length {
+            if u8(t.data[pos])! == 91 {
+                usize st = pos;
+                while st > 0 {
+                    u8 sc = u8(t.data[st - 1])!;
+                    if (sc >= 65 && sc <= 90) || (sc >= 97 && sc <= 122) || (sc >= 48 && sc <= 57) || sc == 95 { st = st - 1; } else { break; };
+                };
+                if !libAether::v0::str::eq(libAether::v0::str::slice(t, st, pos), arr_name) { pos = pos + 1; continue; };
+                usize q = pos + 1;
+                i64 idx = 0;
+                let any = false;
+                let neg = false;
+                if q < t.length && u8(t.data[q])! == 45 { neg = true; q = q + 1; };
+                while q < t.length && u8(t.data[q])! >= 48 && u8(t.data[q])! <= 57 { idx = idx * 10 + i64(u8(t.data[q])! - 48); any = true; q = q + 1; };
+                if any && q < t.length && u8(t.data[q])! == 93 && (neg || idx < 0 || u64(idx) >= u64(pack_count)) {
+                    text::TextBuf mb;
+                    mb.init();
+                    mb.str(a, "type array index is out of range for pack `");
+                    mb.view_add(a, arr_name);
+                    mb.str(a, "` of length ");
+                    mb.add_u32(a, pack_count);
+                    proc_err(diags, a, 4021, n->span, mb.view(), sv_lit("use an index from 0 to length - 1"));
+                    return;
+                };
+            };
+            pos = pos + 1;
+        };
+    };
+    if n->kind == ast::NodeKind::Index {
+        u32 bc = n->first_child;
+        ast::AstNode* bn = u.get(bc);
+        u32 ic = 0;
+        if bn != null { ic = bn->next_sibling; };
+        ast::AstNode* ix = u.get(ic);
+        if bn != null && ix != null && bn->kind == ast::NodeKind::Ident && ix->kind == ast::NodeKind::IntLit && (libAether::v0::str::eq(proc_trim(bn->text), pack_name) || libAether::v0::str::eq(proc_trim(bn->text), arr_name)) {
+            if u64(ix->payload) >= u64(pack_count) {
+                text::TextBuf mb;
+                mb.init();
+                mb.str(a, "pack index ");
+                mb.add_u32(a, u32(ix->payload));
+                mb.str(a, " is out of range for pack length ");
+                mb.add_u32(a, pack_count);
+                proc_err(diags, a, 4021, n->span, mb.view(), sv_lit("use an index from 0 to length - 1"));
+                return;
+            };
+        };
+    };
+    u32 ch = n->first_child;
+    while ch != 0 {
+        ast::AstNode* cn = u.get(ch);
+        if cn == null { break; };
+        u32 next = cn->next_sibling;
+        vp_check_pack_indices(u, ch, arr_name, pack_name, pack_count, a, diags);
+        ch = next;
+    };
+};
+
+void vp_check_fn_indices(ast::AstUnit& fu, libAether::TL::String::View fname, u32 pack_count, libAether::v0::alloc::Arena& a, diag::DiagList& diags) {
+    libAether::TL::String::View arr_name = sv_empty();
+    libAether::TL::String::View pack_name = sv_empty();
+    u32 fnode = 0;
+    usize fl = fu.len;
+    usize ni = 0;
+    while ni < fl {
+        ast::AstNode& cand = fu.nodes[ni];
+        if cand.kind == ast::NodeKind::Function && libAether::v0::str::eq(cand.text, fname) {
+            u32 pch = cand.first_child;
+            while pch != 0 {
+                ast::AstNode* pn = fu.get(pch);
+                if pn == null { break; };
+                if pn->kind == ast::NodeKind::TypeParam && arr_name.length == 0 && is_type_array_constraint(proc_trim(pn->text2)) { arr_name = pn->text; };
+                if pn->kind == ast::NodeKind::Param && arr_name.length > 0 && libAether::v0::str::eq(proc_trim(pn->text2), arr_name) && pack_name.length == 0 { pack_name = pn->text; };
+                pch = pn->next_sibling;
+            };
+            fnode = ni + 1;
+            break;
+        };
+        ni = ni + 1;
+    };
+    if fnode != 0 && arr_name.length > 0 {
+        vp_check_pack_indices(fu, fnode, arr_name, pack_name, pack_count, a, diags);
+    };
+};
+
+void vp_check_call(ast::AstUnit& u, u32 id, u32* rec_unit, libAether::TL::String::View* rec_name,
+    u32* rec_total, u32* rec_pk, u32* rec_gi, bool* rec_tc, usize nrec,
+    ast::AstUnit* units, libAether::v0::alloc::Arena& a, diag::DiagList& diags) {
+    ast::AstNode* n = u.get(id);
+    if n == null { return; };
+    u32 callee_id = n->first_child;
+    ast::AstNode* callee = u.get(callee_id);
+    if callee == null || (callee->kind != ast::NodeKind::Ident && callee->kind != ast::NodeKind::Path) { return; };
+    libAether::TL::String::View name = callee->text;
+    for (usize si = 0; si + 1 < name.length; si = si + 1) {
+        if u8(name.data[si])! == 58 && u8(name.data[si + 1])! == 58 {
+            // Qualified callee: do not match it to a pack function by short name.
+            return;
+        };
+    };
+    usize found = nrec;
+    usize fi = 0;
+    while fi < nrec {
+        if libAether::v0::str::eq(rec_name[fi], name) { found = fi; break; };
+        fi = fi + 1;
+    };
+    if found == nrec { return; };
+    // Collect type arguments, splitting top-level comma lists.
+    libAether::TL::String::View* targs = libAether::v0::alloc::arena_alloc_type<libAether::TL::String::View>(a, 64);
+    if targs == null { return; };
+    usize nt = 0;
+    let has_dots = false;
+    let has_any_ta = false;
+    u32 ch = callee->next_sibling;
+    while ch != 0 {
+        ast::AstNode* cn = u.get(ch);
+        if cn == null { break; };
+        if cn->kind == ast::NodeKind::TypeArg {
+            has_any_ta = true;
+            libAether::TL::String::View txt = proc_trim(cn->text);
+            for (usize ci = 0; ci < txt.length; ci = ci + 1) {
+                if u8(txt.data[ci])! == 46 && ci + 2 < txt.length && u8(txt.data[ci + 1])! == 46 && u8(txt.data[ci + 2])! == 46 { has_dots = true; };
+            };
+            usize cnt = mono_list_count(txt);
+            usize k = 0;
+            while k < cnt && nt < 64 {
+                targs[nt] = proc_trim(mono_nth_arg(txt, k));
+                nt = nt + 1;
+                k = k + 1;
+            };
+        };
+        ch = cn->next_sibling;
+    };
+    if has_dots { return; };
+    if !has_any_ta && (n->payload & 1) == 0 { return; };
+    u32 gi = rec_gi[found];
+    u32 pk = rec_pk[found];
+    if nt < gi { return; };
+    u32 pack_count = u32(nt) - gi;
+    if rec_total[found] == 0 {
+        vp_check_fn_indices(units[usize(rec_unit[found])], rec_name[found], pack_count, a, diags);
+        return;
+    };
+    usize nfixed = usize(rec_total[found]) - 1;
+    usize want = nfixed + usize(pack_count);
+    // Collect runtime argument nodes.
+    u32* vargs = libAether::v0::alloc::arena_alloc_type<u32>(a, 64);
+    if vargs == null { return; };
+    usize nargs = 0;
+    ch = callee->next_sibling;
+    while ch != 0 {
+        ast::AstNode* cn = u.get(ch);
+        if cn == null { break; };
+        if cn->kind != ast::NodeKind::TypeArg {
+            if nargs < 64 { vargs[nargs] = ch; };
+            nargs = nargs + 1;
+        };
+        ch = cn->next_sibling;
+    };
+    if nargs != want {
+        text::TextBuf mb;
+        mb.init();
+        mb.str(a, "wrong number of arguments to variadic function `");
+        mb.view_add(a, rec_name[found]);
+        mb.str(a, "`: expected ");
+        mb.add_u32(a, u32(want));
+        mb.str(a, ", got ");
+        mb.add_u32(a, u32(nargs));
+        proc_err(diags, a, 4021, n->span, mb.view(), sv_lit("pass one runtime argument per type in the variadic type pack"));
+        return;
+    };
+    usize ai = 0;
+    while ai < nargs && ai < 64 {
+        libAether::TL::String::View expected = sv_empty();
+        let check_type = false;
+        if ai >= usize(pk) && ai < usize(pk) + usize(pack_count) {
+            expected = targs[gi + u32(ai - usize(pk))];
+            check_type = true;
+        } else {
+            u32 pidx = u32(ai);
+            if ai >= usize(pk) + usize(pack_count) { pidx = u32(ai - usize(pack_count) + 1); };
+            ast::AstUnit& fu = units[usize(rec_unit[found])];
+            // Find the function declaration again by name for fixed param types.
+            usize flen = fu.len;
+            usize ni = 0;
+            while ni < flen {
+                ast::AstNode& cand = fu.nodes[ni];
+                if cand.kind == ast::NodeKind::Function && libAether::v0::str::eq(cand.text, rec_name[found]) {
+                    u32 pch = cand.first_child;
+                    u32 pi = 0;
+                    while pch != 0 {
+                        ast::AstNode* pn = fu.get(pch);
+                        if pn == null { break; };
+                        if pn->kind == ast::NodeKind::Param && !libAether::v0::str::eq(proc_trim(pn->text2), libAether::v0::str::from_cstr("...")) {
+                            if pi == pidx { expected = proc_trim(pn->text2); break; };
+                            pi = pi + 1;
+                        };
+                        pch = pn->next_sibling;
+                    };
+                    break;
+                };
+                ni = ni + 1;
+            };
+            // Fixed params that mention a generic parameter are only checked
+            // when the substituted text is concrete (pack elements are above).
+            check_type = expected.length > 0;
+        };
+        if check_type {
+            u8 ec = vp_type_category(expected);
+            libAether::TL::String::View atype = sv_empty();
+            u8 ac = vp_arg_category(u, vargs[ai], atype);
+            if ec != 0 && ac != 0 {
+                let mismatch = false;
+                if ac == 6 { if ec != 4 { mismatch = true; }; }
+                else if ec == 6 { mismatch = true; }
+                else if ec == 4 || ac == 4 { if ec != ac { mismatch = true; }; }
+                else if ec == 3 || ac == 3 { if ec != ac { mismatch = true; }; }
+                else if ec == 5 || ac == 5 { if ec != ac { mismatch = true; }; }
+                else if ec == 2 && ac == 1 { mismatch = false; }
+                else if ec != ac { mismatch = true; };
+                if mismatch {
+                    text::TextBuf mb;
+                    mb.init();
+                    mb.str(a, "argument ");
+                    mb.add_u32(a, u32(ai));
+                    mb.str(a, " of variadic function `");
+                    mb.view_add(a, rec_name[found]);
+                    mb.str(a, "` has type `");
+                    mb.view_add(a, atype);
+                    mb.str(a, "`, expected `");
+                    mb.view_add(a, expected);
+                    mb.str(a, "`");
+                    proc_err(diags, a, 4021, u.get(vargs[ai])->span, mb.view(), sv_lit("pass a value that matches the corresponding type in the variadic type pack"));
+                    return;
+                };
+            };
+        };
+        ai = ai + 1;
+    };
+    // Check literal pack indexes in the called function body against the
+    // actual pack length, including an empty pack.
+    vp_check_fn_indices(units[usize(rec_unit[found])], rec_name[found], pack_count, a, diags);
+};
+
+void vp_walk(ast::AstUnit& u, u32 id, u32* rec_unit, libAether::TL::String::View* rec_name,
+    u32* rec_total, u32* rec_pk, u32* rec_gi, bool* rec_tc, usize nrec,
+    ast::AstUnit* units, libAether::v0::alloc::Arena& a, diag::DiagList& diags) {
+    ast::AstNode* n = u.get(id);
+    if n == null { return; };
+    if n->kind == ast::NodeKind::Call {
+        vp_check_call(u, id, rec_unit, rec_name, rec_total, rec_pk, rec_gi, rec_tc, nrec, units, a, diags);
+    };
+    u32 ch = n->first_child;
+    while ch != 0 {
+        ast::AstNode* cn = u.get(ch);
+        if cn == null { break; };
+        u32 next = cn->next_sibling;
+        vp_walk(u, ch, rec_unit, rec_name, rec_total, rec_pk, rec_gi, rec_tc, nrec, units, a, diags);
+        ch = next;
+    };
+};
+
+void vpack_validate(ast::AstUnit* units, usize count, libAether::v0::alloc::Arena& a, diag::DiagList& diags) {
+    u32* rec_unit = libAether::v0::alloc::arena_alloc_type<u32>(a, 128);
+    libAether::TL::String::View* rec_name = libAether::v0::alloc::arena_alloc_type<libAether::TL::String::View>(a, 128);
+    u32* rec_total = libAether::v0::alloc::arena_alloc_type<u32>(a, 128);
+    u32* rec_pk = libAether::v0::alloc::arena_alloc_type<u32>(a, 128);
+    u32* rec_gi = libAether::v0::alloc::arena_alloc_type<u32>(a, 128);
+    bool* rec_tc = libAether::v0::alloc::arena_alloc_type<bool>(a, 128);
+    if rec_unit == null || rec_name == null || rec_total == null || rec_pk == null || rec_gi == null || rec_tc == null { return; };
+    usize nrec = 0;
+    usize uidx = 0;
+    while uidx < count {
+        ast::AstUnit& u = units[uidx];
+        usize ulen = u.len;
+        usize ni = 0;
+        while ni < ulen && nrec < 128 {
+            ast::AstNode& fn = u.nodes[ni];
+            if fn.kind == ast::NodeKind::Function {
+                libAether::TL::String::View arr_name = sv_empty();
+                u32 arr_gi = 0;
+                u32 gi = 0;
+                u32 total = 0;
+                let has_pack = false;
+                u32 pk = 0;
+                u32 ch = fn.first_child;
+                while ch != 0 {
+                    ast::AstNode* c = u.get(ch);
+                    if c == null { break; };
+                    if c->kind == ast::NodeKind::TypeParam {
+                        if arr_name.length == 0 && process::is_type_array_constraint(proc_trim(c->text2)) {
+                            arr_name = c->text;
+                            arr_gi = gi;
+                        };
+                        gi = gi + 1;
+                    } else if c->kind == ast::NodeKind::Param && !libAether::v0::str::eq(proc_trim(c->text2), libAether::v0::str::from_cstr("...")) {
+                        if arr_name.length > 0 && libAether::v0::str::eq(proc_trim(c->text2), arr_name) && (has_pack == false) {
+                            has_pack = true;
+                            pk = total;
+                        };
+                        total = total + 1;
+                    };
+                    ch = c->next_sibling;
+                };
+                if has_pack || arr_name.length > 0 {
+                    rec_unit[nrec] = u32(uidx);
+                    rec_name[nrec] = fn.text;
+                    if has_pack { rec_total[nrec] = total; } else { rec_total[nrec] = 0; };
+                    rec_pk[nrec] = pk;
+                    rec_gi[nrec] = arr_gi;
+                    rec_tc[nrec] = libAether::v0::str::eq(fn.text, libAether::v0::str::from_cstr("thread_create"));
+                    nrec = nrec + 1;
+                };
+            };
+            ni = ni + 1;
+        };
+        uidx = uidx + 1;
+    };
+    if nrec == 0 { return; };
+    uidx = 0;
+    while uidx < count {
+        vp_walk(units[uidx], 1, rec_unit, rec_name, rec_total, rec_pk, rec_gi, rec_tc, nrec, units, a, diags);
+        uidx = uidx + 1;
+    };
+};
+
 // Resolves `typeof(expr)` / `typeof(type)` and comptime type-call texts across
 // all units, in place, before the comptime pass and the backends read types.
 pub void resolve_typeof(Program& prog, ast::AstUnit* units, usize count, source::SourceManager& sm, libAether::v0::alloc::Arena& a, diag::DiagList& diags) {
@@ -3559,6 +4691,7 @@ pub void resolve_typeof(Program& prog, ast::AstUnit* units, usize count, source:
     LocalType* locals = libAether::v0::alloc::arena_alloc_type<LocalType>(a, 256);
     if locals == null { return; };
     resolve_let_functions(prog, units, count, sm, a, diags);
+    if !prog.type_fn_ready { tc_build_type_fns(prog, a); };
     for (usize u = 0; u < count; u = u + 1) {
         usize nl = 0;
         tf_walk(prog, units, count, a, sm, units[u], 1, locals, nl, diags);
@@ -3569,5 +4702,6 @@ pub void resolve_typeof(Program& prog, ast::AstUnit* units, usize count, source:
     for (usize u = 0; u < count; u = u + 1) {
         vta_walk(units[u], 1, a, diags);
     };
+    vpack_validate(units, count, a, diags);
 };
 };

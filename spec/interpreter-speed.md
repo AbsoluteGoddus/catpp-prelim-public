@@ -28,14 +28,14 @@ and other walks make up the rest.
 - Compiler: `build/catpp.exe` from commit `0305264` (Catpp v0 dev, the
   round 7 compiler, no compiler changes in this turn).
 - C compiler: gcc 16.2.0 (MSYS2), `-std=c11 -O0`, same flags as the default
-  `--run` build. `--opt` (`-O1`) was not measured.
+  `run --backend c` build. `--release` (`-O1`) was not measured.
 - Benchmarks: 5 runs after one warm-up, median, from the repository root
   with `--no-cache`. Interpreter values in the tables are **net** times:
   gross `--interp` median minus the empty-program `--interp` median
-  (19.8 ms). The empty `-g AetherC` compile median is 22.3 ms and is used
+  (19.8 ms). The empty `check --emit c` compile median is 22.3 ms and is used
   as the baseline for the comptime compile.
 - Native values: each benchmark source was compiled to C with
-  `-g AetherC`, then compiled by gcc `-std=c11 -O0`. To remove Windows
+  `check --emit c`, then compiled by gcc `-std=c11 -O0`. To remove Windows
   process-start noise, a small C harness calls the generated program's
   `main` as `bench_main` 50 times in one process (1,000 for the constant
   comptime program) and reports the median per call over 5 process runs.
@@ -174,7 +174,7 @@ Notes:
   loop at compile time (net 1681.4 ms), then runs a trivial `main`.
 - Gross `--interp` values include the fixed frontend cost of about 20 ms.
   Net values subtract that baseline.
-- The ratio is against default `-O0` C. An `-O1` build (`--opt`) was not
+- The ratio is against default `-O0` C. An `-O1` build (`--release`) was not
   measured and would be faster.
 
 ### Comptime stage in the self-compile

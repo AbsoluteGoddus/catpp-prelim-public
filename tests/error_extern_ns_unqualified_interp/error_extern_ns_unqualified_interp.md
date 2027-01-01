@@ -3,6 +3,6 @@
 Checks that the interpreter does not resolve an `extern("C") namespace`
 function called unqualified from outside its namespace.
 
-Command: `--interp`.
+Command: `run`.
 
 Expected: exit code 1 (runtime unknown function error).

@@ -27,7 +27,7 @@ echo "catpp=$CATPP"
 echo "== compiler stages =="
 
 t="$(now_ms)"
-"$CATPP" code/v0/main.xpp -g AetherC -o "$OUT/catpp_self.c"
+"$CATPP" check --emit c -o "$OUT/catpp_self.c" code/v0/main.xpp
 SELF_C_MS=$(( $(now_ms) - t ))
 
 t="$(now_ms)"
@@ -35,7 +35,7 @@ gcc -std=c11 "$OUT/catpp_self.c" -o "$OUT/catpp_self.exe"
 SELF_GCC_MS=$(( $(now_ms) - t ))
 
 t="$(now_ms)"
-"$CATPP" tests/tester.xpp -g AetherC -o "$OUT/tester.c"
+"$CATPP" check --emit c -o "$OUT/tester.c" tests/tester.xpp
 TESTER_C_MS=$(( $(now_ms) - t ))
 
 t="$(now_ms)"
@@ -43,17 +43,17 @@ gcc -std=c11 "$OUT/tester.c" -o "$OUT/tester_bench.exe"
 TESTER_GCC_MS=$(( $(now_ms) - t ))
 
 t="$(now_ms)"
-"$CATPP" bench/empty.xpp -g AetherC -o "$OUT/empty.c"
+"$CATPP" check --emit c -o "$OUT/empty.c" bench/empty.xpp
 EMPTY_C_MS=$(( $(now_ms) - t ))
 
 t="$(now_ms)"
-"$CATPP" bench/comptime.xpp -g AetherC -o "$OUT/comptime.c"
+"$CATPP" check --emit c -o "$OUT/comptime.c" bench/comptime.xpp
 COMPTIME_C_MS=$(( $(now_ms) - t ))
 
-best_run_ms "$CATPP" bench/empty.xpp --interp
+best_run_ms "$CATPP" run --interp bench/empty.xpp
 INTERP_EMPTY_MS="$BEST_MS"
 
-best_run_ms "$CATPP" bench/interp.xpp --interp
+best_run_ms "$CATPP" run --interp bench/interp.xpp
 INTERP_MS="$BEST_MS"
 
 echo "compile_self_c_ms=$SELF_C_MS"
@@ -74,7 +74,7 @@ for n in 250 1000 4000; do
     done
     printf 'i32 main() { return f1(1) %% 251; };\n' >> "$SRC"
     t="$(now_ms)"
-    "$CATPP" "$SRC" -g AetherC -o "$OUT/scale_$n.c"
+    "$CATPP" check --emit c -o "$OUT/scale_$n.c" "$SRC"
     SCALE_MS=$(( $(now_ms) - t ))
     echo "scale_funcs=$n compile_c_ms=$SCALE_MS"
 done
@@ -85,7 +85,7 @@ for name in arith fib structs memory strings comptime interp; do
     C="$OUT/$name.c"
     EXE="$OUT/${name}_bench.exe"
     t="$(now_ms)"
-    "$CATPP" "$SRC" -g AetherC -o "$C"
+    "$CATPP" check --emit c -o "$C" "$SRC"
     C_MS=$(( $(now_ms) - t ))
     t="$(now_ms)"
     gcc -std=c11 "$C" -o "$EXE"

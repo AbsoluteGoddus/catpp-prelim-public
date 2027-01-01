@@ -6,6 +6,6 @@ an included file, through the shared processing result.
 Input: `helper.xpp` declares `identity<T>`, `Pair<T>` and `pair_get<T>`;
 the main file includes it and calls them with `helper::` paths.
 
-Command: `-g AetherC --run`.
+Command: `run --backend c`.
 
 Expected: exit code 0.

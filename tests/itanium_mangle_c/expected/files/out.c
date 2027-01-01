@@ -50,7 +50,7 @@ int32_t _ZN16itanium_mangle_c4sameEi(int32_t x) {
 
 
 int32_t _ZN16itanium_mangle_c4sameEj(uint32_t x) {
-  return (((int32_t)(x)) + 20);
+  return (({ __auto_type __v = (x); long double __cv = (long double)(__int128)(__v); if (__cv != __cv || __cv < -2147483648.0L || __cv > 2147483647.0L) { fprintf(stderr, "trap: cast out of range\n"); exit(1); }; (int32_t)(__v); }) + 20);
 }
 
 
@@ -58,13 +58,13 @@ int32_t _ZN16itanium_mangle_c4mainEv() {
   __catpp_fn_0* f = ((__catpp_fn_0*)(&_ZN16itanium_mangle_c9lambda_53Ei));
   _ZN16itanium_mangle_c5PointE p = ((_ZN16itanium_mangle_c5PointE){ .x = 1, .y = 2 });
   int32_t a = _ZN16itanium_mangle_c5plainEi(1);
-  int32_t b = _ZN16itanium_mangle_c4sameEi(((int32_t)(2)));
-  int32_t c = _ZN16itanium_mangle_c4sameEj(((uint32_t)(3)));
+  int32_t b = _ZN16itanium_mangle_c4sameEi(({ __auto_type __v = (2); long double __cv = (long double)(__int128)(__v); if (__cv != __cv || __cv < -2147483648.0L || __cv > 2147483647.0L) { fprintf(stderr, "trap: cast out of range\n"); exit(1); }; (int32_t)(__v); }));
+  int32_t c = _ZN16itanium_mangle_c4sameEj(({ __auto_type __v = (3); long double __cv = (long double)(__int128)(__v); if (__cv != __cv || __cv < 0.0L || __cv > 4294967295.0L) { fprintf(stderr, "trap: cast out of range\n"); exit(1); }; (uint32_t)(__v); }));
   uint32_t d = _ZN16itanium_mangle_c5id_ofIjEEjj(4);
   int32_t e = _ZN16itanium_mangle_c5Point3sumEi(&(p), 5);
   int32_t g = f(6);
   puts_c(0);
-  return (((((a + b) + c) + ((int32_t)(d))) + e) + g);
+  return (((((a + b) + c) + ({ __auto_type __v = (d); long double __cv = (long double)(__int128)(__v); if (__cv != __cv || __cv < -2147483648.0L || __cv > 2147483647.0L) { fprintf(stderr, "trap: cast out of range\n"); exit(1); }; (int32_t)(__v); })) + e) + g);
 }
 
 

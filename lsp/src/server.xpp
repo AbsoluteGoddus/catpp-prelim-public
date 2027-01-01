@@ -9,16 +9,16 @@ pub extern("C") {
     i32 lsp_write_stdout(c8* buf, u64 len);
 };
 
-libAether::v0::str::StrView esv() { return libAether::v0::str::StrView { .data = "", .length = 0 }; };
-libAether::v0::str::StrView csv(c8* s) { return libAether::v0::str::from_cstr(s); };
-bool seqc(libAether::v0::str::StrView a, c8* b) { return text::sv_eq_cstr(a, b); };
+libAether::TL::String::View esv() { return libAether::TL::String::View { .data = "", .length = 0 }; };
+libAether::TL::String::View csv(c8* s) { return libAether::v0::str::from_cstr(s); };
+bool seqc(libAether::TL::String::View a, c8* b) { return text::sv_eq_cstr(a, b); };
 void o_str(libAether::v0::alloc::Arena& a, text::TextBuf& b, c8* s) { b.str(a, s); };
-void o_sv(libAether::v0::alloc::Arena& a, text::TextBuf& b, libAether::v0::str::StrView s) { b.json_string(a, s.data, s.length); };
+void o_sv(libAether::v0::alloc::Arena& a, text::TextBuf& b, libAether::TL::String::View s) { b.json_string(a, s.data, s.length); };
 void o_num(libAether::v0::alloc::Arena& a, text::TextBuf& b, i64 v) { b.add_i64(a, v); };
 
 // ------------------------------------------------------------------ output
 
-void send_parts(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView p1, libAether::v0::str::StrView p2, libAether::v0::str::StrView p3) {
+void send_parts(libAether::v0::alloc::Arena& a, libAether::TL::String::View p1, libAether::TL::String::View p2, libAether::TL::String::View p3) {
     text::TextBuf b;
     b.init();
     jw.str(a, b, "Content-Length: ");
@@ -36,56 +36,56 @@ void append_id(libAether::v0::alloc::Arena& a, text::TextBuf& b, json::JVal id) 
     else { jw.str(a, b, "null"); };
 };
 
-void send_result(libAether::v0::alloc::Arena& a, json::JVal id, libAether::v0::str::StrView result) {
+void send_result(libAether::v0::alloc::Arena& a, json::JVal id, libAether::TL::String::View result) {
     text::TextBuf b; b.init(); jw.str(a, b, "{\"jsonrpc\":\"2.0\",\"id\":"); append_id(a, b, id);
     jw.str(a, b, ",\"result\":"); send_parts(a, b.view(), result, csv("}"));
 };
 
-void send_error(libAether::v0::alloc::Arena& a, json::JVal id, i64 code, libAether::v0::str::StrView message) {
+void send_error(libAether::v0::alloc::Arena& a, json::JVal id, i64 code, libAether::TL::String::View message) {
     text::TextBuf b; b.init(); jw.str(a, b, "{\"jsonrpc\":\"2.0\",\"id\":"); append_id(a, b, id);
     jw.str(a, b, ",\"error\":{\"code\":"); jw.num(a, b, code); jw.str(a, b, ",\"message\":"); jw.sv(a, b, message); jw.str(a, b, "}}");
     send_parts(a, esv(), b.view(), esv());
 };
 
-void send_notification(libAether::v0::alloc::Arena& a, c8* method, libAether::v0::str::StrView params) {
+void send_notification(libAether::v0::alloc::Arena& a, c8* method, libAether::TL::String::View params) {
     text::TextBuf b; b.init(); jw.str(a, b, "{\"jsonrpc\":\"2.0\",\"method\":"); jw.sv(a, b, csv(method));
     jw.str(a, b, ",\"params\":"); send_parts(a, b.view(), params, csv("}"));
 };
 
-void send_request(libAether::v0::alloc::Arena& a, i64 id, libAether::v0::str::StrView method, libAether::v0::str::StrView params) {
+void send_request(libAether::v0::alloc::Arena& a, i64 id, libAether::TL::String::View method, libAether::TL::String::View params) {
     text::TextBuf b; b.init(); jw.str(a, b, "{\"jsonrpc\":\"2.0\",\"id\":"); jw.num(a, b, id);
     jw.str(a, b, ",\"method\":"); jw.sv(a, b, method); jw.str(a, b, ",\"params\":"); send_parts(a, b.view(), params, csv("}"));
 };
 
 // ------------------------------------------------------------------ request dispatch
 
-void publish_diagnostics(libAether::v0::alloc::Arena& a, query::Doc& d) {
-    send_notification(a, "textDocument/publishDiagnostics", workspace::diagnostics_json(a, d));
+void publish_diagnostics(workspace::Workspace& s, libAether::v0::alloc::Arena& a, query::Doc& d) {
+    send_notification(a, "textDocument/publishDiagnostics", workspace::diagnostics_json(s, a, d));
 };
 
 void handle_open(workspace::Workspace& s, libAether::v0::alloc::Arena& a, json::JVal params) {
     json::JVal td = json::jget(params, "textDocument");
-    libAether::v0::str::StrView uri = json::jstr(json::jget(td, "uri"));
-    libAether::v0::str::StrView text = json::jstr(json::jget(td, "text"));
+    libAether::TL::String::View uri = json::jstr(json::jget(td, "uri"));
+    libAether::TL::String::View text = json::jstr(json::jget(td, "text"));
     c8* p = workspace::uri_to_path(a, uri);
-    query::Doc d; query::analyze_into(d, uri, p, text);
+    query::Doc d; query::analyze_into_full(d, uri, p, text);
     d.open = true;
     workspace::put_doc(s, a, d);
-    publish_diagnostics(a, s.docs.data[usize(workspace::find_doc(s, uri))]);
+    publish_diagnostics(s, a, s.docs.data[usize(workspace::find_doc(s, uri))]);
 };
 
 void handle_change(workspace::Workspace& s, libAether::v0::alloc::Arena& a, json::JVal params) {
     json::JVal td = json::jget(params, "textDocument");
-    libAether::v0::str::StrView uri = json::jstr(json::jget(td, "uri"));
+    libAether::TL::String::View uri = json::jstr(json::jget(td, "uri"));
     i64 idx = workspace::find_doc(s, uri);
     if idx < 0 { return; };
     query::Doc& old = s.docs.data[usize(idx)];
     json::JVal changes = json::jget(params, "contentChanges");
     if changes.kind != json::JKind::Arr || changes.len == 0 { return; };
-    libAether::v0::str::StrView newtext = old.text;
+    libAether::TL::String::View newtext = old.text;
     for (usize ci = 0; ci < changes.len; ci = ci + 1) {
         json::JVal ch = changes.items[ci];
-        libAether::v0::str::StrView ct = json::jstr(json::jget(ch, "text"));
+        libAether::TL::String::View ct = json::jstr(json::jget(ch, "text"));
         json::JVal range = json::jget(ch, "range");
         if range.kind == json::JKind::Obj {
             json::JVal st = json::jget(range, "start");
@@ -103,14 +103,14 @@ void handle_change(workspace::Workspace& s, libAether::v0::alloc::Arena& a, json
         newtext = ct;
     };
     c8* p = workspace::uri_to_path(a, uri);
-    query::Doc d; query::analyze_into(d, uri, p, newtext);
+    query::Doc d; query::analyze_into_full(d, uri, p, newtext);
     d.open = true;
     workspace::put_doc(s, a, d);
-    publish_diagnostics(a, s.docs.data[usize(workspace::find_doc(s, uri))]);
+    publish_diagnostics(s, a, s.docs.data[usize(workspace::find_doc(s, uri))]);
 };
 
 void handle_close(workspace::Workspace& s, libAether::v0::alloc::Arena& a, json::JVal params) {
-    libAether::v0::str::StrView uri = json::jstr(json::jget(json::jget(params, "textDocument"), "uri"));
+    libAether::TL::String::View uri = json::jstr(json::jget(json::jget(params, "textDocument"), "uri"));
     workspace::close_doc(s, a, uri);
     text::TextBuf b;
     b.init();
@@ -120,12 +120,12 @@ void handle_close(workspace::Workspace& s, libAether::v0::alloc::Arena& a, json:
     send_notification(a, "textDocument/publishDiagnostics", b.view());
 };
 
-libAether::v0::str::StrView init_result(libAether::v0::alloc::Arena& a) {
-    return csv("{\"capabilities\":{\"textDocumentSync\":{\"openClose\":true,\"change\":2,\"save\":true},\"completionProvider\":{\"triggerCharacters\":[\":\",\".\",\">\"],\"resolveProvider\":true},\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"documentHighlightProvider\":true,\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"foldingRangeProvider\":true,\"selectionRangeProvider\":true,\"renameProvider\":{\"prepareProvider\":true},\"inlayHintProvider\":true,\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\"],\"resolveProvider\":true},\"declarationProvider\":true,\"typeDefinitionProvider\":true,\"callHierarchyProvider\":true,\"documentLinkProvider\":{\"resolveProvider\":false},\"diagnosticProvider\":{\"interFileDependencies\":false,\"workspaceDiagnostics\":true},\"documentFormattingProvider\":true,\"documentRangeFormattingProvider\":{\"rangesSupport\":true},\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"namespace\",\"type\",\"class\",\"struct\",\"enum\",\"enumMember\",\"typeParameter\",\"template\",\"trait\",\"function\",\"method\",\"property\",\"field\",\"parameter\",\"variable\",\"operator\",\"attribute\",\"macro\",\"builtinType\",\"this\",\"keyword\",\"string\",\"number\",\"comment\",\"decorator\",\"docTag\"],\"tokenModifiers\":[\"declaration\",\"definition\",\"readonly\",\"static\",\"deprecated\",\"defaultLibrary\",\"comptime\",\"modification\",\"documentation\",\"template\",\"escape\",\"delimiter\"]},\"full\":true,\"range\":true},\"workspace\":{\"workspaceFolders\":{\"supported\":true,\"changeNotifications\":true},\"fileOperations\":{\"didCreate\":{\"filters\":[{\"pattern\":{\"glob\":\"**/*.xpp\"}}]},\"didRename\":{\"filters\":[{\"pattern\":{\"glob\":\"**/*.xpp\"}}]},\"didDelete\":{\"filters\":[{\"pattern\":{\"glob\":\"**/*.xpp\"}}]},\"willCreate\":{\"filters\":[{\"pattern\":{\"glob\":\"**/*.xpp\"}}]},\"willRename\":{\"filters\":[{\"pattern\":{\"glob\":\"**/*.xpp\"}}]},\"willDelete\":{\"filters\":[{\"pattern\":{\"glob\":\"**/*.xpp\"}}]}}}},\"serverInfo\":{\"name\":\"X++ Language Server\",\"version\":\"0.7.0\"}}");
+libAether::TL::String::View init_result(libAether::v0::alloc::Arena& a) {
+    return csv("{\"capabilities\":{\"textDocumentSync\":{\"openClose\":true,\"change\":2,\"save\":true},\"completionProvider\":{\"triggerCharacters\":[\":\",\".\",\">\"],\"resolveProvider\":true},\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true,\"documentHighlightProvider\":true,\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true,\"foldingRangeProvider\":true,\"selectionRangeProvider\":true,\"renameProvider\":{\"prepareProvider\":true},\"inlayHintProvider\":true,\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\"],\"resolveProvider\":true},\"declarationProvider\":true,\"typeDefinitionProvider\":true,\"callHierarchyProvider\":true,\"documentLinkProvider\":{\"resolveProvider\":false},\"diagnosticProvider\":{\"interFileDependencies\":false,\"workspaceDiagnostics\":true},\"documentFormattingProvider\":true,\"documentRangeFormattingProvider\":{\"rangesSupport\":true},\"documentOnTypeFormattingProvider\":{\"firstTriggerCharacter\":\"\\n\",\"moreTriggerCharacter\":[]},\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"namespace\",\"type\",\"class\",\"struct\",\"enum\",\"enumMember\",\"typeParameter\",\"template\",\"trait\",\"function\",\"method\",\"property\",\"field\",\"parameter\",\"variable\",\"operator\",\"attribute\",\"macro\",\"builtinType\",\"this\",\"keyword\",\"string\",\"number\",\"comment\",\"decorator\",\"docTag\"],\"tokenModifiers\":[\"declaration\",\"definition\",\"readonly\",\"static\",\"deprecated\",\"defaultLibrary\",\"comptime\",\"modification\",\"documentation\",\"template\",\"escape\",\"delimiter\"]},\"full\":true,\"range\":true},\"workspace\":{\"workspaceFolders\":{\"supported\":true,\"changeNotifications\":true},\"fileOperations\":{\"didCreate\":{\"filters\":[{\"pattern\":{\"glob\":\"**/*.xpp\"}}]},\"didRename\":{\"filters\":[{\"pattern\":{\"glob\":\"**/*.xpp\"}}]},\"didDelete\":{\"filters\":[{\"pattern\":{\"glob\":\"**/*.xpp\"}}]},\"willCreate\":{\"filters\":[{\"pattern\":{\"glob\":\"**/*.xpp\"}}]},\"willRename\":{\"filters\":[{\"pattern\":{\"glob\":\"**/*.xpp\"}}]},\"willDelete\":{\"filters\":[{\"pattern\":{\"glob\":\"**/*.xpp\"}}]}}}},\"serverInfo\":{\"name\":\"X++ Language Server\",\"version\":\"0.7.0\"}}");
 };
 
 // Returns false on exit.
-bool handle_message(workspace::Workspace& s, libAether::v0::alloc::Arena& a, libAether::v0::str::StrView raw) {
+bool handle_message(workspace::Workspace& s, libAether::v0::alloc::Arena& a, libAether::TL::String::View raw) {
     json::JVal msg = json::parse(a, raw);
     let method = json::jstr(json::jget(msg, "method"));
     json::JVal params = json::jget(msg, "params");
@@ -149,7 +149,7 @@ bool handle_message(workspace::Workspace& s, libAether::v0::alloc::Arena& a, lib
         json::JVal folders = json::jget(params, "workspaceFolders");
         if folders.kind == json::JKind::Arr {
             for (usize fi = 0; fi < folders.len; fi = fi + 1) {
-                libAether::v0::str::StrView fu = json::jstr(json::jget(folders.items[fi], "uri"));
+                libAether::TL::String::View fu = json::jstr(json::jget(folders.items[fi], "uri"));
                 if fu.length == 0 { continue; };
                 c8* fp = workspace::uri_to_path(a, fu);
                 if s.ws_paths.len == 0 { s.root = query::dup_sv(s.meta, fu); s.root_path = workspace::ws_copy_path(s, fp); };
@@ -157,7 +157,7 @@ bool handle_message(workspace::Workspace& s, libAether::v0::alloc::Arena& a, lib
             };
             s.root_path = null;
         } else {
-            libAether::v0::str::StrView root_uri = json::jstr(json::jget(params, "rootUri"));
+            libAether::TL::String::View root_uri = json::jstr(json::jget(params, "rootUri"));
             if root_uri.length == 0 { root_uri = json::jstr(json::jget(params, "rootPath")); };
             s.root = query::dup_sv(s.meta, root_uri);
             if root_uri.length > 0 {
@@ -216,7 +216,7 @@ bool handle_message(workspace::Workspace& s, libAether::v0::alloc::Arena& a, lib
         json::JVal added = json::jget(ev, "added");
         if added.kind == json::JKind::Arr {
             for (usize fi = 0; fi < added.len; fi = fi + 1) {
-                libAether::v0::str::StrView fu = json::jstr(json::jget(added.items[fi], "uri"));
+                libAether::TL::String::View fu = json::jstr(json::jget(added.items[fi], "uri"));
                 if fu.length == 0 { continue; };
                 c8* fp = workspace::uri_to_path(a, fu);
                 workspace::ws_add_path(s, fp);
@@ -225,7 +225,7 @@ bool handle_message(workspace::Workspace& s, libAether::v0::alloc::Arena& a, lib
         json::JVal removed = json::jget(ev, "removed");
         if removed.kind == json::JKind::Arr {
             for (usize fi = 0; fi < removed.len; fi = fi + 1) {
-                libAether::v0::str::StrView fu = json::jstr(json::jget(removed.items[fi], "uri"));
+                libAether::TL::String::View fu = json::jstr(json::jget(removed.items[fi], "uri"));
                 if fu.length == 0 { continue; };
                 c8* fp = workspace::uri_to_path(a, fu);
                 workspace::ws_remove_path(s, fp);
@@ -235,12 +235,12 @@ bool handle_message(workspace::Workspace& s, libAether::v0::alloc::Arena& a, lib
         s.scanned = false;
         return true;
     };
-    let is_doc_req = seqc(method, "textDocument/completion") || seqc(method, "textDocument/hover") || seqc(method, "textDocument/signatureHelp") || seqc(method, "textDocument/definition") || seqc(method, "textDocument/references") || seqc(method, "textDocument/documentSymbol") || seqc(method, "textDocument/semanticTokens/full") || seqc(method, "textDocument/semanticTokens/range") || seqc(method, "textDocument/formatting") || seqc(method, "textDocument/rangeFormatting") || seqc(method, "textDocument/rangesFormatting") || seqc(method, "textDocument/documentHighlight") || seqc(method, "textDocument/foldingRange") || seqc(method, "textDocument/selectionRange") || seqc(method, "textDocument/prepareRename") || seqc(method, "textDocument/rename") || seqc(method, "textDocument/inlayHint") || seqc(method, "textDocument/codeAction") || seqc(method, "textDocument/diagnostic") || seqc(method, "textDocument/documentLink") || seqc(method, "textDocument/declaration") || seqc(method, "textDocument/typeDefinition") || seqc(method, "textDocument/prepareCallHierarchy") || seqc(method, "xpp/expandMacro");
+    let is_doc_req = seqc(method, "textDocument/completion") || seqc(method, "textDocument/hover") || seqc(method, "textDocument/signatureHelp") || seqc(method, "textDocument/definition") || seqc(method, "textDocument/references") || seqc(method, "textDocument/documentSymbol") || seqc(method, "textDocument/semanticTokens/full") || seqc(method, "textDocument/semanticTokens/range") || seqc(method, "textDocument/formatting") || seqc(method, "textDocument/rangeFormatting") || seqc(method, "textDocument/rangesFormatting") || seqc(method, "textDocument/onTypeFormatting") || seqc(method, "textDocument/willSaveWaitUntil") || seqc(method, "textDocument/documentHighlight") || seqc(method, "textDocument/foldingRange") || seqc(method, "textDocument/selectionRange") || seqc(method, "textDocument/prepareRename") || seqc(method, "textDocument/rename") || seqc(method, "textDocument/inlayHint") || seqc(method, "textDocument/codeAction") || seqc(method, "textDocument/diagnostic") || seqc(method, "textDocument/documentLink") || seqc(method, "textDocument/declaration") || seqc(method, "textDocument/typeDefinition") || seqc(method, "textDocument/prepareCallHierarchy") || seqc(method, "xpp/expandMacro");
     if is_doc_req && json::jget(json::jget(params, "textDocument"), "uri").kind != json::JKind::Str {
         if has_id { send_error(a, id, -32602, csv("invalid params: missing textDocument.uri")); };
         return true;
     };
-    let is_pos_req = seqc(method, "textDocument/completion") || seqc(method, "textDocument/hover") || seqc(method, "textDocument/signatureHelp") || seqc(method, "textDocument/definition") || seqc(method, "textDocument/references") || seqc(method, "textDocument/documentHighlight") || seqc(method, "textDocument/prepareRename") || seqc(method, "textDocument/rename") || seqc(method, "textDocument/declaration") || seqc(method, "textDocument/typeDefinition") || seqc(method, "textDocument/prepareCallHierarchy") || seqc(method, "xpp/expandMacro");
+    let is_pos_req = seqc(method, "textDocument/completion") || seqc(method, "textDocument/hover") || seqc(method, "textDocument/signatureHelp") || seqc(method, "textDocument/definition") || seqc(method, "textDocument/references") || seqc(method, "textDocument/documentHighlight") || seqc(method, "textDocument/prepareRename") || seqc(method, "textDocument/rename") || seqc(method, "textDocument/declaration") || seqc(method, "textDocument/typeDefinition") || seqc(method, "textDocument/prepareCallHierarchy") || seqc(method, "textDocument/onTypeFormatting") || seqc(method, "xpp/expandMacro");
     if is_pos_req && json::jget(params, "position").kind != json::JKind::Obj {
         if has_id { send_error(a, id, -32602, csv("invalid params: missing position")); };
         return true;
@@ -257,6 +257,8 @@ bool handle_message(workspace::Workspace& s, libAether::v0::alloc::Arena& a, lib
     if seqc(method, "textDocument/formatting") { if has_id { send_result(a, id, lsp_format::formatting_json(s, a, params)); }; return true; };
     if seqc(method, "textDocument/rangeFormatting") { if has_id { send_result(a, id, lsp_format::range_formatting_json(s, a, params)); }; return true; };
     if seqc(method, "textDocument/rangesFormatting") { if has_id { send_result(a, id, lsp_format::range_formatting_json(s, a, params)); }; return true; };
+    if seqc(method, "textDocument/onTypeFormatting") { if has_id { send_result(a, id, lsp_format::on_type_formatting_json(s, a, params)); }; return true; };
+    if seqc(method, "textDocument/willSaveWaitUntil") { if has_id { send_result(a, id, lsp_format::will_save_formatting_json(s, a, params)); }; return true; };
     if seqc(method, "textDocument/documentHighlight") { if has_id { send_result(a, id, lsp_references::document_highlight_json(s, a, params)); }; return true; };
     if seqc(method, "textDocument/foldingRange") { if has_id { send_result(a, id, lsp_folding::folding_range_json(s, a, params)); }; return true; };
     if seqc(method, "textDocument/selectionRange") { if has_id { send_result(a, id, lsp_selection::selection_range_json(s, a, params)); }; return true; };
@@ -287,7 +289,7 @@ bool handle_message(workspace::Workspace& s, libAether::v0::alloc::Arena& a, lib
 };
 
 // Reads one framed message. Returns false on EOF or framing failure.
-bool read_message(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView& out) {
+bool read_message(libAether::v0::alloc::Arena& a, libAether::TL::String::View& out) {
     text::TextBuf hb;
     hb.init();
     let length = i64(-1);
@@ -344,7 +346,7 @@ bool read_message(libAether::v0::alloc::Arena& a, libAether::v0::str::StrView& o
         };
     };
     buf[n] = 0;
-    out = libAether::v0::str::StrView { .data = buf, .length = n };
+    out = libAether::TL::String::View { .data = buf, .length = n };
     return true;
 };
 
@@ -361,7 +363,7 @@ pub i32 run() {
     s.initialized = false;
     s.dyn_watched = false;
     while true {
-        libAether::v0::str::StrView raw = esv();
+        libAether::TL::String::View raw = esv();
         if !read_message(a, raw) { break; };
         json::JVal probe = json::parse(a, raw);
         if probe.kind != json::JKind::Obj {

@@ -37,15 +37,15 @@ added as tokens (see out of scope).
 ```xpp
 struct Vec {
     i32 x;
-    Vec operator+(const Vec& o) { return Vec { .x = this->x + o.x }; };
-    Vec& operator+=(i32 d) { this->x = this->x + d; return *this; };
-    i32& operator[](u32 i) { return this->x; };
-    i32 operator()(i32 a) { return this->x + a; };
-    bool operator==(const Vec& o) { return this->x == o.x; };
+    Vec operator+(const Vec& o) { return Vec { .x = this.x + o.x }; };
+    Vec& operator+=(i32 d) { this.x = this.x + d; return *this; };
+    i32& operator[](u32 i) { return this.x; };
+    i32 operator()(i32 a) { return this.x + a; };
+    bool operator==(const Vec& o) { return this.x == o.x; };
 };
 Vec operator*(const Vec& a, i32 k) { return Vec { .x = a.x * k }; };
 Vec operator-(const Vec& v) { return Vec { .x = 0 - v.x }; };
-Vec operator=> (i32 k) { return Vec { .x = this->x * k }; };   // member form
+Vec operator=> (i32 k) { return Vec { .x = this.x * k }; };   // member form
 // literal suffix operators take a string after operator, not an identifier:
 //   operator "ms"<T: type>(T num)
 ```
@@ -206,7 +206,7 @@ A suffix operator is a free function (module or namespace scope) named
 function:
 
 ```xpp
-struct Ms { u64 n; u64 v() { return this->n; } };
+struct Ms { u64 n; u64 v() { return this.n; } };
 Ms operator "ms"<T: type>(T num) { return Ms { .n = u64(num) }; };
 Ms operator "s"<T: type>(T num) { return Ms { .n = u64(num) * 1000u64 }; };
 u64 operator "k"(u64 n) { return n * 1024u64; };

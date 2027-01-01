@@ -68,7 +68,7 @@ long long analysis_read_stdin_line(char* buf, uint64_t cap) {
     return (long long)n;
 }
 
-int analysis_write_stdout(const char* buf, uint64_t len) {
+int analysis_write_stdout(char* buf, uint64_t len) {
     size_t put;
     if (len == 0) {
         return 0;
@@ -173,7 +173,7 @@ static int an_cmp_path(const void* a, const void* b) {
     return strcmp(pa, pb);
 }
 
-char** analysis_scan_xpp(const char* root, uint64_t* count) {
+char** analysis_scan_xpp(char* root, uint64_t* count) {
     AnalysisList list;
     list.items = NULL;
     list.len = 0;
@@ -201,7 +201,7 @@ void analysis_free_scan(char** items, uint64_t count) {
     free(items);
 }
 
-int analysis_path_exists(const char* path) {
+int analysis_path_exists(char* path) {
     struct stat st;
     if (path == NULL) {
         return 0;
@@ -209,7 +209,7 @@ int analysis_path_exists(const char* path) {
     return stat(path, &st) == 0 ? 1 : 0;
 }
 
-int analysis_make_dir(const char* path) {
+int analysis_make_dir(char* path) {
     if (path == NULL || path[0] == 0) {
         return -1;
     };

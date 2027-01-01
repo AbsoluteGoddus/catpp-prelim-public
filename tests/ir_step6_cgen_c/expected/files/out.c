@@ -109,6 +109,7 @@ L12:
 
 int main(int argc, char** argv) {
   (void)argc; (void)argv;
-  int32_t r = (int32_t)ir_fn_2();
+  int32_t r = {0};
+  r = (int32_t)ir_fn_2();
   return (int)r;
 }

@@ -1,19 +1,19 @@
 # 10 — Chat handoff summary
 
-Date: 2026-12-19. This file lets a new Freebuff chat continue the work.
+Date: 2026-12-19. This file lets a new chat continue the work.
 
 Note: these notes are historical. rXPP is retired and is no longer part of
 the build or tests. Catpp now builds itself from the stored binary in
-`../catpp_binaries`.
+the binary store.
 
 ## Goal
 
 Plan Catpp before writing code. Catpp is an X++ compiler and interpreter,
-written in X++. It lives in its own repository: `E:\Dev\Catpp\`.
-The bootstrap is the stored Catpp binary in `../catpp_binaries`.
+written in X++. It lives in its own repository.
+The bootstrap is the stored Catpp binary in the binary store.
 rXPP is no longer part of the build or tests.
 
-The plan is in `E:\Dev\Catpp\spec\drafts\v0\` (this folder), split over
+The plan is in `spec/drafts/v0/` (this folder), split over
 several `.md` files. The user wants a competent compiler and interpreter
 project, not a quick hack. Plan first, build later.
 
@@ -28,16 +28,15 @@ project, not a quick hack. Plan first, build later.
 
 ## Environment
 
-- Windows, Git Bash. Use forward slashes; the E: drive is `/e/` in Git Bash.
+- Windows, Git Bash. Use forward slashes.
 - rXPP build: `cargo build`. Run: `target/debug/rXPP.exe <file.xpp> --run`.
   Tests: `cargo test` (196 tests passed at last check).
 - rXPP: branch `parser-rewrite`, HEAD `ccfbcbe`. No rXPP files were changed
-  by this chat. Working tree clean except untracked `.idea/`, `dump/`,
-  `FREEBUFF_CHAT_CONTINUATION_2.md`.
-- rXPP language spec: `C:\Users\absol\RustroverProjects\rXPP\stddoc\language-spec.md`
+  by this chat. Working tree clean except untracked `.idea/` and `dump/`.
+- rXPP language spec: `rXPP/stddoc/language-spec.md`
   (read §3.8 type checking and §9 feature register).
-- rXPP state notes: `C:\Users\absol\RustroverProjects\rXPP\FREEBUFF_CHAT_CONTINUATION_2.md`.
-- APEX spec: `C:\Claude-Memory\projects\apex-spec.md` (typed PEG-like
+- rXPP state notes.
+- APEX spec: `spec/apex-spec.md` (typed PEG-like
   pattern system, compiled APEX program, forward refs, `where`, raw blocks; future
   library, not in v0).
 - rXPP does not have `sizeof`/`alignof` yet. It does have
@@ -61,7 +60,7 @@ Language and scope:
   **supports** as a compiler (the v0 subset).
 
 Structure:
-- Separate project at `E:\Dev\Catpp\`. It does not mix files with rXPP.
+- Separate project. It does not mix files with rXPP.
 - Separate library, compiler and interpreter. Compiler and interpreter share
   parts (lexing, parsing, source manager, tokens, AST, diagnostics).
 - Compiler is split into Lexing, Parsing, Processing and Generation.
@@ -104,7 +103,7 @@ M7 Catpp features. IR history research (Rust MIR and Zig ZIR/AIR) is in
 ## Current state
 
 - Only planning for Catpp. No Catpp code is written yet.
-- 12 plan files exist in `E:\Dev\Catpp\spec\drafts\v0\`:
+- 12 plan files exist in `spec/drafts/v0/`:
   `README.md`, `01-layout.md`, `02-pipeline.md`, `03-allocators.md`,
   `04-cli.md`, `05-errors.md`, `06-language-v0.md`, `07-macros-apex.md`,
   `08-milestones.md`, `09-open-questions.md`, `11-formats.md`,
@@ -142,7 +141,7 @@ the answer record):
    I/O, malloc, strings, arrays, sizeof, extensions, generics, modules,
    opaque C pointers, `@static_include`, argc/argv), record the results in
    `10-rxpp-gaps.md`, and fix needed gaps in rXPP.
-3. Then start M1 in `E:\Dev\Catpp\` (`code/v0/main.xpp`, `include/`,
+3. Then start M1 in the project (`code/v0/main.xpp`, `include/`,
    `tests/tester.xpp`).
 
 ## Update — implementation progress (2026-12-19, later)
@@ -404,7 +403,7 @@ Remaining (M7 and polish):
 
 ## Update — implementation progress 10 (merge demo-gaps)
 
-- Merged branch `demo-gaps` from E:/Dev/Catpp-demos (commits c5dd472..b10eec5) into
+- Merged branch `demo-gaps` from a separate demos repository (commits c5dd472..b10eec5) into
   main. Conflicts were only in parser.xpp: kept `typeof(...)` type scanning and
   the worker's mixed path/generic segment loop; `foreach` now uses
   `parse_foreach` and local `comptime`/`lax` prefixes still set flag 2.

@@ -21,7 +21,7 @@ Design, 2026-12-23. Implementation notes, 2026-12-25.
 - Comptime `Var` globals (decided wave 10): a comptime global of type `Var` may only start from a literal table, struct or array value written in the source, for example `Point { .x = 4 }`, `[1u32, 2u32]` or `{ 1u32, 2u32 }`. It may never start from a call such as `make_table()` or `Var::table()`; both backends reject that with the same `E4034` diagnostic. A runtime-initialized `Var` global (without `comptime`) stays allowed and may call a function. For table-shaped values, the tuple/table literal `{ ... }` is the only literal initializer form for a comptime `Var` global, and no other table-literal syntax will be added. Struct constructors such as `Point { .x = 4 }` and array literals `[1u32, 2u32]` remain the other literal forms allowed above.
 
 ## `let` is not `Var`
-`let` is like C++ `auto`: the type comes from the initializer or the first assignment. `let x;` is allowed.
+`let` is like C++ `auto`: the type comes from the initializer or the first assignment. `let x;` is allowed; its type is the type of the first assignment to `x`. A read of `x` before that first assignment is `E4037` at the read span. Assignments of different types to `x` (including on different branches) are a compile error.
 
 ## Type conversions
 - The language has type-conversion operators, marked `implicit` or `explicit`:

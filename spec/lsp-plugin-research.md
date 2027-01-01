@@ -20,11 +20,11 @@ Scope: research only. No Catpp product code, LSP server code or store binary cha
 | Item | Observed value |
 |---|---|
 | RustRover | `2026.3.3`, build `RR-263.9005.96` |
-| RustRover install | `C:\Users\absol\AppData\Local\Programs\RustRover` |
+| RustRover install | `%LOCALAPPDATA%\Programs\RustRover` |
 | LSP4IJ | `0.31.0` |
 | LSP4IJ jar | `%APPDATA%\JetBrains\RustRover2026.3\plugins\lsp4ij\lib\lsp4ij-0.31.0.jar` |
 | LSP4IJ manifest | `Version: 0.31.0`, platform `2025.3`; plugin.xml `since-build="253"` |
-| Server command | `E:\Dev\catpp_binaries\xpp-lsp.exe` |
+| Server command | `xpp-lsp.exe` |
 | Server binary hash | `7b7333baa33c12e66d0a620e656a0a4223030bb94fa2dd4848e3353b0df11448` (same as `build/xpp-lsp.exe`) |
 
 ### LSP4IJ server definition
@@ -32,11 +32,11 @@ Scope: research only. No Catpp product code, LSP server code or store binary cha
 `%APPDATA%\JetBrains\RustRover2026.3\options\UserDefinedLanguageServerSettings.xml` defines server id `74977e21-7700-4e0e-b34b-e68abd71130e`:
 
 - name `X++`
-- command `E:\Dev\catpp_binaries\xpp-lsp.exe`
+- command `xpp-lsp.exe`
 - mapping `*.xpp` -> languageId `xpp`
 - no `clientConfiguration` override
 
-`E:\Dev\Catpp-try\.idea\LanguageServersSettings.xml` maps the same server id and sets `serverTrace=verbose`; it does not override breadcrumbs or other client features. There are no persisted breadcrumbs/sticky-line overrides in the RustRover config; the runtime defaults in `EditorSettingsExternalizable$OptionSet` are `SHOW_BREADCRUMBS=true` and `SHOW_STICKY_LINES=true` with sticky limit 5.
+`.idea\LanguageServersSettings.xml` maps the same server id and sets `serverTrace=verbose`; it does not override breadcrumbs or other client features. There are no persisted breadcrumbs/sticky-line overrides in the RustRover config; the runtime defaults in `EditorSettingsExternalizable$OptionSet` are `SHOW_BREADCRUMBS=true` and `SHOW_STICKY_LINES=true` with sticky limit 5.
 
 ### IDE log
 
@@ -60,7 +60,7 @@ Each symbol has `name`, `kind`, `detail`, `range`, `selectionRange` and `childre
 
 ## 3. How LSP4IJ 0.31.0 builds sticky lines
 
-Reference clone: `E:\Dev\lsp4ij-ref`, tag `0.31.0` at commit `54ef6fc` (main also inspected at `efe3405`).
+Reference clone: `lsp4ij-ref`, tag `0.31.0` at commit `54ef6fc` (main also inspected at `efe3405`).
 
 ### LSP feature and registration
 
@@ -197,7 +197,7 @@ A lexer-only custom language (no `ParserDefinition` and no declaration PSI tree)
 
 - Bundle the binary as a plugin resource (or use Gradle native variants for OS/arch-specific distributions starting with platform 2026.1+ / plugin 2.19+).
 - Resolve the bundled file through `PluginPathManager.getPluginResource(pluginClass, resourceName)` on 2026.2+; `PluginManagerCore.getPlugin(...)` and related metadata APIs became internal in 2026.2. On older platforms, plugin descriptor/path APIs are still available but are becoming restricted.
-- For a first iteration, prefer an explicit configurable server path (for example a plugin setting or environment variable) with a default of `E:\Dev\catpp_binaries\xpp-lsp.exe` for development. Production packaging should bundle the binary and handle a read-only plugin directory by copying/extracting to a writable per-user location if needed, setting the executable bit on POSIX.
+- For a first iteration, prefer an explicit configurable server path (for example a plugin setting or environment variable) with a default of `xpp-lsp.exe` for development. Production packaging should bundle the binary and handle a read-only plugin directory by copying/extracting to a writable per-user location if needed, setting the executable bit on POSIX.
 - `LspClientDescriptor.createCommandLine()` returns a `GeneralCommandLine`; the platform starts the process over stdio (including local process handling, and EEL for remote/WSL projects). Use UTF-8 and the server's existing stdio transport.
 - The current store binary is Windows-oriented (`xpp-lsp.exe`); cross-platform distribution needs binaries for each OS/arch or a clear Windows-only support statement.
 
@@ -251,7 +251,7 @@ Success criterion: sticky lines appear from `documentSymbol` in RustRover with n
 
 ## 9. Sources and inspection artifacts
 
-- LSP4IJ source clone: `E:\Dev\lsp4ij-ref` (tag `0.31.0` commit `54ef6fc`, main `efe3405`)
+- LSP4IJ source clone: `lsp4ij-ref` (tag `0.31.0` commit `54ef6fc`, main `efe3405`)
   - `src/main/resources/META-INF/plugin.xml` (`breadcrumbsInfoProvider`, structure view registrations)
   - `src/main/java/com/redhat/devtools/lsp4ij/features/documentSymbol/LSPBreadcrumbsProvider.java`
   - `src/main/java/com/redhat/devtools/lsp4ij/features/documentSymbol/LSPBreadcrumbsRefreshListener.java`
@@ -276,7 +276,7 @@ Success criterion: sticky lines appear from `documentSymbol` in RustRover with n
   - `com.intellij.platform.lsp.api.LspIntegrationProvider`, `LspClientDescriptor`, `ProjectWideLspClientDescriptor`
 - Local config/log:
   - `%APPDATA%\JetBrains\RustRover2026.3\options\UserDefinedLanguageServerSettings.xml`
-  - `E:\Dev\Catpp-try\.idea\LanguageServersSettings.xml`
+  - `.idea\LanguageServersSettings.xml`
   - `%LOCALAPPDATA%\JetBrains\RustRover2026.3\log\idea.log`
 - Catpp server:
   - `lsp/src/server.xpp` (initialize capabilities and request dispatch)

@@ -1,5 +1,5 @@
 # Demo gap implementation notes (from rXPP source)
-Source: `C:/Users/absol/RustroverProjects/rXPP/src/compiler/{ast.rs,parser.rs,cgen.rs}`,
+Source: `rXPP/src/compiler/{ast.rs,parser.rs,cgen.rs}`,
 HEAD `ccfbcbe` (line numbers are for that checkout).
 ## 1. class, constructor, destructor, `using this;`
 Parser (`parse_type_decl_at`, `parse_class_body`, `parse_class_member`,
@@ -17,7 +17,7 @@ C lowering (cgen.rs):
 - Layout: plain C struct with fields in declaration order (`emit_struct`,
   4540). Methods are separate functions with receiver pointer first:
   `Ret Q__name(Q* this, params...)` (`method_sig`, 4471). Operator `this` has
-  type `Q*`; `this->x` is ordinary pointer member access.
+  type `Q*`; `this.x` is ordinary pointer member access.
 - C names (`method_c_name`, 1021): method `Q__name`, ctor `Q__ctor_<argc>`,
   dtor `Q__dtor`. Overloads in one owner group get `__ov<i>` suffix in source
   order (`prepare_overload_names`, 3891).
@@ -28,7 +28,7 @@ C lowering (cgen.rs):
   or global of class type calls the 0-arg ctor if one exists. A ctor call in
   any other expression position is an error.
 - Constructor body: for each `(field, expr)` in `init_list`, in listed order,
-  emit `this->field = ...;` before the user body (`emit_body`, 4487). If the
+  emit `this.field = ...;` before the user body (`emit_body`, 4487). If the
   field type is `T&`, the value comes from `ref_bind_expr` (pointer); else
   `expr_as`.
 - Destructors: locals of `Ty::Named(q)` with `dtor_for(q)` are pushed, in
@@ -42,7 +42,7 @@ C lowering (cgen.rs):
 - Globals: initialized in dependency order in `__xpp_init_globals`; destroyed
   in reverse init order in `__xpp_destroy_globals` at `main` exit.
 - `using this;` is not emitted. It is recorded as `using_this` when the first
-  statement is `using this;`: bare field names resolve to `this->field`
+  statement is `using this;`: bare field names resolve to `this.field`
   (`path_expr`, 6193) and bare calls resolve to methods of `this_owner()`
   (`call`, 6271).
 ## 2. enum class
@@ -57,14 +57,14 @@ C lowering (cgen.rs):
   `Q__V__name`; receiver type is the OUTER enum `Q*` (`class_of_owner`, 2595;
   `method_sig`, 4471). When emitting a variant method, `narrow` gets
   `("this", "Q::V")`, so a field `counter` is accessed as
-  `this->data.Handle.counter`.
+  `this.data.Handle.counter`.
 - Variant construction: only as the initializer of a variable: `Q v; v.tag =
   Q__V; Q__V__ctor_N(&v, args...);` (`ctor_target`, 4839; `decl_lines`, 4764).
   Empty variant value `Q::None` is `((Q){ .tag = Q__None })` (`path_expr`,
   6250). `Q::V { ... }` is an error for enum class; use a ctor call.
 - Destructors: each variant's dtor is `Q__V__dtor(Q* this)`. If any variant has
   a dtor, a dispatcher `Q__dtor(Q* this)` is generated (`run`, 4214):
-  `switch (this->tag) { case Q__V: Q__V__dtor(this); break; default: break; }`.
+  `switch (this.tag) { case Q__V: Q__V__dtor(this); break; default: break; }`.
   Locals of type `Q` register `Q__dtor` at scope exit like classes.
 - `switch (x)` on an enum struct/class switches on `(x).tag` (or `(x)->tag` for
   a pointer). Inside `Q::V:` the case pushes `narrow(x, "Q::V")`, so `x.field`

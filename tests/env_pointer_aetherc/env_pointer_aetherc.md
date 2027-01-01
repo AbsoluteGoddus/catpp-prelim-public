@@ -11,5 +11,5 @@ source and the allowed `Pointer` rule.
 Run from the repository root:
 
 ```sh
-./build/catpp.exe tests/env_pointer_aetherc/env_pointer_aetherc.xpp -g AetherC --run
+./build/catpp.exe run --backend c tests/env_pointer_aetherc/env_pointer_aetherc.xpp
 ```

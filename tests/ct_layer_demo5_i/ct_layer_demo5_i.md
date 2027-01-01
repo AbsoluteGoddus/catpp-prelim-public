@@ -2,4 +2,4 @@
 
 Same as demo5, run with the interpreter backend.
 
-Command: `--interp`. Expected: exit code 0.
+Command: `run`. Expected: exit code 0.

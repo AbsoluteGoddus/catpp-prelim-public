@@ -10,7 +10,7 @@ Run the demo check from the repository root:
 tests/demos.sh
 ```
 
-The script compiles each demo with Catpp (`-g AetherC`), builds it with gcc,
+The script compiles each demo with Catpp (`check --emit c`), builds it with gcc,
 runs it, and compares stdout and the exit code with `expected/<name>.stdout`
 and `expected/<name>.exit`.
 

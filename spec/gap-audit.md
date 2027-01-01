@@ -25,10 +25,10 @@ need a design decision are listed with their source line.
 | `spec/lsp-improvements.md` | Semantic tokens, hover markdown, inlay hints, diagnostics, workspace folders, formatting, document/workspace symbols, rename/references base, call hierarchy. | Layout hover metadata now includes `**Padding:**` and keeps it inside the metadata block (`lsp/src/hover_guard.xpp`). | Optional list at lines 102-110: signature help, code actions, document links, structure-view headers/folding, markdown diagnostics, CodeLens, call-hierarchy resolution check, safe cross-file rename check. |
 | `spec/lsp-plugin-research.md` | Research note; recommends a thin RustRover-native plugin. | None new. | No plugin code written (research only, line 5). |
 | `spec/refactor-plan.md` | Layout, APEX split, parser/process/aetherc/interp/api/workspace splits, Generator/Program/OperatorPass/Mono/Comptime/Prover classes, helper moves, Environment/Cache/JsonWriter/AstUnit/DiagList methods. | Verified cross-file class method calls (member, static, generic, trait) work in both backends; removed `ApexRuntime` free forwarders and replaced caller-side free `Interp` helpers with `ApexRuntime` methods in `exec.xpp`. Two callback adapters remain because APEX callbacks take plain function pointers. | Closing list lines 108-119: remaining free `Interp` helpers in `calls`, `comptime`, `driver`, `eval`, `var`, `objects` and `Parser` state arguments remain; decide whether to continue caller conversion. |
-| `spec/safety-and-contracts.md` | `safe` traits/overflow/literals, contracts start/end/#res runtime checks and prover, contract `err` clauses for `Result::Error` returns, `@force_parse` parsing and child-module rule, `nullptr`, indexing `Result` rules, postfix `?`/`!`, Sendable/Shareable, traps. | Wave 18 implemented `err` clauses on both backends (explicit error returns and `?` propagation; `end` runs only on success, `err` only on `Result::Error`) with tests and an example. Verified default sequentially consistent atomics on both backends (`w15_atomic_sc_*`). Reported weaker ordering, lock-order enforcement and race/borrow tracking as open because the spec defines no syntax or algorithm; noted this in the spec's Open section. | Wave 19 completed `#demote`/`#promote` next-symbol diagnostic levels (module/item/statement/expression targets, named levels including `xpp::Level::off`, reason required in `safe`, errors never demoted, promotion to error wins over demotions) and verified `Sendable`/`Shareable` struct fields (E4023 when a field does not allow the marker). Wave 20 closed the four diagnostic-level questions in `comm.md`: unknown level name is `E4039`, demotion under an enclosing promote-to-error warns `W1004` (code 9007), inline expression directives stay unparsed (rule in spec), and reasons are required everywhere (`E4029`). Wave 20 also made `xpp-lax-proof` demotion one-block only (`E4040`; module/function/type targets rejected) and added `--build-report` listing every lax proof use on stderr (including demoted ones). Lines 109-117 concurrency checks: data-race warning/error has no detection design, `guarded_by` is deferred (line 112), weaker atomics ordering has no syntax/names (line 116), lock-order declaration example has no binding to lock values or acquisition check (line 117). Line 134 per-bit borrow tracking remains explicitly later, with no design. |
+| `spec/safety-and-contracts.md` | `safe` traits/overflow/literals, contracts start/end/#res runtime checks and prover, contract `err` clauses for `Result::Error` returns, `@force_parse` parsing and child-module rule, `nullptr`, indexing `Result` rules, postfix `?`/`!`, Sendable/Shareable, traps. | Wave 18 implemented `err` clauses on both backends (explicit error returns and `?` propagation; `end` runs only on success, `err` only on `Result::Error`) with tests and an example. Verified default sequentially consistent atomics on both backends (`w15_atomic_sc_*`). Reported weaker ordering, lock-order enforcement and race/borrow tracking as open because the spec defines no syntax or algorithm; noted this in the spec's Open section. | Wave 19 completed `#demote`/`#promote` next-symbol diagnostic levels (module/item/statement/expression targets, named levels including `xpp::Level::off`, reason required in `safe`, errors never demoted, promotion to error wins over demotions) and verified `Sendable`/`Shareable` struct fields (E4023 when a field does not allow the marker). Wave 20 closed the four diagnostic-level questions in the design notes: unknown level name is `E4039`, demotion under an enclosing promote-to-error warns `W1004` (code 9007), inline expression directives stay unparsed (rule in spec), and reasons are required everywhere (`E4029`). Wave 20 also made `xpp-lax-proof` demotion one-block only (`E4040`; module/function/type targets rejected) and added `--report` listing every lax proof use on stderr (including demoted ones). Lines 109-117 concurrency checks: data-race warning/error has no detection design, `guarded_by` is deferred (line 112), weaker atomics ordering has no syntax/names (line 116), lock-order declaration example has no binding to lock values or acquisition check (line 117). Line 134 per-bit borrow tracking remains explicitly later, with no design. |
 | `spec/single-pass-emitter.md` | Proposal; current two-pass emitter still used. | None new. | Lines 101-108: choose deferred typedef emission (Option A) or pre-scan (Option B) before any rewrite. |
 | `spec/stress-findings.md` | Wave 1-16 stress records, fixes and regression tests. | Wave 16 optimization records, 23 `w16_*` stress cases, 744-test suite and full gate record. | Historical notes plus open design questions recorded per wave. |
-| `spec/examples.md` | Standing rule for feature showcase examples: one small runnable example per new feature, added in the same wave and to the gate through `examples/run_all.sh`. | Added in wave 17 with 8 showcase folders under `examples/`; wave 20 added `examples/lax_proof_report/` (both backends plus `--build-report` command in its README). | None. |
+| `spec/examples.md` | Standing rule for feature showcase examples: one small runnable example per new feature, added in the same wave and to the gate through `examples/run_all.sh`. | Added in wave 17 with 8 showcase folders under `examples/`; wave 20 added `examples/lax_proof_report/` (both backends plus `--report` command in its README). | None. |
 | `spec/drafts/v0/*` | Historical design drafts, probe sources and demo gap notes; implemented language pieces live in the specs above. | None. | Drafts are not normative. `code/tour.xpp` is a pre-existing dirty working-copy file and was not edited. |
 
 ## Optimization round 16
@@ -88,7 +88,7 @@ Final stage medians with system noise noted:
   `tests/sendable_fields_ok_*`, `sendable_fields_err_*`,
   `shareable_fields_err_*`; showcase `examples/sendable_shareable/`.
 - Ambiguous diagnostic-level cases are written as questions in
-  `claude-work-assignments/01-comptime-layer-errors/comm.md` with the chosen
+  the design notes with the chosen
   reading that keeps current behaviour.
 
 ## Open design questions (exact source lines)
@@ -126,7 +126,7 @@ Final stage medians with system noise noted:
 ## Wave 20 implemented items and leftovers
 
 - Part 1 diagnostic-level answers are recorded under each question in
-  `claude-work-assignments/01-comptime-layer-errors/comm.md` and implemented:
+  the design notes and implemented:
   unknown level names report `E4039` with the accepted-name hint; precedence
   stays (promotion to error wins, errors never demoted) and a blocked demotion
   warns `W1004`/code 9007; inline expression directives stay unparsed with the
@@ -135,7 +135,7 @@ Final stage medians with system noise noted:
 - Part 2 implemented the next clearly defined Decided items from
   `spec/safety-and-contracts.md`: `xpp-lax-proof` demotion is valid only on one
   exact lax proof block (module, function or type target reports `E4040` and
-  the demotion has no effect), and the new `--build-report` CLI flag prints
+  the demotion has no effect), and the new `--report` CLI flag prints
   every lax proof use on stderr as `build-report: lax proof at <path>:<line>
   in function <fn>: "<reason>" (checked|demoted)`. Tests:
   `tests/lax_proof_block_demote_{i,c}`,
@@ -159,11 +159,11 @@ Final stage medians with system noise noted:
   listing and one `find -newer` check for the warm no-op path. Warm no-op median
   fell 481 -> 271 ms (target under 400 ms) and cold `build.sh --full` with fresh
   cache measured 7208 ms in the gate (target under 9 s). Generated C stayed
-  byte-identical on unchanged input (13 examples `--emit-single`).
+  byte-identical on unchanged input (13 examples `--single`).
 - Part 2: no clearly defined spec item remained open outside the excluded items
   (type invariants, ownership/borrow checker, default `Result` indexing and
   indexed writes). Nine open design topics are recorded with suggested answers
-  in `claude-work-assignments/01-comptime-layer-errors/comm.md` under Wave 21.
+  in the design notes under Wave 21.
 - Part 3: added 28 `w21_*` stress cases (waves 18-20 features) and added
   `w21_*` to `stress/divergence.sh`; stress 571/571, divergence 364/0.
 - Part 4: new stored binary size 1877051 bytes, SHA-256

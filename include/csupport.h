@@ -107,7 +107,7 @@ static int catpp_var_as_bool(unsigned long long id, int* out);
 static int catpp_var_unwrap_bool(unsigned long long id);
 static const char* catpp_var_as_str(unsigned long long id, int* ok);
 static const char* catpp_var_unwrap_str(unsigned long long id);
-static const char* catpp_var_str_data(unsigned long long id);
+static char* catpp_var_str_data(unsigned long long id);
 static size_t catpp_var_str_len(unsigned long long id);
 static int catpp_var_kind(unsigned long long id);
 static void catpp_var_tb_reserve(CatppVarTextBuf* b, size_t add);
@@ -117,5 +117,21 @@ static void catpp_var_text_rec(unsigned long long id, CatppVarTextBuf* out, int 
 static char* catpp_var_text(unsigned long long id, size_t* out_len);
 static int catpp_var_eq_rec(unsigned long long a, unsigned long long b, int depth);
 static int catpp_var_eq(unsigned long long a, unsigned long long b);
+
+static char* catpp_shell_quote(const char* s);
+static char* catpp_make_temp_dir(const char* tag);
+static int catpp_run_capture(const char* cwd, const char* command, const char* out_path, const char* err_path);
+static int catpp_run_shell(const char* cwd, const char* command);
+static int catpp_remove_tree(const char* path);
+static int catpp_move_dir(const char* from, const char* to);
+static int catpp_proj_new(const char* name, int no_git);
+static int catpp_proj_init(int no_git);
+static int catpp_proj_add(const char* url, const char* version, int local);
+static int catpp_proj_task(const char* task);
+static char* catpp_proj_root(void);
+static char* catpp_proj_resolve_entry(void);
+static int catpp_read_line(char* buf, int cap);
+static int catpp_stdout_is_tty(void);
+static void catpp_clear_screen(void);
 
 #endif

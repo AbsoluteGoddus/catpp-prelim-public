@@ -25,7 +25,7 @@ static void __catpp_destroy_globals(void) {
 }
 
 int32_t _ZN8ct_gen_c4mainEv() {
-  return ((int32_t)((((_ZN8ct_gen_c1ME * 5) + 10LL) + (_ZN8ct_gen_c1NE * 3))));
+  return ({ __auto_type __v = ((((_ZN8ct_gen_c1ME * 5) + 10LL) + (_ZN8ct_gen_c1NE * 3))); long double __cv = (long double)(__int128)(__v); if (__cv != __cv || __cv < -2147483648.0L || __cv > 2147483647.0L) { fprintf(stderr, "trap: cast out of range\n"); exit(1); }; (int32_t)(__v); });
 }
 
 

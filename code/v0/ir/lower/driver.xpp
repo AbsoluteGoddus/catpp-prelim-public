@@ -1,0 +1,378 @@
+// Catpp v0 flow IR lowering: setup and function lowering.
+// Part of module irlower (spec/ir.md version 3).
+
+pub module irlower {
+    @static_root: true;
+
+
+// ---------------------------------------------------------------- setup and function lowering
+
+// Build field list for owner `owner` (variant_plus: 0 = plain/shared fields).
+
+
+bool find_function_body(ast::AstUnit* u, u32 fn_node, u32& out_body, bool& bad, libAether::TL::String::View& badmsg) {
+    ast::AstNode* fn = u->get(fn_node);
+    if fn == null { return false; };
+    u32 c = fn->first_child;
+    while c != 0 {
+        ast::AstNode* cn = u->get(c);
+        if cn == null { break; };
+        if cn->kind == ast::NodeKind::Block {
+            if out_body != 0 { bad = true; badmsg = libAether::v0::str::from_cstr("function with more than one body"); return false; };
+            out_body = c;
+        } else if cn->kind == ast::NodeKind::Contract {
+            bad = true;
+            badmsg = libAether::v0::str::from_cstr("contract");
+            return false;
+        };
+        c = cn->next_sibling;
+    };
+    return out_body != 0;
+};
+
+
+
+
+
+
+bool ast_refs_name(ast::AstUnit* u, u32 id, libAether::TL::String::View name) {
+    ast::AstNode* n = u->get(id);
+    if n == null { return false; };
+    if n->kind == ast::NodeKind::Ident || n->kind == ast::NodeKind::Path {
+        if view_eq(last_segment(trim_sv(n->text)), name) { return true; };
+    };
+    u32 ch = n->first_child;
+    while ch != 0 {
+        if ast_refs_name(u, ch, name) { return true; };
+        ast::AstNode* cn = u->get(ch);
+        if cn == null { break; };
+        ch = cn->next_sibling;
+    };
+    return false;
+};
+
+
+bool global_expr_is_literal(ast::AstUnit* u, u32 id, u32 depth) {
+    if depth > 8 { return false; }
+    ast::AstNode* n = u->get(id);
+    if n == null { return true; };
+    if n->kind == ast::NodeKind::IntLit || n->kind == ast::NodeKind::FloatLit || n->kind == ast::NodeKind::StringLit || n->kind == ast::NodeKind::CharLit || n->kind == ast::NodeKind::BoolLit || n->kind == ast::NodeKind::NullLit { return true; };
+    if n->kind == ast::NodeKind::Cast || n->kind == ast::NodeKind::Unary {
+        u32 ch = n->first_child;
+        while ch != 0 {
+            ast::AstNode* cn = u->get(ch);
+            if cn == null { return true; }
+            if cn->kind != ast::NodeKind::TypeRef { return global_expr_is_literal(u, ch, depth + 1); }
+            ch = cn->next_sibling;
+        };
+        return false;
+    };
+    return false;
+};
+
+
+
+
+
+
+
+pub bool lower_units(ast::AstUnit* units, usize count, source::SourceManager& sm, libAether::v0::alloc::Arena& arena, diag::DiagList& diags, bool release, bool checked_index, ir::Module& out) {
+    Lower L;
+    L.collect.l = &L;
+    L.types_places.l = &L;
+    L.exprs.l = &L;
+    L.stmts.l = &L;
+    L.all_units = units;
+    L.all_units_len = count;
+    L.m = &out;
+    L.a = &arena;
+    L.sm = &sm;
+    L.diags = &diags;
+    L.failed = false;
+    L.funcs = null; L.funcs_len = 0; L.funcs_cap = 0;
+    L.structs = null; L.structs_len = 0; L.structs_cap = 0;
+    L.variants = null; L.variants_len = 0; L.variants_cap = 0;
+    L.fields = null; L.fields_len = 0; L.fields_cap = 0;
+    L.globals = null; L.globals_len = 0; L.globals_cap = 0;
+    L.exts = null; L.exts_len = 0; L.exts_cap = 0;
+    L.axiom_targets = null; L.axiom_targets_len = 0; L.axiom_targets_cap = 0;
+    L.root_name = empty_sv();
+    L.labels = null; L.labels_len = 0; L.labels_cap = 0;
+    L.enum_cases = null; L.enum_cases_len = 0; L.enum_cases_cap = 0;
+    L.type_names = null; L.type_names_len = 0; L.type_names_cap = 0;
+    L.locals = null; L.locals_len = 0; L.locals_cap = 0;
+    L.loops = null; L.loops_len = 0; L.loops_cap = 0;
+    L.scases = null; L.scases_len = 0; L.scases_cap = 0;
+    L.lambdas = null; L.lambdas_len = 0; L.lambdas_cap = 0;
+    L.bnd_method_tys = null; L.bnd_method_tys_len = 0; L.bnd_method_tys_cap = 0;
+    L.meta_spans = null; L.meta_spans_len = 0; L.meta_spans_cap = 0;
+    L.meta_scopes = null; L.meta_scopes_len = 0; L.meta_scopes_cap = 0;
+    L.meta_origins = null; L.meta_origins_len = 0; L.meta_origins_cap = 0;
+    L.pad_fn = null; L.pad_ret = null; L.pad_plain = null; L.pad_fnv = null; L.pad_nparams = null; L.pad_span = null;
+    L.pad_len = 0; L.pad_cap = 0;
+    L.unit = null;
+    L.cur_fn = ir::none();
+    L.fn_node = 0;
+    L.result_ty = ir::none();
+    L.cur_block = ir::none();
+    L.cur_term = false;
+    L.fn_name = empty_sv();
+    L.exit_block = ir::none();
+    L.keep_locals = false;
+    L.in_ctor = false;
+    L.safe_depth = 0;
+    L.hard_safe_depth = 0;
+    L.release = release;
+    L.checked_index = checked_index;
+    L.ck_ready = false;
+    L.shells_created = false;
+    L.building_fields = false;
+    L.collect_prefix = empty_sv();
+    L.cur_scope_prefix = empty_sv();
+    L.alt_scope_prefix = empty_sv();
+    L.subst_names = null;
+    L.subst_types = null;
+    L.subst_count = 0;
+    L.exit_checks = null; L.exit_checks_len = 0; L.exit_checks_cap = 0;
+    L.exit_clause_ids = null; L.exit_clause_ids_len = 0; L.exit_clause_ids_cap = 0;
+    L.end_exit = ir::none(); L.err_exit = ir::none();
+    L.defer_blocks = null; L.defer_blocks_len = 0; L.defer_blocks_cap = 0;
+    L.defer_ids = null; L.defer_ids_len = 0; L.defer_ids_cap = 0;
+    L.var_box_tname = empty_sv();
+    L.var_box_tname_use = false;
+
+    out.init();
+    // IR files match SourceManager file ids so source spans map directly.
+    usize file_i = 0;
+    while file_i < sm.len {
+        c8* path = sm.path(u32(file_i));
+        libAether::TL::String::View bv = base_name_view(path);
+        u32 nm = out.str_intern(arena, bv);
+        out.add_file(arena, ir::IrFile { .name = nm });
+        file_i = file_i + 1;
+    };
+    if out.files_len == 0 {
+        u32 nm = out.str_add_cstr(arena, "<none>");
+        out.add_file(arena, ir::IrFile { .name = nm });
+    };
+
+    // Primitive types used by the verifier and common lowering paths.
+    L.types_places.ensure_simple_type(ir::TypeKind::TK_Bool);
+    L.types_places.ensure_simple_type(ir::TypeKind::TK_I32);
+    L.types_places.ensure_simple_type(ir::TypeKind::TK_U32);
+    L.types_places.ensure_simple_type(ir::TypeKind::TK_F64);
+    L.types_places.ensure_simple_type(ir::TypeKind::TK_Unit);
+
+    if count > 0 {
+        ast::AstUnit* u0 = &units[0];
+        ast::AstNode* r0 = u0->get(u32(1));
+        if r0 != null && r0->kind == ast::NodeKind::Module && r0->text.length > 0 { L.root_name = r0->text; };
+    };
+
+    // Collect structs, fields and functions from every unit.
+    usize ui = 0;
+    while ui < count {
+        ast::AstUnit* u = &units[ui];
+        ast::AstNode* root = u->get(u32(1));
+        if root != null {
+            L.collect.collect_children(u, u32(1), 0);
+        };
+        ui = ui + 1;
+    };
+    if L.failed { return false; };
+
+    ui = 0;
+    while ui < count {
+        ast::AstUnit* u = &units[ui];
+        ast::AstNode* root = u->get(u32(1));
+        if root != null {
+            L.collect.collect_deferred_extends(u, u32(1));
+            if L.failed { return false; }
+        };
+        ui = ui + 1;
+    };
+    L.collect.build_struct_fields();
+    if L.failed { return false; };
+
+    // Globals and the module init function.
+    let gorder_off = L.m->refs_len;
+    u32 gi = 0;
+    while gi < L.globals_len {
+        GlobalEnt ge = L.globals[usize(gi)];
+        u32 gt = L.types_places.resolve_type_text(ge.unit, ge.type_text, ge.span);
+        if L.failed { return false; };
+        L.globals[usize(gi)].ir_ty = gt;
+        u32 gname = (*L.m).str_intern(*L.a, ge.name);
+        u32 gidx = (*L.m).add_global(*L.a, ir::global_make(gname, gt, true));
+        L.globals[usize(gi)].ir_global = gidx;
+        gi = gi + 1;
+    };
+    L.sort_globals_by_deps();
+    gi = 0;
+    while gi < L.globals_len {
+        (*L.m).refs_push(*L.a, L.globals[usize(gi)].ir_global);
+        gi = gi + 1;
+    };
+    L.m->global_init_order = ir::list_make(gorder_off, L.globals_len);
+
+    // Create every user function shell first so calls can target any function.
+    u32 fi = 0;
+    while fi < L.funcs_len {
+        L.create_function_ir(fi);
+        if L.failed { return false; };
+        fi = fi + 1;
+    };
+    L.shells_created = true;
+    L.materialize_axioms();
+    L.synth_enum_drop_wrappers();
+    if L.failed { return false; }
+    // Set drop functions on named types that declare a destructor.
+    fi = 0;
+    while fi < L.funcs_len {
+        FuncEnt fe = L.funcs[usize(fi)];
+        if fe.is_dtor && fe.owner > 0 && fe.owner <= u32(L.structs_len) {
+            u32 si = fe.owner - 1;
+            if !L.structs[usize(si)].is_enum {
+                u32 sty = L.structs[usize(si)].ir_ty;
+                ir::IrType st = L.m->types[usize(sty)];
+                st.drop = fe.ir_fn;
+                st.is_copy = false;
+                L.m->types[usize(sty)] = st;
+            };
+        };
+        fi = fi + 1;
+    };
+    // The module init function is appended after the user functions.
+    if L.globals_len > 0 {
+        u32 init_name = (*L.m).str_intern(*L.a, libAether::v0::str::from_cstr("__init_globals"));
+        u32 init_fn = (*L.m).fn_new(*L.a, init_name, L.types_places.ensure_simple_type(ir::TypeKind::TK_Unit));
+        L.m->init_fn = init_fn;
+    };
+    // Lower bodies.
+    fi = 0;
+    while fi < L.funcs_len {
+        let generic_owner = false;
+        if L.funcs[usize(fi)].is_method && L.funcs[usize(fi)].owner > 0 && L.funcs[usize(fi)].owner <= u32(L.structs_len) {
+            if L.structs[usize(L.funcs[usize(fi)].owner - 1)].is_generic { generic_owner = true; }
+        };
+        let skip_var_body = false;
+        if L.funcs[usize(fi)].is_method && L.funcs[usize(fi)].owner > 0 && L.funcs[usize(fi)].owner <= u32(L.structs_len) {
+            u32 osi0 = L.funcs[usize(fi)].owner - 1;
+            u32 vsi0 = 0;
+            if L.types_places.var_like_struct_idx(L.structs[usize(osi0)].ir_ty, vsi0) { skip_var_body = true; };
+        };
+        let extern_no_body = L.funcs[usize(fi)].is_extern && !L.funcs[usize(fi)].has_body;
+        if !extern_no_body && !L.funcs[usize(fi)].is_template && !generic_owner && !skip_var_body {
+            L.lower_function_body(fi);
+            if L.failed { return false; };
+        };
+        fi = fi + 1;
+    };
+    u32 li0 = 0;
+    while li0 < L.lambdas_len {
+        LambdaEnt le = L.lambdas[usize(li0)];
+        L.lower_lambda_body(le);
+        if L.failed { return false; };
+        li0 = li0 + 1;
+    };
+    L.synth_enum_drop_wrappers();
+    if L.failed { return false; };
+    if L.globals_len > 0 {
+        L.lower_init_body();
+        if L.failed { return false; };
+    };
+    // Generic instances created while lowering global initializers.
+    fi = 0;
+    while fi < L.funcs_len {
+        FuncEnt fe = L.funcs[usize(fi)];
+        let extern_no_body2 = fe.is_extern && !fe.has_body;
+        if !fe.body_lowered && !fe.is_template && !extern_no_body2 && !ir::is_none(fe.ir_fn) {
+            let generic_owner = false;
+            if fe.is_method && fe.owner > 0 && fe.owner <= u32(L.structs_len) {
+                if L.structs[usize(fe.owner - 1)].is_generic { generic_owner = true; };
+            };
+            let skip_var2 = false;
+            if fe.is_method && fe.owner > 0 && fe.owner <= u32(L.structs_len) {
+                u32 osi2 = fe.owner - 1;
+                u32 vsi2 = 0;
+                if L.types_places.var_like_struct_idx(L.structs[usize(osi2)].ir_ty, vsi2) { skip_var2 = true; };
+            };
+            if !generic_owner && !skip_var2 {
+                L.lower_function_body(fi);
+                if L.failed { return false; };
+            };
+        };
+        fi = fi + 1;
+    };
+    // Emit deferred generic closure ABI adapter bodies now that all user
+    // function instruction slices are complete.
+    usize pi = 0;
+    while pi < L.pad_len && !L.failed {
+        u32 ad = L.pad_fn[pi];
+        u32 pty = L.pad_ret[pi];
+        source::Span sp = L.pad_span[pi];
+        ir::Module& m2 = *L.m;
+        ir::IrType gtt = m2.types[usize(pty)];
+        u32 fnty = m2.fields[usize(gtt.fields.off)].type;
+        ir::IrType ft = m2.types[usize(fnty)];
+        u32 nparams = ft.refs.count - 1;
+        u32 ret_ty = ft.result;
+        u32 aoff = m2.refs_len;
+        u32 k0 = 1;
+        while k0 < ft.refs.count {
+            m2.refs_push(*L.a, m2.refs[usize(ft.refs.off + k0)]);
+            k0 = k0 + 1;
+        };
+        u32 plain_fn_ty = L.types_places.type_fnptr_of(aoff, nparams, ret_ty, false);
+        u32 span = L.span_id(sp);
+        u32 res_name = m2.str_intern(*L.a, libAether::v0::str::from_cstr("res"));
+        m2.fn_add_local(*L.a, ad, ir::local_make(ret_ty, res_name, false, false, span));
+        u32 k = 0;
+        while k < ft.refs.count {
+            u32 pty0 = m2.refs[usize(ft.refs.off + k)];
+            m2.fn_add_param(*L.a, ad, pty0);
+            libAether::TL::String::View pnm = libAether::v0::str::from_cstr("env");
+            if k > 0 { pnm = make_name_u(*L.a, "a", k - 1); };
+            m2.fn_add_local(*L.a, ad, ir::local_make(pty0, m2.str_intern(*L.a, pnm), true, false, span));
+            k = k + 1;
+        };
+        u32 fnv_name = m2.str_intern(*L.a, libAether::v0::str::from_cstr("fnv"));
+        u32 fnv_local = m2.fn_add_local(*L.a, ad, ir::local_make(plain_fn_ty, fnv_name, true, false, span));
+        m2.fn_add_scope(*L.a, ad, ir::scope_make(ir::none(), false, false, span));
+        L.meta_spans = null; L.meta_spans_len = 0; L.meta_spans_cap = 0;
+        L.meta_scopes = null; L.meta_scopes_len = 0; L.meta_scopes_cap = 0;
+        L.meta_origins = null; L.meta_origins_len = 0; L.meta_origins_cap = 0;
+        L.cur_fn = ad;
+        L.cur_term = false;
+        L.result_ty = ret_ty;
+        L.new_block(ad);
+        L.new_block(ad);
+        L.cur_block = 0;
+        ir::IrInst ca = ir::inst_empty(ir::InstKind::IK_Assign);
+        ca.place = ir::place_local(fnv_local);
+        ca.rvalue = ir::rvalue_empty(ir::RvalueKind::RK_Cast);
+        ca.rvalue.a = ir::operand_copy(ir::place_local(1));
+        ca.rvalue.cast_kind = m2.str_add_cstr(*L.a, "ptr");
+        L.emit_raw(0, ca, sp);
+        u32 ooff = m2.operands_len;
+        k = 0;
+        while k < nparams {
+            m2.add_operand(*L.a, ir::operand_copy(ir::place_local(2 + k)));
+            k = k + 1;
+        };
+        ir::IrInst ci = ir::inst_empty(ir::InstKind::IK_Call);
+        ci.has_callee_op = true;
+        ci.callee_op = ir::operand_copy(ir::place_local(fnv_local));
+        ci.args = ir::list_make(ooff, nparams);
+        ci.place = ir::place_local(0);
+        ci.successor = 1;
+        L.emit_raw(0, ci, sp);
+        ir::IrInst ri = ir::inst_empty(ir::InstKind::IK_Return);
+        L.emit_raw(1, ri, sp);
+        L.finalize_meta(ad);
+        pi = pi + 1;
+    };
+    return !L.failed;
+};
+
+};

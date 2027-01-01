@@ -8,7 +8,7 @@ pub module parser {
 u64 parse_int_text(libAether::TL::String::View s) {
     u64 v = 0;
     for (usize i = 0; i < s.length; i = i + 1) {
-        u8 c = u8(s.data[i]);
+        u8 c = u8(s.data[i])!;
         if c >= 48 && c <= 57 {
             v = v * 10 + u64(c - 48);
         };
@@ -29,6 +29,46 @@ u32 expr_bin(Parser& p, u32 left, ast::NodeKind kind, libAether::TL::String::Vie
 
 // True when the tokens at the cursor are a lambda capture list `[...]`
 // followed by a parameter list and `=>`.
+// True when a `{ ... }` expression group holds statements, not tuple items.
+bool brace_is_block_at(Parser& p) {
+    if p.kind() != token::TokenKind::LBrace { return false; };
+    usize n = p.tokens->len;
+    i32 depth = 0;
+    usize i = p.pos;
+    while i < n {
+        token::Token tk = p.tokens->items[i];
+        if tk.kind == token::TokenKind::LBrace { depth = depth + 1; }
+        else if tk.kind == token::TokenKind::RBrace {
+            depth = depth - 1;
+            if depth <= 0 { return false; };
+        } else if depth == 1 {
+            if tk.kind == token::TokenKind::Semi { return true; };
+            if tk.kind == token::TokenKind::Ident {
+                if token::token_is_keyword(tk.text) {
+                    if libAether::v0::str::eq(tk.text, libAether::v0::str::from_cstr("return")) { return true; };
+                    if libAether::v0::str::eq(tk.text, libAether::v0::str::from_cstr("let")) { return true; };
+                    if libAether::v0::str::eq(tk.text, libAether::v0::str::from_cstr("if")) { return true; };
+                    if libAether::v0::str::eq(tk.text, libAether::v0::str::from_cstr("while")) { return true; };
+                    if libAether::v0::str::eq(tk.text, libAether::v0::str::from_cstr("loop")) { return true; };
+                    if libAether::v0::str::eq(tk.text, libAether::v0::str::from_cstr("for")) { return true; };
+                    if libAether::v0::str::eq(tk.text, libAether::v0::str::from_cstr("foreach")) { return true; };
+                    if libAether::v0::str::eq(tk.text, libAether::v0::str::from_cstr("switch")) { return true; };
+                    if libAether::v0::str::eq(tk.text, libAether::v0::str::from_cstr("break")) { return true; };
+                    if libAether::v0::str::eq(tk.text, libAether::v0::str::from_cstr("continue")) { return true; };
+                    if libAether::v0::str::eq(tk.text, libAether::v0::str::from_cstr("defer")) { return true; };
+                    if libAether::v0::str::eq(tk.text, libAether::v0::str::from_cstr("discard")) { return true; };
+                    if libAether::v0::str::eq(tk.text, libAether::v0::str::from_cstr("goto")) { return true; };
+                    if libAether::v0::str::eq(tk.text, libAether::v0::str::from_cstr("using")) { return true; };
+                    if libAether::v0::str::eq(tk.text, libAether::v0::str::from_cstr("emit")) { return true; };
+                    if libAether::v0::str::eq(tk.text, libAether::v0::str::from_cstr("safe")) { return true; };
+                };
+            };
+        };
+        i = i + 1;
+    };
+    return false;
+};
+
 bool lambda_bracket_at(Parser& p) {
     if p.kind() != token::TokenKind::LBracket { return false; };
     usize end = 0;
@@ -53,12 +93,23 @@ u32 parse_lambda(Parser& p) {
             if p.is_eof() || p.is_rbrace() { break; };
             usize cs = p.pos;
             let by_ref = false;
-            if p.kind() == token::TokenKind::Amp { p.adv(); by_ref = true; };
+            let by_move = false;
+            if p.kind() == token::TokenKind::Amp { p.adv(); by_ref = true; }
+            else if p.kind() == token::TokenKind::Ident && text::sv_eq_cstr(p.cur().text, "move") && p.kind_at(1) == token::TokenKind::LParen {
+                p.adv(); // move
+                p.adv(); // (
+                by_move = true;
+            };
             if p.kind() == token::TokenKind::Ident {
                 token::Token t = p.cur();
                 p.adv();
+                if by_move {
+                    if p.kind() == token::TokenKind::RParen { p.adv(); }
+                    else { p.err_expected(2006, "`)`", "write a move capture like `[move(s)]`"); };
+                };
                 u32 cp = p.mk_node(ast::NodeKind::Capture, p.span_between(cs, p.pos), t.text, empty_sv());
-                if by_ref { p.set_payload(cp, 1); };
+                if by_ref { p.set_payload(cp, 1); }
+                else if by_move { p.set_payload(cp, 2); };
                 p.add_child(lam, cp);
             } else {
                 p.err_expected(2006, "a captured variable name", "write capture names like `[x, &y]`");
@@ -101,7 +152,7 @@ bool pos_struct_init_at(Parser& p, libAether::TL::String::View nm) {
     if p.kind() != token::TokenKind::LBrace { return false; };
     if p.kind_at(1) == token::TokenKind::RBrace { return false; };
     if nm.length == 0 { return false; };
-    u8 c0 = u8(nm.data[0]);
+    u8 c0 = u8(nm.data[0])!;
     if !(c0 >= 65 && c0 <= 90) { return false; };
     usize i = p.pos + 1;
     usize n = p.tokens->len;
@@ -129,6 +180,7 @@ bool pos_struct_init_at(Parser& p, libAether::TL::String::View nm) {
 };
 
 bool struct_init_brace_at(Parser& p, libAether::TL::String::View nm) {
+    if p.no_brace_init { return false; };
     if p.kind() != token::TokenKind::LBrace { return false; };
     if p.kind_at(1) == token::TokenKind::Dot { return true; };
     if p.kind_at(1) == token::TokenKind::RBrace && empty_init_boundary(p, 2) { return true; };
@@ -162,13 +214,33 @@ u32 parse_primary(Parser& p) {
         return p.mk_node(ast::NodeKind::FloatLit, t.span, vt, sf);
     };
     if t.kind == token::TokenKind::String {
+        usize st = p.pos;
+        libAether::TL::String::View dec = t.decoded;
         p.adv();
-        return p.mk_node(ast::NodeKind::StringLit, t.span, t.text, t.decoded);
+        while p.kind() == token::TokenKind::String {
+            token::Token nt = p.cur();
+            p.adv();
+            usize total = dec.length + nt.decoded.length;
+            if total > 0 {
+                u8* buf = (u8*)libAether::v0::alloc::arena_alloc_bytes(*p.arena, total, 1);
+                if buf != null {
+                    for (usize i = 0; i < dec.length; i = i + 1) { buf[i] = u8(dec.data[i])!; };
+                    for (usize j = 0; j < nt.decoded.length; j = j + 1) { buf[dec.length + j] = u8(nt.decoded.data[j])!; };
+                    dec = libAether::TL::String::View { .data = (c8*)buf, .length = total };
+                };
+            };
+        };
+        let smode = u64(0);
+        if p.kind() == token::TokenKind::Ident && text::sv_eq_cstr(p.cur().text, "utf8") { p.adv(); smode = 1u64; }
+        else if p.kind() == token::TokenKind::Ident && text::sv_eq_cstr(p.cur().text, "ascii") { p.adv(); smode = 2u64; };
+        u32 sid = p.mk_node(ast::NodeKind::StringLit, p.span_between(st, p.pos), p.text_between(st, p.pos), dec);
+        if smode != 0u64 { p.set_payload(sid, smode); };
+        return sid;
     };
     if t.kind == token::TokenKind::Char {
         p.adv();
         u32 id = p.mk_node(ast::NodeKind::CharLit, t.span, t.text, empty_sv());
-        if t.decoded.length > 0 { p.set_payload(id, u64(u8(t.decoded.data[0]))); };
+        if t.decoded.length > 0 { p.set_payload(id, u64(u8(t.decoded.data[0])!)); };
         return id;
     };
     if t.kind == token::TokenKind::LParen {
@@ -213,6 +285,12 @@ u32 parse_primary(Parser& p) {
     };
     if t.kind == token::TokenKind::LBrace {
         usize start = p.pos;
+        if brace_is_block_at(p) {
+            u32 b = parse_block(p);
+            ast::AstNode* bn = p.unit->get(b);
+            if bn != null { bn->flags.is_block_used = true; };
+            return b;
+        };
         p.adv();
         u32 tup = p.mk_node(ast::NodeKind::TupleInit, t.span, empty_sv(), empty_sv());
         while true {
@@ -230,6 +308,7 @@ u32 parse_primary(Parser& p) {
         return p.finish_from(tup, start);
     };
     if t.kind == token::TokenKind::Ident {
+        if p.at_kw("if") { return parse_if_expr(p); };
         if p.at_kw("emit") && p.kind_at(1) == token::TokenKind::LBrace { return parse_emit_scope(p, true); };
         if p.at_kw("true") || p.at_kw("false") {
             p.adv();
@@ -357,7 +436,7 @@ u32 parse_primary(Parser& p) {
         // plain ident or path (if generic args were scanned but not an init, restore)
         let single = false;
         for (usize i = 0; i < nm.length; i = i + 1) {
-            if u8(nm.data[i]) == 58 { single = true; };
+            if u8(nm.data[i])! == 58 { single = true; };
         };
         if single || gend != 0 {
             return p.mk_node(ast::NodeKind::Path, p.span_between(start, p.pos), type_text, empty_sv());
@@ -393,23 +472,23 @@ u32 try_cast(Parser& p, usize& out_start) {
     let clearly = is_type_keyword(ttext);
     if libAether::v0::str::starts_with(ttext, libAether::v0::str::from_cstr("typeof(")) { clearly = true; };
     if !clearly {
-        if sv_has_char(ttext, u8(42)) || sv_has_char(ttext, u8(38)) || sv_has_char(ttext, u8(58)) || sv_has_char(ttext, u8(60)) {
+        if sv_has_char(ttext, u8(42)!) || sv_has_char(ttext, u8(38)!) || sv_has_char(ttext, u8(58)!) || sv_has_char(ttext, u8(60)!) {
             clearly = true;
         };
     };
     if p.at_kw("const") { clearly = true; }; // const prefix not consumed by scan_type? it is; keep safe
     if parser_type_safe(ttext) { clearly = true; };
-    if ttext.length > 6 && u8(ttext.data[0]) == 99 && u8(ttext.data[1]) == 111 && u8(ttext.data[2]) == 110 && u8(ttext.data[3]) == 115 && u8(ttext.data[4]) == 116 && u8(ttext.data[5]) == 32 {
+    if ttext.length > 6 && u8(ttext.data[0])! == 99 && u8(ttext.data[1])! == 111 && u8(ttext.data[2])! == 110 && u8(ttext.data[3])! == 115 && u8(ttext.data[4])! == 116 && u8(ttext.data[5])! == 32 {
         clearly = true;
     };
     p.adv(); // )
     // Next token must start a unary expression.
     token::TokenKind nk = p.kind();
     let next_ok = false;
-    if nk == token::TokenKind::Ident || nk == token::TokenKind::Int || nk == token::TokenKind::Float
+    if (nk == token::TokenKind::Ident || nk == token::TokenKind::Int || nk == token::TokenKind::Float
         || nk == token::TokenKind::String || nk == token::TokenKind::Char || nk == token::TokenKind::LParen
         || nk == token::TokenKind::Bang || nk == token::TokenKind::Tilde || nk == token::TokenKind::Amp
-        || nk == token::TokenKind::Star {
+        || nk == token::TokenKind::Star) {
         next_ok = true;
     };
     if !clearly || !next_ok {
@@ -422,10 +501,116 @@ u32 try_cast(Parser& p, usize& out_start) {
 };
 
 
+// True when the `?` at the current token opens a ternary `cond ? a : b`
+// instead of the postfix result operator. A `:` at the same nesting level in
+// the same expression selects the ternary form. A postfix suffix directly
+// after `?` (`?[T]`, `?<T>`, `?!`) followed by another `?` belongs to the
+// postfix chain (`x?[T] ? a : b`), so that case stays postfix.
+bool question_is_ternary(Parser& p) {
+    usize len = p.tokens->len;
+    usize i = p.pos + 1;
+    if i >= len { return false; };
+    token::TokenKind nk = p.tokens->items[i].kind;
+    if nk == token::TokenKind::Colon || nk == token::TokenKind::Semi || nk == token::TokenKind::Comma || nk == token::TokenKind::RParen || nk == token::TokenKind::RBracket || nk == token::TokenKind::RBrace || nk == token::TokenKind::Eof { return false; };
+    if nk == token::TokenKind::LBracket {
+        i32 depth = 0;
+        usize j = i;
+        while j < len {
+            token::TokenKind k = p.tokens->items[j].kind;
+            if k == token::TokenKind::LBracket { depth = depth + 1; }
+            else if k == token::TokenKind::RBracket { depth = depth - 1; if depth <= 0 { j = j + 1; break; }; };
+            j = j + 1;
+        };
+        if depth == 0 && j < len && p.tokens->items[j].kind == token::TokenKind::Question { return false; }
+    } else if nk == token::TokenKind::Lt {
+        i32 depth = 0;
+        usize j = i;
+        while j < len {
+            token::TokenKind k = p.tokens->items[j].kind;
+            if k == token::TokenKind::Lt { depth = depth + 1; }
+            else if k == token::TokenKind::Gt { depth = depth - 1; if depth <= 0 { j = j + 1; break; }; };
+            j = j + 1;
+        };
+        if depth == 0 && j < len && (p.tokens->items[j].kind == token::TokenKind::Question || p.tokens->items[j].kind == token::TokenKind::Colon) { return false; }
+    } else if nk == token::TokenKind::Bang {
+        if i + 1 < len && (p.tokens->items[i + 1].kind == token::TokenKind::Question || p.tokens->items[i + 1].kind == token::TokenKind::Colon) { return false; }
+    };
+    i32 depth = 0;
+    i = p.pos + 1;
+    while i < len {
+        token::TokenKind k = p.tokens->items[i].kind;
+        if k == token::TokenKind::LParen || k == token::TokenKind::LBracket || k == token::TokenKind::LBrace {
+            depth = depth + 1;
+        } else if k == token::TokenKind::RParen || k == token::TokenKind::RBracket || k == token::TokenKind::RBrace {
+            if depth <= 0 { return false; };
+            depth = depth - 1;
+        } else if depth == 0 && k == token::TokenKind::Colon {
+            return true;
+        } else if depth == 0 && (k == token::TokenKind::Semi || k == token::TokenKind::Comma || k == token::TokenKind::Eof) {
+            return false;
+        };
+        i = i + 1;
+    };
+    return false;
+};
+
+bool call_is_prim_cast(Parser& p, u32 id) {
+    ast::AstNode* n = p.unit->get(id);
+    if n == null || n->kind != ast::NodeKind::Call || n->first_child == 0 { return false; };
+    ast::AstNode* cal = p.unit->get(n->first_child);
+    if cal == null || cal->kind != ast::NodeKind::Ident { return false; };
+    if cal->text.length == 0 { return false; };
+    if !is_type_keyword(cal->text) { return false; };
+    return true;
+};
+
+void rewrite_cast_suffix(Parser& p, u32& id, u64 mode) {
+    ast::AstNode* n = p.unit->get(id);
+    if n == null || n->first_child == 0 { return; };
+    ast::AstNode* cal = p.unit->get(n->first_child);
+    if cal == null { return; };
+    u32 arg = cal->next_sibling;
+    if arg == 0 { return; };
+    source::Span cal_sp = cal->span;
+    libAether::TL::String::View cal_text = cal->text;
+    u32 ty = p.mk_node(ast::NodeKind::TypeRef, cal_sp, cal_text, empty_sv());
+    n = p.unit->get(id);
+    if n == null || ty == 0 { return; };
+    ast::AstNode* tn = p.unit->get(ty);
+    ast::AstNode* an = p.unit->get(arg);
+    if tn == null || an == null { return; };
+    tn->parent = id;
+    tn->next_sibling = arg;
+    an->parent = id;
+    an->next_sibling = 0;
+    n->kind = ast::NodeKind::Cast;
+    n->text = empty_sv();
+    n->text2 = empty_sv();
+    n->payload = mode;
+    n->folded = ast::folded_none();
+    n->first_child = ty;
+};
+
 u32 parse_postfix(Parser& p) {
     u32 id = parse_primary(p);
     if id == 0 { return 0; };
     while true {
+        if call_is_prim_cast(p, id) {
+            if p.kind() == token::TokenKind::Question && !question_is_ternary(p) && p.kind_at(1) != token::TokenKind::LBracket && p.kind_at(1) != token::TokenKind::Lt {
+                token::Token q = p.cur();
+                p.adv();
+                p.set_span(id, source::span_join(p.node_span(id), q.span));
+                rewrite_cast_suffix(p, id, 2u64);
+                continue;
+            };
+            if p.kind() == token::TokenKind::Bang && p.kind_at(1) != token::TokenKind::LBracket && p.kind_at(1) != token::TokenKind::LParen {
+                token::Token q = p.cur();
+                p.adv();
+                p.set_span(id, source::span_join(p.node_span(id), q.span));
+                rewrite_cast_suffix(p, id, 1u64);
+                continue;
+            };
+        };
         if p.kind() == token::TokenKind::LParen {
             // call
             source::Span callee_sp = p.node_span(id);
@@ -454,6 +639,19 @@ u32 parse_postfix(Parser& p) {
             source::Span csp = source::span_join(callee_sp, p.span_between(p.pos - 1, p.pos));
             p.set_span(call, csp);
             id = call;
+            if call_is_prim_cast(p, id) {
+                if p.kind() == token::TokenKind::Bang && p.kind_at(1) != token::TokenKind::LBracket && p.kind_at(1) != token::TokenKind::LParen {
+                    token::Token q = p.cur();
+                    p.adv();
+                    p.set_span(id, source::span_join(p.node_span(id), q.span));
+                    rewrite_cast_suffix(p, id, 1u64);
+                } else if p.kind() == token::TokenKind::Question && !question_is_ternary(p) && p.kind_at(1) != token::TokenKind::LBracket && p.kind_at(1) != token::TokenKind::Lt {
+                    token::Token q = p.cur();
+                    p.adv();
+                    p.set_span(id, source::span_join(p.node_span(id), q.span));
+                    rewrite_cast_suffix(p, id, 2u64);
+                };
+            };
             continue;
         };
         if p.kind() == token::TokenKind::Lt {
@@ -511,6 +709,7 @@ u32 parse_postfix(Parser& p) {
                 let ga_start = p.pos + 1;
                 p.pos = after; // now past >
                 let gend = after; // token index of `(`; type arg tokens are [ga_start, gend-1)
+                if ga_start == gend - 1 { p.set_payload(call, 1); };
                 // Split the argument token range on commas at depth 0.
                 usize seg_start = ga_start;
                 let depth = 0;
@@ -626,7 +825,17 @@ u32 parse_postfix(Parser& p) {
             id = idxn;
             continue;
         };
-        if p.kind() == token::TokenKind::Question {
+        if p.kind() == token::TokenKind::DotDot && p.kind_at(1) == token::TokenKind::Dot {
+            usize ps = p.pos;
+            p.adv();
+            p.adv();
+            source::Span usp = source::span_join(p.node_span(id), p.span_between(ps, p.pos));
+            u32 un = p.mk_node(ast::NodeKind::Unary, usp, libAether::v0::str::from_cstr("..."), empty_sv());
+            p.add_child(un, id);
+            id = un;
+            continue;
+        };
+        if p.kind() == token::TokenKind::Question && !question_is_ternary(p) {
             token::Token q = p.cur();
             p.adv();
             source::Span qsp = source::span_join(p.node_span(id), q.span);
@@ -713,9 +922,9 @@ u32 parse_postfix(Parser& p) {
 
 u32 parse_unary(Parser& p) {
     token::TokenKind k = p.kind();
-    if k == token::TokenKind::Bang || k == token::TokenKind::Minus || k == token::TokenKind::Tilde
+    if (k == token::TokenKind::Bang || k == token::TokenKind::Minus || k == token::TokenKind::Tilde
         || k == token::TokenKind::Amp || k == token::TokenKind::Star || k == token::TokenKind::Plus
-        || k == token::TokenKind::PlusPlus || k == token::TokenKind::MinusMinus {
+        || k == token::TokenKind::PlusPlus || k == token::TokenKind::MinusMinus) {
         token::Token op = p.cur();
         p.adv();
         libAether::TL::String::View optext = op.text;
@@ -866,14 +1075,40 @@ u32 parse_fatarrow(Parser& p) {
     return left;
 };
 
+// C++ conditional expression: right-associative, below `||` and above
+// assignment. The condition and arms are stored as three children of a Binary
+// node with operator `?:`.
+u32 parse_ternary(Parser& p) {
+    u32 cond = parse_fatarrow(p);
+    if p.kind() != token::TokenKind::Question || !question_is_ternary(p) { return cond; };
+    token::Token q = p.cur();
+    p.adv();
+    u32 then_id = parse_expr(p);
+    u32 else_id = 0;
+    if p.kind() == token::TokenKind::Colon {
+        p.adv();
+        else_id = parse_assign(p);
+    } else {
+        p.err_expected(2004, "`:`", "close the ternary expression with `: else_value`");
+    };
+    source::Span sp = p.node_span(cond);
+    if else_id != 0 { sp = source::span_join(sp, p.node_span(else_id)); }
+    else { sp = source::span_join(sp, q.span); };
+    u32 id = p.mk_node(ast::NodeKind::Binary, sp, libAether::v0::str::from_cstr("?:"), empty_sv());
+    if cond != 0 { p.add_child(id, cond); };
+    if then_id != 0 { p.add_child(id, then_id); };
+    if else_id != 0 { p.add_child(id, else_id); };
+    return id;
+};
+
 u32 parse_assign(Parser& p) {
-    u32 left = parse_fatarrow(p);
+    u32 left = parse_ternary(p);
     while true {
         token::TokenKind k = p.kind();
-        if k != token::TokenKind::Assign && k != token::TokenKind::PlusEq && k != token::TokenKind::MinusEq
+        if (k != token::TokenKind::Assign && k != token::TokenKind::PlusEq && k != token::TokenKind::MinusEq
             && k != token::TokenKind::StarEq && k != token::TokenKind::SlashEq
             && k != token::TokenKind::PercentEq && k != token::TokenKind::AmpEq
-            && k != token::TokenKind::PipeEq && k != token::TokenKind::CaretEq {
+            && k != token::TokenKind::PipeEq && k != token::TokenKind::CaretEq) {
             break;
         };
         token::Token op = p.cur();
@@ -961,12 +1196,19 @@ bool attr_is_force_parse_true(Parser& p, u32 at_id) {
     return false;
 };
 
-// Validates `@force_parse` attributes. A module with `@force_parse: true`
-// forces parsing of its child modules; a child module cannot switch it off.
+// Validates `@force_parse` attributes. A module or type with `@force_parse: true`
+// forces parsing of its nested items; a child cannot switch it off.
+bool force_parse_owner_kind(ast::NodeKind k) {
+    if k == ast::NodeKind::Module { return true; };
+    if k == ast::NodeKind::Struct { return true; };
+    if k == ast::NodeKind::EnumStruct { return true; };
+    if k == ast::NodeKind::EnumDecl { return true; };
+    return false;
+};
 void check_force_parse_walk(Parser& p, u32 id, u32 parent_id, bool inherited) {
     ast::AstNode* n = p.unit->get(id);
     if n == null { return; };
-    if n->kind == ast::NodeKind::Module {
+    if force_parse_owner_kind(n->kind) {
         bool own_on = inherited;
         bool has_on = false;
         bool has_off = false;
@@ -976,20 +1218,12 @@ void check_force_parse_walk(Parser& p, u32 id, u32 parent_id, bool inherited) {
             if c0 == null { break; };
             if c0->kind == ast::NodeKind::Attribute && text::sv_eq_cstr(c0->text, "force_parse") {
                 if attr_is_force_parse_true(p, ch0) { has_on = true; }
-                else { has_off = true; }
+                else { has_off = true; };
+                if inherited && !attr_is_force_parse_true(p, ch0) {
+                    err_span(p, 2008, c0->span, "`@force_parse` cannot be switched off in a child item", "remove `@force_parse: false;` or move the item out of the forced parent");
+                };
             };
             ch0 = c0->next_sibling;
-        };
-        if has_off && inherited {
-            u32 ch1 = n->first_child;
-            while ch1 != 0 {
-                ast::AstNode* c1 = p.unit->get(ch1);
-                if c1 == null { break; };
-                if c1->kind == ast::NodeKind::Attribute && text::sv_eq_cstr(c1->text, "force_parse") && !attr_is_force_parse_true(p, ch1) {
-                    err_span(p, 2008, c1->span, "`@force_parse` cannot be switched off in a child module", "remove `@force_parse: false;` or move the module out of the forced parent");
-                };
-                ch1 = c1->next_sibling;
-            };
         };
         if has_on { own_on = true; }
         else if has_off && !inherited { own_on = false; };
@@ -1004,15 +1238,15 @@ void check_force_parse_walk(Parser& p, u32 id, u32 parent_id, bool inherited) {
     };
     if n->kind == ast::NodeKind::Attribute && text::sv_eq_cstr(n->text, "force_parse") {
         ast::AstNode* par = p.unit->get(parent_id);
-        if par == null || par->kind != ast::NodeKind::Module {
-            err_span(p, 2008, n->span, "`@force_parse` must be inside a module body", "write `@force_parse: true;` inside `module name { ... };`");
+        if par == null || !force_parse_owner_kind(par->kind) {
+            err_span(p, 2008, n->span, "`@force_parse` must be inside a module or type body", "write `@force_parse: true;` inside a module, struct or enum struct body");
         };
     };
     u32 ch = n->first_child;
     while ch != 0 {
         ast::AstNode* cn = p.unit->get(ch);
         if cn == null { break; };
-        check_force_parse_walk(p, ch, id, false);
+        check_force_parse_walk(p, ch, id, inherited);
         ch = cn->next_sibling;
     };
 };
@@ -1023,13 +1257,13 @@ libAether::TL::String::View file_stem_of(c8* path) {
     usize base = 0;
     usize i = 0;
     while i < n {
-        if u8(path[i]) == 47 || u8(path[i]) == 92 { base = i + 1; };
+        if u8(path[i])! == 47 || u8(path[i])! == 92 { base = i + 1; };
         i = i + 1;
     };
     usize dot = n;
     i = base;
     while i < n {
-        if u8(path[i]) == 46 { dot = i; };
+        if u8(path[i])! == 46 { dot = i; };
         i = i + 1;
     };
     usize end = n;

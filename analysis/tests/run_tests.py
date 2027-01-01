@@ -343,6 +343,106 @@ def test_formatter(tmp):
     assert "return emit { i32 r = a; };" in t, t
 
 
+def test_export_reexport(tmp):
+    root = tmp / "exp"
+    root.mkdir()
+    (root / "a.xpp").write_text(
+        "export module libAether {\n"
+        "    @static_root: true;\n"
+        "    pub module memory {\n"
+        "        pub module c {\n"
+        "            pub i32 seven() { return 7; };\n"
+        "            i32 secret() { return 9; };\n"
+        "        };\n"
+        "    };\n"
+        "};\n",
+        encoding="utf-8",
+    )
+    (root / "b.xpp").write_text(
+        "export module lib {\n"
+        "    @static_root: true;\n"
+        "    export libAether::memory;\n"
+        "};\n",
+        encoding="utf-8",
+    )
+    main_text = (
+        '@static_include: ["a.xpp", "b.xpp"];\n'
+        "i32 main() {\n"
+        "    return lib::memory::c::seven();\n"
+        "};\n"
+    )
+    (root / "main.xpp").write_text(main_text, encoding="utf-8")
+    cache = tmp / "exp-cache.json"
+    stats = run_json(["--root", root, "--cache", cache, "--reindex", "--json", "index"])
+    assert stats["files"] == 3 and stats["syntax_errors"] == 0, stats
+    decl = run_json(["--root", root, "--cache", cache, "decl", "main.xpp", "3", "32"])
+    assert decl["qualified_name"] == "libAether::memory::c::seven", decl
+    assert decl["public"] is True, decl
+    # Cache keeps export edges and resolves the same after a reload.
+    stats2 = run_json(["--root", root, "--cache", cache, "--json", "index"])
+    assert stats2["reused"] == 3 and stats2["parsed"] == 0, stats2
+    decl2 = run_json(["--root", root, "--cache", cache, "decl", "main.xpp", "3", "32"])
+    assert decl2["qualified_name"] == "libAether::memory::c::seven", decl2
+    # A private item does not resolve through the export.
+    main_priv = main_text.replace("seven", "secret")
+    (root / "main.xpp").write_text(main_priv, encoding="utf-8")
+    run_json(["--root", root, "--cache", cache, "--json", "index"])
+    priv = run(["--root", root, "--cache", cache, "decl", "main.xpp", "3", "32"])
+    assert priv.returncode == 0 and priv.stdout.strip() == "null", priv.stdout
+
+
+def test_block_traits_and_comptime_types(tmp):
+    root = tmp / "ct"
+    root.mkdir()
+    ct_text = (
+        "comptime type GetFirstType<Ts: type[]>() { return Ts[0]; };\n"
+        "enum AllocatorError { OutOfMemory };\n"
+        "pub extension AllocatorExt {\n"
+        "    public {\n"
+        "        required {\n"
+        "            comptime type PtrT();\n"
+        "            Result<PtrT, AllocatorError> allocate(usize amount);\n"
+        "            Result<PtrT(), AllocatorError> allocate_old(usize amount);\n"
+        "        };\n"
+        "        provided { Result<PtrT, AllocatorError> alloc_impl(usize amount) { Result<PtrT, AllocatorError> r; return r; }; };\n"
+        "        defined { i32 own() { return 1; }; };\n"
+        "    };\n"
+        "};\n"
+        "struct Holder { GetFirstType<u32, f64> value; };\n"
+    )
+    (root / "ct.xpp").write_text(ct_text, encoding="utf-8")
+    (root / "main.xpp").write_text('@static_include: ["ct.xpp"];\ni32 use() { Holder h; return 0; };\n', encoding="utf-8")
+    cache = tmp / "ct-cache.json"
+    stats = run_json(["--root", root, "--cache", cache, "--reindex", "--json", "index"])
+    assert stats["syntax_errors"] == 0, stats
+    syms = run_json(["--root", root, "--cache", cache, "symbols", "ct.xpp"])["symbols"]
+    names = {s["name"] for s in syms}
+    for want in ("GetFirstType", "PtrT", "allocate", "allocate_old", "alloc_impl", "own", "value"):
+        assert want in names, (want, names)
+    # Bare and legacy `()` uses resolve to the comptime type declaration.
+    for needle in ("PtrT,", "PtrT()"):
+        idx = ct_text.index(needle)
+        line = ct_text.count("\n", 0, idx) + 1
+        col = idx - ct_text.rfind("\n", 0, idx)
+        decl = run_json(["--root", root, "--cache", cache, "decl", "ct.xpp", str(line), str(col)])
+        assert decl and decl["qualified_name"] == "AllocatorExt::PtrT", (needle, decl)
+    # Type-returning comptime function without `()` resolves in a type position.
+    idx = ct_text.index("GetFirstType<u32, f64>")
+    line = ct_text.count("\n", 0, idx) + 1
+    col = idx - ct_text.rfind("\n", 0, idx)
+    decl = run_json(["--root", root, "--cache", cache, "decl", "ct.xpp", str(line), str(col)])
+    assert decl and decl["qualified_name"] == "GetFirstType", decl
+    mem = run_json(["--root", root, "--cache", cache, "members", "GetFirstType<u32, f64>"])
+    assert mem["type"] and mem["type"]["qualified_name"] == "GetFirstType", mem
+    # Formatter keeps block traits without colons.
+    fmt = run(["--root", root, "format", str(root / "ct.xpp")])
+    assert fmt.returncode == 0, fmt.stderr
+    out = fmt.stdout
+    for kw in ("public {", "required {", "provided {", "defined {"):
+        assert kw in out, (kw, out)
+    assert "public:" not in out and "require:" not in out, out
+
+
 def main():
     if not BIN.exists():
         print(f"binary not built: {BIN}", file=sys.stderr)
@@ -353,6 +453,8 @@ def main():
         test_cache_warm_and_incremental,
         test_rpc,
         test_formatter,
+        test_export_reexport,
+        test_block_traits_and_comptime_types,
     ]
     failed = 0
     for t in tests:

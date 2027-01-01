@@ -11,5 +11,5 @@ pattern denial, constructor-call denial, and composition with `safe` and
 Run from the repository root:
 
 ```sh
-./build/catpp.exe tests/env_traits_aetherc/env_traits_aetherc.xpp -g AetherC --run
+./build/catpp.exe run --backend c tests/env_traits_aetherc/env_traits_aetherc.xpp
 ```

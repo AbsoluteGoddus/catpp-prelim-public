@@ -107,6 +107,32 @@ def byte_pos(text, needle, occurrence=0, offset=0):
     return {"line": line, "character": col}
 
 
+def offset_at(text, pos):
+    lines = text.split("\n")
+    line = pos["line"]
+    if line >= len(lines):
+        return len(text)
+    prefix = sum(len(ln) + 1 for ln in lines[:line])
+    rest = lines[line]
+    units = pos["character"]
+    used = 0
+    idx = 0
+    for ch in rest:
+        if used >= units:
+            break
+        used += len(ch.encode("utf-16-le")) // 2
+        idx += 1
+    return prefix + idx
+
+
+def apply_text_edits(text, edits):
+    for ed in sorted(edits, key=lambda e: (e["range"]["start"]["line"], e["range"]["start"]["character"]), reverse=True):
+        a = offset_at(text, ed["range"]["start"])
+        b = offset_at(text, ed["range"]["end"])
+        text = text[:a] + ed["newText"] + text[b:]
+    return text
+
+
 def decode_sem(data):
     out = []
     line = 0
@@ -133,6 +159,839 @@ def flatten_symbols(syms):
     return out
 
 
+def test_block_trait_body_completion(c):
+    src = (
+        "export module kwTraitBody {\n"
+        "    @static_root: true;\n"
+        "    pub extension E {\n"
+        "        \n"
+        "    };\n"
+        "};\n"
+    )
+    uri = "file:///tmp/xpp_kw_block_trait_body.xpp"
+    c.notify("textDocument/didOpen", {"textDocument": {"uri": uri, "languageId": "xpp", "version": 1, "text": src}})
+    c.wait_notification("textDocument/publishDiagnostics")
+    comp, _ = c.request("textDocument/completion", {"textDocument": {"uri": uri}, "position": {"line": 3, "character": 8}})
+    labels = {it["label"] for it in comp["items"]}
+    for kw in ("public", "required", "provided", "defined", "comptime", "export"):
+        assert kw in labels, (kw, labels)
+    for old in ("require", "provide", "define"):
+        assert old not in labels, (old, labels)
+    c.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
+    c.wait_notification("textDocument/publishDiagnostics")
+
+
+def test_old_colon_form_no_keyword_completion(c):
+    src = (
+        "export module kwOldColon {\n"
+        "    @static_root: true;\n"
+        "    pub extension E {\n"
+        "        require:\n"
+        "            i32 need();\n"
+        "    };\n"
+        "    pub struct S {\n"
+        "        public:\n"
+        "            u32 x;\n"
+        "    };\n"
+        "};\n"
+    )
+    uri = "file:///tmp/xpp_kw_old_colon.xpp"
+    c.notify("textDocument/didOpen", {"textDocument": {"uri": uri, "languageId": "xpp", "version": 1, "text": src}})
+    c.wait_notification("textDocument/publishDiagnostics")
+    for needle in ("require:", "public:"):
+        pos = byte_pos(src, needle, 0, len(needle))
+        comp, _ = c.request("textDocument/completion", {"textDocument": {"uri": uri}, "position": pos})
+        kw_items = [it for it in comp["items"] if it.get("kind") == 14]
+        assert not kw_items, (needle, kw_items)
+    c.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
+    c.wait_notification("textDocument/publishDiagnostics")
+
+
+LIB_PROJECT = Path(__file__).resolve().parent / "lib_project"
+
+
+def start_client_root(root):
+    c = Client()
+    root_uri = Path(root).resolve().as_uri()
+    c.request("initialize", {
+        "processId": os.getpid(),
+        "rootUri": root_uri,
+        "workspaceFolders": [{"uri": root_uri, "name": Path(root).name}],
+        "capabilities": {},
+    })
+    c.notify("initialized", {})
+    return c
+
+
+def start_library_client():
+    return start_client_root(LIB_PROJECT)
+
+
+def stop_library_client(c):
+    shutdown, _ = c.request("shutdown", {})
+    assert shutdown is None
+    c.notify("exit", {})
+    rc = c.proc.wait(timeout=5)
+    err = c.proc.stderr.read().decode("utf-8", "replace")
+    assert rc == 0, rc
+    assert err == "", f"unexpected stderr: {err!r}"
+
+
+def test_library_include_resolution():
+    main_path = LIB_PROJECT / "main.xpp"
+    src = main_path.read_text(encoding="utf-8")
+    uri = main_path.as_uri()
+    c = start_library_client()
+    try:
+        c.notify("textDocument/didOpen", {"textDocument": {"uri": uri, "languageId": "xpp", "version": 1, "text": src}})
+        diag = c.wait_notification("textDocument/publishDiagnostics").get("diagnostics", [])
+        assert not diag, diag
+        demo_pos = byte_pos(src, '"@demo"', 0, 2)
+        defs, _ = c.request("textDocument/definition", {"textDocument": {"uri": uri}, "position": demo_pos})
+        assert defs and defs[0]["uri"].endswith("/libs/demo/1.0.0/lib/demo.xpp"), defs
+        part_pos = byte_pos(src, '"@demo:Part"', 0, 2)
+        part_defs, _ = c.request("textDocument/definition", {"textDocument": {"uri": uri}, "position": part_pos})
+        assert part_defs and part_defs[0]["uri"].endswith("/libs/demo/1.0.0/Part/Part.xpp"), part_defs
+        route_pos = byte_pos(src, '"@routed"', 0, 2)
+        route_defs, _ = c.request("textDocument/definition", {"textDocument": {"uri": uri}, "position": route_pos})
+        assert route_defs and route_defs[0]["uri"].endswith("/libs/routed/1.0.0/routed/entry.xpp"), route_defs
+        links, _ = c.request("textDocument/documentLink", {"textDocument": {"uri": uri}})
+        targets = {lk["target"] for lk in links}
+        for suffix in ("/libs/demo/1.0.0/lib/demo.xpp", "/libs/demo/1.0.0/Part/Part.xpp", "/libs/routed/1.0.0/routed/entry.xpp"):
+            assert any(t.endswith(suffix) for t in targets), (suffix, targets)
+        hov, _ = c.request("textDocument/hover", {"textDocument": {"uri": uri}, "position": demo_pos})
+        assert hov and hov["contents"]["kind"] == "markdown", hov
+        assert "libs/demo/1.0.0/lib/demo.xpp" in hov["contents"]["value"], hov
+        c.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
+        c.wait_notification("textDocument/publishDiagnostics")
+        stop_library_client(c)
+    except Exception:
+        c.proc.kill()
+        raise
+
+
+def test_library_missing_pin_e3008():
+    path = LIB_PROJECT / "unpinned.xpp"
+    src = path.read_text(encoding="utf-8")
+    uri = path.as_uri()
+    c = start_library_client()
+    try:
+        c.notify("textDocument/didOpen", {"textDocument": {"uri": uri, "languageId": "xpp", "version": 1, "text": src}})
+        diag = c.wait_notification("textDocument/publishDiagnostics").get("diagnostics", [])
+        errs = [d for d in diag if d.get("code") == "E3008"]
+        assert errs, diag
+        assert errs[0]["range"]["start"]["line"] == 0, errs
+        c.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
+        c.wait_notification("textDocument/publishDiagnostics")
+        stop_library_client(c)
+    except Exception:
+        c.proc.kill()
+        raise
+
+
+def test_formatting_parity_and_edges():
+    import subprocess, tempfile
+    c = start_library_client()
+    try:
+        bad = (
+            "pub module fmt_parity {\n"
+            "// \U0001F600 multibyte comment\n"
+            "pub u32 f(){return 1;};\n"
+            "};\n"
+        )
+        uri = "file:///tmp/xpp_fmt_parity.xpp"
+        c.notify("textDocument/didOpen", {"textDocument": {"uri": uri, "languageId": "xpp", "version": 1, "text": bad}})
+        c.wait_notification("textDocument/publishDiagnostics")
+        with tempfile.TemporaryDirectory() as td:
+            fp = Path(td) / "fmt_parity.xpp"
+            fp.write_text(bad, encoding="utf-8")
+            cli = subprocess.run([str(ROOT / "build" / "catpp.exe"), "fmt", str(fp)], capture_output=True)
+            assert cli.returncode == 0, cli.stderr
+            want = cli.stdout.decode("utf-8").replace("\r\n", "\n")
+        edits, _ = c.request("textDocument/formatting", {"textDocument": {"uri": uri}, "options": {"tabSize": 4, "insertSpaces": True}})
+        assert edits and len(edits) == 1, edits
+        assert edits[0]["newText"] == want, (edits[0]["newText"], want)
+        # End position is UTF-16 based after the emoji line.
+        assert edits[0]["range"]["start"] == {"line": 0, "character": 0}, edits[0]["range"]
+        lines = bad.split("\n")
+        assert edits[0]["range"]["end"] == {"line": len(lines) - 1, "character": 0}, edits[0]["range"]
+        # Formatting conversion operators keeps valid tokens and is idempotent.
+        conv = (
+            "safe {\n"
+            "pub enum struct Flag {\n"
+            "On { };\n"
+            "Off { };\n"
+            "pub implicit operator bool(){return this == Flag::On;};\n"
+            "};\n"
+            "};\n"
+        )
+        curi = "file:///tmp/xpp_fmt_conv.xpp"
+        c.notify("textDocument/didOpen", {"textDocument": {"uri": curi, "languageId": "xpp", "version": 1, "text": conv}})
+        c.wait_notification("textDocument/publishDiagnostics")
+        ced, _ = c.request("textDocument/formatting", {"textDocument": {"uri": curi}, "options": {"tabSize": 4, "insertSpaces": True}})
+        assert ced and "operator bool()" in ced[0]["newText"], ced
+        cout = ced[0]["newText"]
+        c.notify("textDocument/didOpen", {"textDocument": {"uri": "file:///tmp/xpp_fmt_conv2.xpp", "languageId": "xpp", "version": 1, "text": cout}})
+        c.wait_notification("textDocument/publishDiagnostics")
+        ced2, _ = c.request("textDocument/formatting", {"textDocument": {"uri": "file:///tmp/xpp_fmt_conv2.xpp"}, "options": {"tabSize": 4, "insertSpaces": True}})
+        assert ced2 == [], ced2
+        c.notify("textDocument/didClose", {"textDocument": {"uri": curi}})
+        c.wait_notification("textDocument/publishDiagnostics")
+        c.notify("textDocument/didClose", {"textDocument": {"uri": "file:///tmp/xpp_fmt_conv2.xpp"}})
+        c.wait_notification("textDocument/publishDiagnostics")
+
+        # Range formatting changes only the selected function.
+        two = (
+            "pub module range_two {\n"
+            "pub u32 first(){\n"
+            "return 1;\n"
+            "};\n"
+            "pub u32 second(){\n"
+            "return 2;\n"
+            "};\n"
+            "};\n"
+        )
+        turi = "file:///tmp/xpp_fmt_two.xpp"
+        c.notify("textDocument/didOpen", {"textDocument": {"uri": turi, "languageId": "xpp", "version": 1, "text": two}})
+        c.wait_notification("textDocument/publishDiagnostics")
+        red, _ = c.request("textDocument/rangeFormatting", {
+            "textDocument": {"uri": turi},
+            "range": {"start": {"line": 1, "character": 0}, "end": {"line": 3, "character": 2}},
+            "options": {"tabSize": 4, "insertSpaces": True},
+        })
+        assert red and len(red) == 1, red
+        assert red[0]["range"]["start"] == {"line": 1, "character": 0}, red[0]
+        assert red[0]["range"]["end"]["line"] <= 4, red[0]
+        changed = apply_text_edits(two, red)
+        assert "pub module range_two {\n" in changed, changed
+        assert "pub u32 second(){\nreturn 2;\n};\n" in changed, changed
+        assert "    pub u32 first() {" in changed, changed
+        c.notify("textDocument/didClose", {"textDocument": {"uri": turi}})
+        c.wait_notification("textDocument/publishDiagnostics")
+
+        # On-type newline formatting: after { and after a statement.
+        block = "pub module m {\n\n};\n"
+        buri = "file:///tmp/xpp_on_type_block.xpp"
+        c.notify("textDocument/didOpen", {"textDocument": {"uri": buri, "languageId": "xpp", "version": 1, "text": block}})
+        c.wait_notification("textDocument/publishDiagnostics")
+        oed, _ = c.request("textDocument/onTypeFormatting", {
+            "textDocument": {"uri": buri}, "position": {"line": 1, "character": 0}, "ch": "\n",
+            "options": {"tabSize": 4, "insertSpaces": True},
+        })
+        assert oed and len(oed) == 1 and oed[0]["newText"] == "    ", oed
+        assert oed[0]["range"] == {"start": {"line": 1, "character": 0}, "end": {"line": 1, "character": 0}}, oed[0]
+        # Incomplete function after `{` still gets one indent level.
+        inc = "u32 f() {\n\n"
+        iuri = "file:///tmp/xpp_on_type_incomplete.xpp"
+        c.notify("textDocument/didOpen", {"textDocument": {"uri": iuri, "languageId": "xpp", "version": 1, "text": inc}})
+        c.wait_notification("textDocument/publishDiagnostics")
+        ied, _ = c.request("textDocument/onTypeFormatting", {
+            "textDocument": {"uri": iuri}, "position": {"line": 1, "character": 0}, "ch": "\n",
+            "options": {"tabSize": 4, "insertSpaces": True},
+        })
+        assert ied and ied[0]["newText"] == "    ", ied
+        # After a statement keeps the block indent; tabs follow insertSpaces=false.
+        stmt = "u32 f() {\n    return 1;\n\n};\n"
+        suri = "file:///tmp/xpp_on_type_stmt.xpp"
+        c.notify("textDocument/didOpen", {"textDocument": {"uri": suri, "languageId": "xpp", "version": 1, "text": stmt}})
+        c.wait_notification("textDocument/publishDiagnostics")
+        ted, _ = c.request("textDocument/onTypeFormatting", {
+            "textDocument": {"uri": suri}, "position": {"line": 2, "character": 0}, "ch": "\n",
+            "options": {"tabSize": 4, "insertSpaces": True},
+        })
+        assert ted and ted[0]["newText"] == "    ", ted
+        tabed, _ = c.request("textDocument/onTypeFormatting", {
+            "textDocument": {"uri": suri}, "position": {"line": 2, "character": 0}, "ch": "\n",
+            "options": {"tabSize": 4, "insertSpaces": False},
+        })
+        assert tabed and tabed[0]["newText"] == "\t", tabed
+        # Nested block newline: one deeper level, closing brace stays outer.
+        nested = "u32 f() {\n    if ok {\n\n    };\n};\n"
+        nuri = "file:///tmp/xpp_on_type_nested.xpp"
+        c.notify("textDocument/didOpen", {"textDocument": {"uri": nuri, "languageId": "xpp", "version": 1, "text": nested}})
+        c.wait_notification("textDocument/publishDiagnostics")
+        ned, _ = c.request("textDocument/onTypeFormatting", {
+            "textDocument": {"uri": nuri}, "position": {"line": 2, "character": 0}, "ch": "\n",
+            "options": {"tabSize": 4, "insertSpaces": True},
+        })
+        assert ned and ned[0]["newText"] == "        ", ned
+        assert ned[0]["range"] == {"start": {"line": 2, "character": 0}, "end": {"line": 2, "character": 0}}, ned[0]
+        c.notify("textDocument/didClose", {"textDocument": {"uri": nuri}})
+        c.wait_notification("textDocument/publishDiagnostics")
+        # An unfinished file with diagnostics still formats.
+        partial = "u32 f() {\nreturn 1;\n"
+        puri = "file:///tmp/xpp_fmt_partial.xpp"
+        c.notify("textDocument/didOpen", {"textDocument": {"uri": puri, "languageId": "xpp", "version": 1, "text": partial}})
+        pdiag = c.wait_notification("textDocument/publishDiagnostics").get("diagnostics", [])
+        assert pdiag, pdiag
+        ped, _ = c.request("textDocument/formatting", {"textDocument": {"uri": puri}, "options": {"tabSize": 4, "insertSpaces": True}})
+        assert ped and len(ped) == 1 and "    return 1;" in ped[0]["newText"], ped
+        c.notify("textDocument/didClose", {"textDocument": {"uri": puri}})
+        c.wait_notification("textDocument/publishDiagnostics")
+        # Windows CRLF input keeps CRLF in edits and ranges stay UTF-16 line based.
+        crlf = "pub module crlf_m {\r\npub u32 f(){\r\nreturn 1;\r\n};\r\n};\r\n"
+        curi2 = "file:///tmp/xpp_fmt_crlf.xpp"
+        c.notify("textDocument/didOpen", {"textDocument": {"uri": curi2, "languageId": "xpp", "version": 1, "text": crlf}})
+        c.wait_notification("textDocument/publishDiagnostics")
+        ced2, _ = c.request("textDocument/formatting", {"textDocument": {"uri": curi2}, "options": {"tabSize": 4, "insertSpaces": True}})
+        assert ced2 and len(ced2) == 1, ced2
+        assert ced2[0]["newText"] == "pub module crlf_m {\r\n    pub u32 f() {\r\n        return 1;\r\n    };\r\n};\r\n", ced2[0]
+        assert ced2[0]["range"]["end"] == {"line": 5, "character": 0}, ced2[0]
+        cred, _ = c.request("textDocument/rangeFormatting", {"textDocument": {"uri": curi2}, "range": {"start": {"line": 1, "character": 0}, "end": {"line": 3, "character": 2}}, "options": {"tabSize": 4, "insertSpaces": True}})
+        assert cred and len(cred) == 1 and "\r\n" in cred[0]["newText"], cred
+        assert "\n\n" not in cred[0]["newText"], cred
+        c.notify("textDocument/didClose", {"textDocument": {"uri": curi2}})
+        c.wait_notification("textDocument/publishDiagnostics")
+        # willSaveWaitUntil returns the same whole-document formatting edits.
+        wsv, _ = c.request("textDocument/willSaveWaitUntil", {"textDocument": {"uri": uri}, "reason": 1})
+        assert wsv and len(wsv) == 1 and wsv[0]["newText"] == want, wsv
+        c.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
+        c.wait_notification("textDocument/publishDiagnostics")
+        c.notify("textDocument/didClose", {"textDocument": {"uri": buri}})
+        c.wait_notification("textDocument/publishDiagnostics")
+        c.notify("textDocument/didClose", {"textDocument": {"uri": iuri}})
+        c.wait_notification("textDocument/publishDiagnostics")
+        c.notify("textDocument/didClose", {"textDocument": {"uri": suri}})
+        c.wait_notification("textDocument/publishDiagnostics")
+        stop_library_client(c)
+    except Exception:
+        c.proc.kill()
+        raise
+
+
+def test_amendments_lsp_features():
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        for name in ("Result.xpp", "Option.xpp"):
+            src = (ROOT / "libs" / "libAether" / "0.4.0" / "TL" / name).read_text(encoding="utf-8")
+            (td / name).write_text(src, encoding="utf-8")
+        main_src = '''@static_include: ["Result.xpp", "Option.xpp"];
+@force_parse: true;
+
+#packed
+pub struct Header {
+    u8 tag;
+    u32 length;
+};
+
+#test("named", ["dep"])
+pub bool is_ready(u32 n) { return n > 0u32; };
+
+safe {
+    pub enum struct Flag {
+        On { };
+        Off { };
+        pub implicit operator bool() { return this == Flag::On; };
+    };
+    pub struct Counter {
+        i32 v;
+        pub Counter(i32 x) { this.v = x; };
+        pub i32 get() { return this.v; };
+    };
+};
+
+pub struct Plain {
+    pub u32 x;
+    pub bool flag;
+};
+
+struct Box<T: type> {
+    T val;
+    T get() where { T != bool } { return this.val; };
+};
+
+pub i32 inline_test(u32 x) {
+    let y = 1u32;
+    if x == 0 { return 0; }
+    if (x == 1) y = 2u32;
+    if x == 2 return 3;
+    if (x == 3) { return 4; } else return 5;
+    return i32(y);
+};
+
+pub u32 traps_test(u32 x) {
+    if x == 0 { trap("zero"); };
+    assert(x > 0u32, "positive");
+    if x == 2 { todo("later"); };
+    if x == 3 { unreachable("never"); };
+    return x;
+};
+
+i32 contract_fn(i32 value) {
+    \u00a71 start: { value >= 0; };
+    \u00a71 end: { #res == value + 1; };
+    return value + 1;
+};
+
+pub u32 use_result() {
+    let r = Result<u32, u32>::Value { .val = 1u32 };
+    if r { let v = r.val; return r.value() + v; };
+    return 0u32;
+};
+
+pub u32 use_option() {
+    let o = Option<u32>::Value { .val = 2u32 };
+    if o { return o.value(); };
+    return 0u32;
+};
+
+pub u32 use_plain() {
+    let p = Plain { .x = 1u32, .flag = true };
+    return p.x;
+};
+
+pub u32 use_this() {
+    Counter c = Counter(3);
+    return u32(c.get());
+};
+
+pub u32 use_box() {
+    Box<u32> b = Box<u32> { .val = 1u32 };
+    return b.get();
+};
+
+pub u32 use_new_forms(u32 kind) {
+    defer { kind = kind + 1u32; };
+    discard { let k = kind; };
+    let block_value = { if kind == 0u32 { return 1u32; }; return kind; };
+    return block_value;
+};
+'''
+        main_path = td / "main.xpp"
+        main_path.write_text(main_src, encoding="utf-8")
+        app_src = '''@name: "amend_demo";
+@version: "1.0.0";
+@entry: "main.xpp";
+@deps: [
+    { "libAether", "0.4.0", "https://example.invalid/aether.git", "abc123" },
+];
+pub i32 main() { return 0; };
+'''
+        app_path = td / "app.xpp"
+        app_path.write_text(app_src, encoding="utf-8")
+        c = start_client_root(td)
+        try:
+            uri = main_path.as_uri()
+            c.notify("textDocument/didOpen", {"textDocument": {"uri": uri, "languageId": "xpp", "version": 1, "text": main_src}})
+            diag = c.wait_notification("textDocument/publishDiagnostics").get("diagnostics", [])
+            assert not diag, diag
+
+            def hover_at(needle, off):
+                pos = byte_pos(main_src, needle, 0, off)
+                hov, _ = c.request("textDocument/hover", {"textDocument": {"uri": uri}, "position": pos})
+                assert hov, (needle, off)
+                return hov["contents"]["value"]
+
+            def completion_at(needle, off):
+                pos = byte_pos(main_src, needle, 0, off)
+                comp, _ = c.request("textDocument/completion", {"textDocument": {"uri": uri}, "position": pos})
+                return {it["label"]: it for it in comp["items"]}
+
+            # Result/Option names, fields and methods resolve through let inference.
+            labels = completion_at("r.value", 2)
+            for want in ("val", "value", "err", "error", "Value", "Error"):
+                assert want in labels, (want, sorted(labels))
+            labels = completion_at("o.value", 2)
+            for want in ("val", "value", "Value", "Empty"):
+                assert want in labels, (want, sorted(labels))
+            assert "Result" in hover_at("Result<u32, u32>::Value", 1)
+            assert "Option" in hover_at("Option<u32>::Value", 1)
+            assert "variant" in hover_at("Result<u32, u32>::Value", 19).lower()
+            assert "variant" in hover_at("Option<u32>::Value", 14).lower()
+            assert "val" in hover_at("r.val", 2) or "field" in hover_at("r.val", 2).lower()
+            assert "value" in hover_at("r.value", 2)
+            assert "keyword" in hover_at("implicit operator bool", 10).lower()
+            # Safe block declarations carry the safe flag into hover signatures.
+            assert "safe" in hover_at("value()", 0).lower()
+            assert "safe" in hover_at("get() { return this.v;", 0).lower()
+
+            # this is a reference and member access works through it.
+            assert "this" in hover_at("this.v", 1).lower()
+            labels = completion_at("this.v", 5)
+            assert "v" in labels and "get" in labels, sorted(labels)
+            labels = completion_at("c.get", 2)
+            assert "get" in labels, sorted(labels)
+            assert "get" in hover_at("c.get", 2)
+
+            # let inference drives member completion and hover on plain structs.
+            labels = completion_at("p.x", 2)
+            assert "x" in labels and "flag" in labels, sorted(labels)
+            assert "Plain" in hover_at("p = Plain", 0)
+
+            # Inline if, defer, discard, block values and @force_parse parse cleanly.
+            assert "keyword" in hover_at("if x == 0", 1).lower()
+            assert "keyword" in hover_at("defer {", 1).lower()
+            assert "keyword" in hover_at("discard {", 1).lower()
+
+            # Conditional where members are indexed and where is a keyword.
+            assert "where" in hover_at("where { T != bool }", 1).lower()
+            labels = completion_at("b.get", 2)
+            assert "get" in labels and "val" in labels, sorted(labels)
+            assert "get" in hover_at("b.get", 2)
+            kw = completion_at("let y = 1u32;", 4)
+            for want in ("where", "safe", "defer"):
+                assert want in kw, (want, sorted(kw))
+
+            # Item hints hover and complete in # context.
+            assert "item hint" in hover_at("#packed", 2).lower()
+            assert "item hint" in hover_at("#test(", 2).lower()
+            assert "contract" in hover_at("#res", 2).lower()
+            hints = completion_at("#test(", 3)
+            assert "#test" in hints, sorted(hints)
+
+            # Core traps hover and complete as Aether::Core functions.
+            for needle in ("trap(\"zero\")", "assert(", "todo(", "unreachable("):
+                assert "Aether::Core" in hover_at(needle, 1), needle
+            assert "trap" in completion_at("trap(\"zero\")", 2)
+
+            # Document symbols still include the new safe and hint declarations.
+            syms, _ = c.request("textDocument/documentSymbol", {"textDocument": {"uri": uri}})
+            names = {s["name"] for s in flatten_symbols(syms)}
+            for want in ("Header", "is_ready", "Flag", "Counter", "Plain", "Box"):
+                assert want in names, (want, sorted(names))
+
+            # Project @entry/@deps metadata validates for app.xpp.
+            app_uri = app_path.as_uri()
+            c.notify("textDocument/didOpen", {"textDocument": {"uri": app_uri, "languageId": "xpp", "version": 1, "text": app_src}})
+            app_diag = c.wait_notification("textDocument/publishDiagnostics").get("diagnostics", [])
+            assert not [d for d in app_diag if d.get("code") == "E3008"], app_diag
+            c.notify("textDocument/didClose", {"textDocument": {"uri": app_uri}})
+            c.wait_notification("textDocument/publishDiagnostics")
+            bad_app = '@name: "bad";\n@version: "1.0.0";\n@entry: 123;\n@deps: ["only"];\npub i32 main() { return 0; };\n'
+            bad_uri = (td / "bad" / "app.xpp").as_uri()
+            c.notify("textDocument/didOpen", {"textDocument": {"uri": bad_uri, "languageId": "xpp", "version": 1, "text": bad_app}})
+            bad_diag = c.wait_notification("textDocument/publishDiagnostics").get("diagnostics", [])
+            errors = [d for d in bad_diag if d.get("code") == "E3008"]
+            assert len(errors) >= 2, bad_diag
+            lines = {d["range"]["start"]["line"] for d in errors}
+            assert 2 in lines and 3 in lines, errors
+            c.notify("textDocument/didClose", {"textDocument": {"uri": bad_uri}})
+            c.wait_notification("textDocument/publishDiagnostics")
+
+            c.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
+            c.wait_notification("textDocument/publishDiagnostics")
+            stop_library_client(c)
+        except Exception:
+            c.proc.kill()
+            raise
+
+
+def test_compiler_diagnostics():
+    import shutil
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        td = Path(td)
+        # Result.xpp includes ../v0/alloc.xpp, so copy the small tree it needs.
+        for rel in ("TL/Result.xpp", "v0/alloc.xpp", "csupport.h"):
+            dst = td / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(ROOT / "libs" / "libAether" / "0.4.0" / rel, dst)
+        c = start_client_root(td)
+        try:
+            def check_one(name, src):
+                p = td / name
+                p.write_text(src, encoding="utf-8")
+                uri = p.as_uri()
+                c.notify("textDocument/didOpen", {"textDocument": {"uri": uri, "languageId": "xpp", "version": 1, "text": src}})
+                diag = c.wait_notification("textDocument/publishDiagnostics").get("diagnostics", [])
+                report, _ = c.request("textDocument/diagnostic", {"textDocument": {"uri": uri}})
+                assert report["kind"] == "full" and report["items"] == diag, (diag, report)
+                c.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
+                c.wait_notification("textDocument/publishDiagnostics")
+                return diag
+
+            # Non-bool condition: one compiler E4014 at the condition range.
+            nonbool = (
+                "i32 main() {\n"
+                "    let x = 1;\n"
+                "    if x { return 1; };\n"
+                "    return 0;\n"
+                "};\n"
+            )
+            diag = check_one("nonbool.xpp", nonbool)
+            assert len(diag) == 1, diag
+            d = diag[0]
+            assert d["code"] == "E4014" and d["severity"] == 1, d
+            assert "condition must be `bool`" in d["message"], d
+            at = byte_pos(nonbool, "x { return", 0, 0)
+            assert d["range"]["start"] == at, d
+            assert d["range"]["end"] == {"line": at["line"], "character": at["character"] + 1}, d
+
+            # Valid file: no diagnostics.
+            valid = (
+                "i32 main() {\n"
+                "    let x = 1;\n"
+                "    if x > 0 { return 1; };\n"
+                "    return 0;\n"
+                "};\n"
+            )
+            assert check_one("valid.xpp", valid) == []
+
+            # Unfinished file: parse diagnostics only, no semantic E4014.
+            unfinished = "i32 main() {\n    let x = 1;\n    if x { return 1; };\n    return 0;\n"
+            diag = check_one("unfinished.xpp", unfinished)
+            assert diag, diag
+            assert not any(d.get("code") == "E4014" for d in diag), diag
+            assert all(d.get("code", "").startswith(("E1", "E2")) for d in diag), diag
+
+            # Result narrowing error E4042 from the shared compiler check.
+            narrow = (
+                '@static_include: ["TL/Result.xpp"];\n'
+                "enum struct E { Bad { u32 code; }; };\n"
+                "Result<u32, E> make_bad() { return Error(E::Bad { .code = 1u32 }); };\n"
+                "i32 main() {\n"
+                "    Result<u32, E> r = make_bad();\n"
+                "    u32 x = r.val;\n"
+                "    return i32(x);\n"
+                "};\n"
+            )
+            diag = check_one("narrow.xpp", narrow)
+            errs = [d for d in diag if d.get("code") == "E4042"]
+            assert len(errs) == 1, diag
+            assert "read without narrowing" in errs[0]["message"], errs[0]
+            assert errs[0]["range"]["start"] == byte_pos(narrow, "r.val", 0, 0), errs[0]
+            assert errs[0]["range"]["end"] == byte_pos(narrow, "r.val", 0, 5), errs[0]
+
+            # Ownership error E4042 after move.
+            moved = (
+                "class Box {\npublic:\n    u32 x;\n    ~Box() { };\n};\n"
+                "extend Box by Moveable;\n"
+                "i32 main() {\n"
+                "    Box a = Box { .x = 1u32 };\n"
+                "    Box b = move(a);\n"
+                "    if b.x != 1u32 { return 1; };\n"
+                "    if a.x != 0u32 { return 2; };\n"
+                "    return 0;\n"
+                "};\n"
+            )
+            diag = check_one("moved.xpp", moved)
+            errs = [d for d in diag if d.get("code") == "E4042" and "after it was moved" in d.get("message", "")]
+            assert len(errs) == 1, diag
+            assert errs[0]["range"]["start"] == byte_pos(moved, "a.x", 0, 0), errs[0]
+
+            # Conversion error from an explicit-only conversion operator.
+            conv = (
+                "struct Box {\n"
+                "    u32 v;\n"
+                "    explicit operator bool() { return this.v != 0; };\n"
+                "};\n"
+                "i32 main() {\n"
+                "    Box b = Box { .v = 3 };\n"
+                "    bool ok = b;\n"
+                "    return 0;\n"
+                "};\n"
+            )
+            diag = check_one("conv.xpp", conv)
+            assert any(d.get("severity") == 1 for d in diag), diag
+
+            # Contract prover warning keeps compiler severity and message.
+            contract = (
+                "i32 need_pos(i32 x) {\n"
+                "    \u00a71 start: { x > 0i32; };\n"
+                "    return x;\n"
+                "};\n"
+                "i32 main() { return need_pos(0); };\n"
+            )
+            diag = check_one("contract.xpp", contract)
+            warn = [d for d in diag if d.get("code") == "xpp-unproven-clause"]
+            assert len(warn) == 1 and warn[0]["severity"] == 2, diag
+            assert "clause \u00a71 (start) in function `need_pos` is not proven" in warn[0]["message"], warn[0]
+
+            # Lazy #test metadata: unknown precondition and cyclic precondition.
+            unknown = (
+                '#test("x", ["nope"])\n'
+                "void t() { };\n"
+                "i32 main() { return 0; };\n"
+            )
+            diag = check_one("test_unknown.xpp", unknown)
+            errs = [d for d in diag if "unknown precondition" in d.get("message", "")]
+            assert len(errs) == 1 and errs[0]["severity"] == 1, diag
+            assert errs[0]["range"]["start"] == {"line": 0, "character": 0}, errs[0]
+
+            cycle = (
+                '#test("c1", ["c2"])\n'
+                "void c1() { };\n"
+                '#test("c2", ["c1"])\n'
+                "void c2() { };\n"
+                "i32 main() { return 0; };\n"
+            )
+            diag = check_one("test_cycle.xpp", cycle)
+            errs = [d for d in diag if d.get("message") == "cyclic test precondition"]
+            assert len(errs) == 1 and errs[0]["severity"] == 1, diag
+
+            stop_library_client(c)
+        except Exception:
+            c.proc.kill()
+            raise
+
+
+def test_doc_comment_formatting(c):
+    src = (
+        "pub module docfmt {\n"
+        "/**\n"
+        "  * First.\n"
+        "  * Second.\n"
+        "*/\n"
+        "pub u32 a() { return 1; };\n"
+        "/** Single line. */\n"
+        "pub u32 b() { return 2; };\n"
+        "/**bad one line*/\n"
+        "pub u32 c() { return 3; };\n"
+        "/**\n"
+        "  no star form\n"
+        "*/\n"
+        "pub u32 d() { return 4; };\n"
+        "/// line comment\n"
+        "// normal comment\n"
+        "pub u32 e() { return 5; };\n"
+        "};\n"
+    )
+    uri = "file:///tmp/xpp_doc_comment_fmt.xpp"
+    c.notify("textDocument/didOpen", {"textDocument": {"uri": uri, "languageId": "xpp", "version": 1, "text": src}})
+    c.wait_notification("textDocument/publishDiagnostics")
+    edits, _ = c.request("textDocument/formatting", {"textDocument": {"uri": uri}, "options": {"tabSize": 4, "insertSpaces": True}})
+    assert edits and len(edits) == 1, edits
+    out = edits[0]["newText"]
+    want_a = (
+        "    /**\n"
+        "     * First.\n"
+        "     * Second.\n"
+        "     */\n"
+        "    pub u32 a() {\n"
+        "        return 1;\n"
+        "    };\n"
+    )
+    assert want_a in out, out
+    assert "    /** Single line. */\n" in out, out
+    assert (
+        "    /**\n"
+        "     * bad one line\n"
+        "     */\n"
+        "    pub u32 c() {\n"
+    ) in out, out
+    assert (
+        "    /**\n"
+        "     * no star form\n"
+        "     */\n"
+        "    pub u32 d() {\n"
+    ) in out, out
+    assert "    /// line comment\n    // normal comment\n" in out, out
+    # Formatting the canonical output again changes nothing.
+    curi = "file:///tmp/xpp_doc_comment_fmt2.xpp"
+    c.notify("textDocument/didOpen", {"textDocument": {"uri": curi, "languageId": "xpp", "version": 1, "text": out}})
+    c.wait_notification("textDocument/publishDiagnostics")
+    edits2, _ = c.request("textDocument/formatting", {"textDocument": {"uri": curi}, "options": {"tabSize": 4, "insertSpaces": True}})
+    assert edits2 == [], edits2
+    c.notify("textDocument/didClose", {"textDocument": {"uri": curi}})
+    c.wait_notification("textDocument/publishDiagnostics")
+    # On-type Enter inside a doc comment starts the new line with ` * `.
+    doc_src = "u32 f() {\n    /**\n\n    */\n};\n"
+    duri = "file:///tmp/xpp_doc_on_type.xpp"
+    c.notify("textDocument/didOpen", {"textDocument": {"uri": duri, "languageId": "xpp", "version": 1, "text": doc_src}})
+    c.wait_notification("textDocument/publishDiagnostics")
+    oed, _ = c.request("textDocument/onTypeFormatting", {
+        "textDocument": {"uri": duri}, "position": {"line": 2, "character": 0}, "ch": "\n",
+        "options": {"tabSize": 4, "insertSpaces": True},
+    })
+    assert oed and oed[0]["newText"] == "     * ", oed
+    already = "u32 f() {\n    /**\n     * \n    */\n};\n"
+    auri = "file:///tmp/xpp_doc_on_type2.xpp"
+    c.notify("textDocument/didOpen", {"textDocument": {"uri": auri, "languageId": "xpp", "version": 1, "text": already}})
+    c.wait_notification("textDocument/publishDiagnostics")
+    oed2, _ = c.request("textDocument/onTypeFormatting", {
+        "textDocument": {"uri": auri}, "position": {"line": 2, "character": 0}, "ch": "\n",
+        "options": {"tabSize": 4, "insertSpaces": True},
+    })
+    assert oed2 == [], oed2
+    c.notify("textDocument/didClose", {"textDocument": {"uri": duri}})
+    c.wait_notification("textDocument/publishDiagnostics")
+    c.notify("textDocument/didClose", {"textDocument": {"uri": auri}})
+    c.wait_notification("textDocument/publishDiagnostics")
+    c.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
+    c.wait_notification("textDocument/publishDiagnostics")
+
+
+def test_extension_doc_fallback():
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        tdp = Path(td)
+        src = (
+            "/** Base type doc. */\n"
+            "pub struct WithOwn {\n"
+            "    pub u32 inherited;\n"
+            "    /** Own member doc. */\n"
+            "    pub u32 both;\n"
+            "};\n"
+            "pub struct NoDoc {\n"
+            "    pub u32 inherited;\n"
+            "    pub u32 both;\n"
+            "};\n"
+            "/** Extension doc for Ex. */\n"
+            "pub extension Ex {\n"
+            "    provided {\n"
+            "        /** Extension member doc for inherited. */\n"
+            "        u32 inherited() { return 1; };\n"
+            "        /** Extension member doc for both. */\n"
+            "        u32 both() { return 2; };\n"
+            "        /** Extension-only member doc. */\n"
+            "        u32 extra() { return 3; };\n"
+            "    };\n"
+            "};\n"
+            "extend NoDoc by Ex;\n"
+            "extend WithOwn by Ex;\n"
+            "/** Bound extension doc. */\n"
+            "pub extension Bound { provided { u32 from_bound() { return 1; }; }; };\n"
+            "pub struct Bounded<T: Bound> { T v; };\n"
+            "pub u32 tmpl<T: Bound>(T x) { return 0; };\n"
+            "u32 use(NoDoc n, WithOwn w) {\n"
+            "    return n.inherited + w.both + n.extra();\n"
+            "};\n"
+        )
+        fp = tdp / "ext_docs.xpp"
+        fp.write_text(src, encoding="utf-8")
+        uri = fp.as_uri()
+        c = start_client_root(tdp.as_uri())
+        try:
+            c.notify("textDocument/didOpen", {"textDocument": {"uri": uri, "languageId": "xpp", "version": 1, "text": src}})
+            c.wait_notification("textDocument/publishDiagnostics")
+            def hv(needle, occ=0, off=0):
+                h, _ = c.request("textDocument/hover", {"textDocument": {"uri": uri}, "position": byte_pos(src, needle, occ, off)})
+                assert h, (needle, occ, off)
+                return h["contents"]["value"]
+            assert "Extension doc for Ex." in hv("struct NoDoc", 0, 8), hv("struct NoDoc", 0, 8)
+            assert "Base type doc." in hv("struct WithOwn", 0, 8), hv("struct WithOwn", 0, 8)
+            assert "Extension doc for Ex." not in hv("struct WithOwn", 0, 8)
+            assert "Extension member doc for inherited." in hv("n.inherited", 0, 2), hv("n.inherited", 0, 2)
+            assert "Own member doc." in hv("w.both", 0, 2), hv("w.both", 0, 2)
+            assert "Extension member doc for both." not in hv("w.both", 0, 2)
+            assert "Extension-only member doc." in hv("n.extra()", 0, 2), hv("n.extra()", 0, 2)
+            assert "Bound extension doc." in hv("struct Bounded", 0, 8), hv("struct Bounded", 0, 8)
+            assert "Bound extension doc." in hv("T x", 0, 0), hv("T x", 0, 0)
+            # Completion documentation uses the same fallback.
+            probe = src + "\nu32 probe() { NoDoc n = NoDoc { .inherited = 0u32, .both = 0u32 }; return n.; };\n"
+            c.notify("textDocument/didChange", {"textDocument": {"uri": uri, "version": 2}, "contentChanges": [{"text": probe}]})
+            c.wait_notification("textDocument/publishDiagnostics")
+            comp, _ = c.request("textDocument/completion", {"textDocument": {"uri": uri}, "position": byte_pos(probe, "return n.", 0, 9)})
+            items = {it["label"]: it for it in comp["items"]}
+            assert "Extension member doc for inherited." in items["inherited"]["documentation"]["value"], items["inherited"]
+            assert "Extension-only member doc." in items["extra"]["documentation"]["value"], items["extra"]
+            probe2 = probe.replace("return n.;", "return NoD;")
+            c.notify("textDocument/didChange", {"textDocument": {"uri": uri, "version": 3}, "contentChanges": [{"text": probe2}]})
+            c.wait_notification("textDocument/publishDiagnostics")
+            comp2, _ = c.request("textDocument/completion", {"textDocument": {"uri": uri}, "position": byte_pos(probe2, "return NoD;", 0, 10)})
+            items2 = {it["label"]: it for it in comp2["items"]}
+            assert "Extension doc for Ex." in items2["NoDoc"]["documentation"]["value"], items2["NoDoc"]
+            c.notify("textDocument/didClose", {"textDocument": {"uri": uri}})
+            c.wait_notification("textDocument/publishDiagnostics")
+            c.request("shutdown", {})
+            c.notify("exit", {})
+            c.proc.wait(timeout=5)
+        finally:
+            if c.proc.poll() is None:
+                c.proc.kill()
+
+
 def main():
     if not EXE.exists():
         print(f"missing {EXE}; run bash lsp/build.sh first", file=sys.stderr)
@@ -154,7 +1013,9 @@ def main():
         assert caps["documentSymbolProvider"] is True
         assert caps["semanticTokensProvider"]["full"] is True
         assert caps["textDocumentSync"]["change"] == 2 and caps["textDocumentSync"].get("save") is True, caps["textDocumentSync"]
+        assert caps["documentFormattingProvider"] is True, caps["documentFormattingProvider"]
         assert caps["documentRangeFormattingProvider"]["rangesSupport"] is True, caps["documentRangeFormattingProvider"]
+        assert caps["documentOnTypeFormattingProvider"]["firstTriggerCharacter"] == "\n", caps["documentOnTypeFormattingProvider"]
         assert caps["workspace"]["workspaceFolders"]["supported"] is True, caps["workspace"]
         fops = caps["workspace"]["fileOperations"]
         for op in ("didCreate", "didRename", "didDelete", "willCreate", "willRename", "willDelete"):
@@ -254,7 +1115,7 @@ def main():
         assert lh["contents"]["value"] == (
             "```xpp\nlet x: i32\n```\n\n**local variable** `use::x`\n\n"
             "in function `use`\n\n---\n\n**Declared with:** let\n"
-            "**Type:** `i32`\n**Size:** `4` bytes\n**Alignment:** `4` bytes\n"
+            "**Type:** `i32`\n**Size:** `4` bytes\n**Alignment:** `4` bytes\n**Padding:** `0` bytes\n"
             "**Value:** `10ms`"
         ), repr(lh["contents"]["value"])
         assert lh["range"] == {"start": byte_pos(rich_src, "let x", 0, 4), "end": {"line": lh["range"]["start"]["line"], "character": lh["range"]["start"]["character"] + 1}}, lh
@@ -262,8 +1123,17 @@ def main():
         assert mh["contents"]["value"] == (
             "```xpp\nu32 x\n```\n\n**field** `Other::x`\n\n"
             "in struct `Other`\n\n---\n\n**Type:** `u32`\n"
-            "**Size:** `4` bytes\n**Alignment:** `4` bytes"
+            "**Size:** `4` bytes\n**Alignment:** `4` bytes\n**Padding:** `0` bytes"
         ), repr(mh["contents"]["value"])
+        # Padding is reported in layout metadata and kept inside the metadata block.
+        pad_src = "struct Padded { u8 a; u32 b; u8 c; };\nu32 f(Padded p) { return p.b; };\n"
+        pad_uri = "file:///tmp/lsp_padding_hover.xpp"
+        c.notify("textDocument/didOpen", {"textDocument": {"uri": pad_uri, "languageId": "xpp", "version": 1, "text": pad_src}})
+        c.wait_notification("textDocument/publishDiagnostics")
+        ph, _ = c.request("textDocument/hover", {"textDocument": {"uri": pad_uri}, "position": byte_pos(pad_src, "Padded p", 0, 2)})
+        pv = ph["contents"]["value"]
+        assert "**Size:** `12` bytes" in pv and "**Alignment:** `4` bytes" in pv and "**Padding:** `6` bytes" in pv, repr(pv)
+        assert pv.index("**Padding:**") < len(pv) and "```xpp" not in pv[pv.index("**Padding:**"):], repr(pv)
         # Multi-line signature stays inside one fenced code block.
         ml_src = "u32\nlong_add(\n    u32 a,\n    u32 b\n) { return a + b; };\n"
         ml_uri = "file:///tmp/lsp_multiline_hover.xpp"
@@ -343,7 +1213,7 @@ def main():
         assert has_tok(4, 8, 5, "field", 3, 3), stoks
         assert has_tok(5, 8, 3, "method", 3, 3), stoks
         assert has_tok(5, 23, 4, "this", 32, 32), stoks
-        assert has_tok(5, 29, 5, "field"), stoks
+        assert has_tok(5, 28, 5, "field"), stoks
         assert has_tok(8, 7, 2, "struct", 3, 3), stoks
         assert has_tok(9, 17, 1, "typeParameter", 3, 3), stoks
         assert has_tok(12, 8, 1, "variable", 3, 3), stoks
@@ -445,16 +1315,17 @@ def main():
         assert rng_ed[0]["range"] == {"start": {"line": 2, "character": 0}, "end": {"line": 3, "character": 0}}, rng_ed[0]
         assert rng_ed[0]["newText"] == "        return 2;\n", rng_ed[0]
 
-        # A syntax error returns no edits for whole and range formatting.
-        syn_bad = "u32 broken() {\n    return 1\n};\n"
+        # A syntax error still formats; only the syntax diagnostic is reported.
+        syn_bad = "u32 broken(){\n    return 1\n};\n"
         badfuri = "file:///tmp/lsp_fmt_bad.xpp"
         c.notify("textDocument/didOpen", {"textDocument": {"uri": badfuri, "languageId": "xpp", "version": 1, "text": syn_bad}})
         bmsg = c.wait_notification("textDocument/publishDiagnostics")
         assert bmsg["diagnostics"], bmsg
         bwhole, _ = c.request("textDocument/formatting", {"textDocument": {"uri": badfuri}, "options": {"tabSize": 4, "insertSpaces": True}})
-        assert bwhole == [], bwhole
+        assert bwhole and len(bwhole) == 1, bwhole
+        assert bwhole[0]["newText"] == "u32 broken() {\n    return 1\n};\n", bwhole[0]
         brange, _ = c.request("textDocument/rangeFormatting", {"textDocument": {"uri": badfuri}, "range": {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 3}}, "options": {"tabSize": 4, "insertSpaces": True}})
-        assert brange == [], brange
+        assert brange and len(brange) >= 1, brange
 
         # Format the showcase file: check edits, idempotence and timing.
         import time
@@ -500,7 +1371,7 @@ def main():
         assert diag3["uri"] == uri and not diag3["diagnostics"], diag3
 
         # Incremental change applies a range edit.
-        insert_at = byte_pos(text, "u32 main()", 0, 0)
+        insert_at = byte_pos(text, "i32 main()", 0, 0)
         new_line = "/// extra\n"
         c.notify("textDocument/didChange", {
             "textDocument": {"uri": uri, "version": 4},
@@ -1928,7 +2799,7 @@ def main():
         assert ah["contents"]["value"] == (
             "```xpp\nlet a: u32\n```\n\n**local variable** `use::a`\n\n"
             "in function `use`\n\n---\n\n**Declared with:** let\n"
-            "**Type:** `u32`\n**Size:** `4` bytes\n**Alignment:** `4` bytes\n"
+            "**Type:** `u32`\n**Size:** `4` bytes\n**Alignment:** `4` bytes\n**Padding:** `0` bytes\n"
             "**Value:** `42u32`"
         ), repr(ah["contents"]["value"])
         for sub, typ in [("let b =", "i32"), ("let c =", "bool"), ('let d =', "c8*"), ("let f =", "u32"), ("let h =", "u32[]")]:
@@ -1948,6 +2819,35 @@ def main():
         c.notify("textDocument/didClose", {"textDocument": {"uri": let_md_uri}})
         c.wait_notification("textDocument/publishDiagnostics")
 
+        # Markdown doc comments keep bold, inline code, lists and links in hover.
+        # The `*` decoration strip must not eat the first star of `**bold**`,
+        # `*italic*` or a no-star Markdown line.
+        md_path = FIXTURE_DIR / "markdown_hover.xpp"
+        md_src = md_path.read_text(encoding="utf-8")
+        md_uri = md_path.as_uri()
+        c.notify("textDocument/didOpen", {"textDocument": {"uri": md_uri, "languageId": "xpp", "version": 1, "text": md_src}})
+        c.wait_notification("textDocument/publishDiagnostics")
+        md_want = (
+            ("struct StarMarkdown", 0, 7,
+             "**Bold** text with `code` and a [link](https://example.com).\n\n- first item\n- second item"),
+            ("struct OpenLineMarkdown", 0, 7,
+             "**Bold** summary on the open line with `code` and [link](https://example.com):\n- first item\n- second item"),
+            ("struct PlainMarkdown", 0, 7,
+             "**Bold** summary without star decoration, `code` and [link](https://example.com):\n- first item\n- second item"),
+        )
+        for needle, occ, off, want in md_want:
+            mh, _ = c.request("textDocument/hover", {"textDocument": {"uri": md_uri}, "position": byte_pos(md_src, needle, occ, off)})
+            assert mh and mh["contents"]["kind"] == "markdown", (needle, mh)
+            mv = mh["contents"]["value"]
+            assert want in mv, (needle, repr(mv))
+            assert "\n*Bold**" not in mv, (needle, repr(mv))
+        # Hover on a usage resolves to the same Markdown docs.
+        uh, _ = c.request("textDocument/hover", {"textDocument": {"uri": md_uri}, "position": byte_pos(md_src, "StarMarkdown a", 0, 1)})
+        assert uh["contents"]["kind"] == "markdown", uh
+        assert "**Bold** text with `code` and a [link](https://example.com).\n\n- first item\n- second item" in uh["contents"]["value"], repr(uh)
+        c.notify("textDocument/didClose", {"textDocument": {"uri": md_uri}})
+        c.wait_notification("textDocument/publishDiagnostics")
+
         # Call hierarchy covers functions, methods and macros across the workspace:
         # item fields, grouped fromRanges, cross-file callers, generics, self-recursion
         # skip and the 200 item cap.
@@ -1961,7 +2861,7 @@ def main():
                 "    pub struct Box {\n"
                 "        u32 v;\n"
                 "        pub u32 method(u32 x) { return target(x); };\n"
-                "        pub u32 wrap() { return this->method(1u32); };\n"
+                "        pub u32 wrap() { return this.method(1u32); };\n"
                 "    };\n"
                 "    pub comptime u32 macro_double(u32 n) { return n * 2u32; };\n"
                 "    pub u32 use_macro() { return macro_double(3u32); };\n"
@@ -2269,8 +3169,10 @@ def main():
         p = hs_hover("struct Plain", 7)
         assert "**Extended by:**" in p and p.count("[Summable]") == 1, p
         assert "- [Summable](" in p and "**extend**" not in p, p
-        assert p.count("\n\n---\n\n") == 1 and "---\n\n---" not in p, p
-        seq2 = [p.index("**Alignment:**"), p.index("\n\n---\n\n"), p.index("**Extended by:**"), p.index("**Members:**")]
+        # Plain has no own doc, so the applied extension supplies the doc.
+        assert "Extension doc." in p, p
+        assert p.count("\n\n---\n\n") == 2 and "---\n\n---" not in p, p
+        seq2 = [p.index("**Alignment:**"), p.index("\n\n---\n\n"), p.index("Extension doc."), p.index("\n\n---\n\n", p.index("Extension doc.")), p.index("**Extended by:**"), p.index("**Members:**")]
         assert seq2 == sorted(seq2), (seq2, p)
         d = hs_hover("struct DocOnly", 7)
         assert "DocOnly doc." in d and "**Extended by:**" not in d, d
@@ -2283,6 +3185,412 @@ def main():
         assert b.count("\n\n---\n\n") == 1, b
         assert b.index("**Alignment:**") < b.index("\n\n---\n\n") < b.index("**Members:**"), b
         c.notify("textDocument/didClose", {"textDocument": {"uri": hs_uri}})
+        c.wait_notification("textDocument/publishDiagnostics")
+
+        # Export re-exports resolve to the canonical public symbol and hide private items.
+        ex_a = (
+            "export module libAether {\n"
+            "    @static_root: true;\n"
+            "    pub module memory {\n"
+            "        pub module c {\n"
+            "            pub i32 seven() { return 7; };\n"
+            "            i32 secret() { return 9; };\n"
+            "        };\n"
+            "    };\n"
+            "};\n"
+        )
+        ex_b = "export module lib {\n    @static_root: true;\n    export libAether::memory;\n};\n"
+        ex_main = "@static_include: [\"a.xpp\", \"b.xpp\"];\ni32 main() {\n    return lib::memory::c::seven();\n};\n"
+        ex_root = "file:///tmp/xpp_export_lsp"
+        ex_uris = [ex_root + "/a.xpp", ex_root + "/b.xpp", ex_root + "/main.xpp"]
+        for u, t in zip(ex_uris, [ex_a, ex_b, ex_main]):
+            c.notify("textDocument/didOpen", {"textDocument": {"uri": u, "languageId": "xpp", "version": 1, "text": t}})
+            c.wait_notification("textDocument/publishDiagnostics")
+        pos = byte_pos(ex_main, "seven")
+        edef, _ = c.request("textDocument/definition", {"textDocument": {"uri": ex_uris[2]}, "position": pos})
+        assert edef and edef[0]["uri"] == ex_uris[0], edef
+        assert edef[0]["range"]["start"]["line"] == 4, edef
+        ex_priv = ex_main.replace("seven", "secret")
+        c.notify("textDocument/didChange", {"textDocument": {"uri": ex_uris[2], "version": 2}, "contentChanges": [{"text": ex_priv}]})
+        c.wait_notification("textDocument/publishDiagnostics")
+        pos2 = byte_pos(ex_priv, "secret")
+        pdef, _ = c.request("textDocument/definition", {"textDocument": {"uri": ex_uris[2]}, "position": pos2})
+        assert not pdef, pdef
+        for u in ex_uris:
+            c.notify("textDocument/didClose", {"textDocument": {"uri": u}})
+            c.wait_notification("textDocument/publishDiagnostics")
+
+        # Transitive and cyclic exports follow the exported view everywhere,
+        # and exported-view completion never offers private members.
+        ex2_a = (
+            "export module exp2Aether {\n"
+            "    @static_root: true;\n"
+            "    pub module memory {\n"
+            "        pub module c {\n"
+            "            pub i32 seven() { return 7; };\n"
+            "            i32 secret() { return 9; };\n"
+            "        };\n"
+            "    };\n"
+            "};\n"
+        )
+        ex2_b = "export module exp2Mid {\n    @static_root: true;\n    export exp2Aether::memory;\n};\n"
+        ex2_c = "export module exp2Top {\n    @static_root: true;\n    export exp2Mid::memory;\n};\n"
+        cyc_a = "export module exp2CycA {\n    @static_root: true;\n    export exp2CycB::m;\n};\n"
+        cyc_b = "export module exp2CycB {\n    @static_root: true;\n    export exp2CycReal::m;\n};\n"
+        cyc_r = (
+            "export module exp2CycReal {\n"
+            "    @static_root: true;\n"
+            "    pub module m {\n"
+            "        pub i32 z() { return 5; };\n"
+            "    };\n"
+            "    export exp2CycA::m;\n"
+            "};\n"
+        )
+        ex2_main = (
+            '@static_include: ["exp2_a.xpp", "exp2_b.xpp", "exp2_c.xpp", "cyc_a.xpp", "cyc_b.xpp", "cyc_real.xpp"];\n'
+            "i32 main() {\n"
+            "    i32 a = exp2Top::memory::c::seven();\n"
+            "    i32 b = exp2Top::memory::c::secret();\n"
+            "    i32 d = exp2CycA::m::z();\n"
+            "    return a + b + d;\n"
+            "};\n"
+        )
+        ex2_root = "file:///tmp/xpp_export_lsp2"
+        ex2_files = [
+            ex2_root + "/exp2_a.xpp", ex2_a,
+            ex2_root + "/exp2_b.xpp", ex2_b,
+            ex2_root + "/exp2_c.xpp", ex2_c,
+            ex2_root + "/cyc_a.xpp", cyc_a,
+            ex2_root + "/cyc_b.xpp", cyc_b,
+            ex2_root + "/cyc_real.xpp", cyc_r,
+            ex2_root + "/main.xpp", ex2_main,
+        ]
+        for fi in range(0, len(ex2_files), 2):
+            c.notify("textDocument/didOpen", {"textDocument": {"uri": ex2_files[fi], "languageId": "xpp", "version": 1, "text": ex2_files[fi + 1]}})
+            dg = c.wait_notification("textDocument/publishDiagnostics").get("diagnostics", [])
+            assert not any(d.get("severity") == 1 for d in dg), (ex2_files[fi], dg)
+        ex2_main_uri = ex2_root + "/main.xpp"
+        pos = byte_pos(ex2_main, "seven")
+        ex2_def, _ = c.request("textDocument/definition", {"textDocument": {"uri": ex2_main_uri}, "position": pos})
+        assert ex2_def and ex2_def[0]["uri"] == ex2_root + "/exp2_a.xpp", ex2_def
+        assert ex2_def[0]["range"]["start"]["line"] == 4, ex2_def
+        ex2_hov, _ = c.request("textDocument/hover", {"textDocument": {"uri": ex2_main_uri}, "position": pos})
+        hv = ex2_hov["contents"]["value"]
+        assert "exp2Aether::memory::c::seven" in hv and "public" in hv, hv
+        ex2_refs, _ = c.request("textDocument/references", {
+            "textDocument": {"uri": ex2_main_uri}, "position": pos,
+            "context": {"includeDeclaration": True},
+        })
+        assert any(r["uri"] == ex2_root + "/exp2_a.xpp" for r in ex2_refs), ex2_refs
+        assert any(r["uri"] == ex2_main_uri for r in ex2_refs), ex2_refs
+        pos_priv = byte_pos(ex2_main, "secret")
+        priv_def, _ = c.request("textDocument/definition", {"textDocument": {"uri": ex2_main_uri}, "position": pos_priv})
+        assert not priv_def, priv_def
+        priv_hov, _ = c.request("textDocument/hover", {"textDocument": {"uri": ex2_main_uri}, "position": pos_priv})
+        assert priv_hov is None, priv_hov
+        # Completion through transitive alias hides private members.
+        comp_src = ex2_main.replace("exp2Top::memory::c::seven()", "exp2Top::memory::c::")
+        c.notify("textDocument/didChange", {"textDocument": {"uri": ex2_main_uri, "version": 2}, "contentChanges": [{"text": comp_src}]})
+        c.wait_notification("textDocument/publishDiagnostics")
+        cpos = byte_pos(comp_src, "exp2Top::memory::c::", 0, len("exp2Top::memory::c::"))
+        comp, _ = c.request("textDocument/completion", {"textDocument": {"uri": ex2_main_uri}, "position": cpos})
+        labels = {it["label"] for it in comp["items"]}
+        assert "seven" in labels and "secret" not in labels, labels
+        # Completion at the alias owner includes the exported module alias.
+        comp_src2 = ex2_main.replace("exp2Top::memory::c::seven()", "exp2Top::")
+        c.notify("textDocument/didChange", {"textDocument": {"uri": ex2_main_uri, "version": 3}, "contentChanges": [{"text": comp_src2}]})
+        c.wait_notification("textDocument/publishDiagnostics")
+        cpos2 = byte_pos(comp_src2, "exp2Top::", 0, len("exp2Top::"))
+        comp2, _ = c.request("textDocument/completion", {"textDocument": {"uri": ex2_main_uri}, "position": cpos2})
+        labels2 = {it["label"] for it in comp2["items"]}
+        assert "memory" in labels2, labels2
+        # Cycle: exp2CycA::m reaches the real exp2CycReal::m and terminates.
+        pos_z = byte_pos(ex2_main, "z()")
+        cyc_def, _ = c.request("textDocument/definition", {"textDocument": {"uri": ex2_main_uri}, "position": pos_z})
+        assert cyc_def and cyc_def[0]["uri"] == ex2_root + "/cyc_real.xpp", cyc_def
+        cyc_hov, _ = c.request("textDocument/hover", {"textDocument": {"uri": ex2_main_uri}, "position": pos_z})
+        assert cyc_hov and "exp2CycReal::m::z" in cyc_hov["contents"]["value"], cyc_hov
+        cyc_comp_src = ex2_main.replace("exp2CycA::m::z()", "exp2CycA::m::")
+        c.notify("textDocument/didChange", {"textDocument": {"uri": ex2_main_uri, "version": 4}, "contentChanges": [{"text": cyc_comp_src}]})
+        c.wait_notification("textDocument/publishDiagnostics")
+        cpos3 = byte_pos(cyc_comp_src, "exp2CycA::m::", 0, len("exp2CycA::m::"))
+        comp3, _ = c.request("textDocument/completion", {"textDocument": {"uri": ex2_main_uri}, "position": cpos3})
+        labels3 = {it["label"] for it in comp3["items"]}
+        assert "z" in labels3, labels3
+        for fi in range(0, len(ex2_files), 2):
+            c.notify("textDocument/didClose", {"textDocument": {"uri": ex2_files[fi]}})
+            c.wait_notification("textDocument/publishDiagnostics")
+
+        # Deep export chains have no small depth cap.
+        deep_root = "file:///tmp/xpp_export_lsp_deep"
+        deep_uris = []
+        deep_srcs = []
+        deep_uris.append(deep_root + "/chain0.xpp")
+        deep_srcs.append(
+            "export module chain0 {\n"
+            "    @static_root: true;\n"
+            "    pub module leaf { pub i32 deep() { return 1; }; };\n"
+            "};\n"
+        )
+        for i in range(1, 21):
+            deep_uris.append(deep_root + f"/chain{i}.xpp")
+            deep_srcs.append(
+                f"export module chain{i} {{\n"
+                "    @static_root: true;\n"
+                f"    export chain{i - 1}::leaf;\n"
+                "};\n"
+            )
+        deep_main = '@static_include: ["chain0.xpp"];\ni32 main() { return chain20::leaf::deep(); };\n'
+        deep_uris.append(deep_root + "/main.xpp")
+        deep_srcs.append(deep_main)
+        for u, t in zip(deep_uris, deep_srcs):
+            c.notify("textDocument/didOpen", {"textDocument": {"uri": u, "languageId": "xpp", "version": 1, "text": t}})
+            c.wait_notification("textDocument/publishDiagnostics")
+        deep_pos = byte_pos(deep_main, "deep")
+        deep_def, _ = c.request("textDocument/definition", {"textDocument": {"uri": deep_uris[-1]}, "position": deep_pos})
+        assert deep_def and deep_def[0]["uri"] == deep_root + "/chain0.xpp", deep_def
+        for u in deep_uris:
+            c.notify("textDocument/didClose", {"textDocument": {"uri": u}})
+            c.wait_notification("textDocument/publishDiagnostics")
+
+        # An unresolved export cycle reports one error at the closing export.
+        cyc_root = "file:///tmp/xpp_export_lsp_cycle"
+        cyc_a_uri = cyc_root + "/a.xpp"
+        cyc_b_uri = cyc_root + "/b.xpp"
+        cyc_a_src = "export module zcycA {\n    @static_root: true;\n    export zcycB::m;\n};\n"
+        cyc_b_src = "export module zcycB {\n    @static_root: true;\n    export zcycA::m;\n};\n"
+        c.notify("textDocument/didOpen", {"textDocument": {"uri": cyc_a_uri, "languageId": "xpp", "version": 1, "text": cyc_a_src}})
+        c.wait_notification("textDocument/publishDiagnostics")
+        c.notify("textDocument/didOpen", {"textDocument": {"uri": cyc_b_uri, "languageId": "xpp", "version": 1, "text": cyc_b_src}})
+        cyc_b_diag = c.wait_notification("textDocument/publishDiagnostics").get("diagnostics", [])
+        cyc_errors = [d for d in cyc_b_diag if d.get("message") == "cyclic export chain"]
+        assert len(cyc_errors) == 1, cyc_b_diag
+        assert cyc_errors[0]["range"]["start"]["line"] == 2, cyc_errors[0]
+        assert cyc_errors[0]["range"]["start"]["character"] == 4, cyc_errors[0]
+        cyc_report, _ = c.request("textDocument/diagnostic", {"textDocument": {"uri": cyc_b_uri}})
+        cyc_items = [d for d in cyc_report.get("items", []) if d.get("message") == "cyclic export chain"]
+        assert len(cyc_items) == 1, cyc_report
+        for u in (cyc_a_uri, cyc_b_uri):
+            c.notify("textDocument/didClose", {"textDocument": {"uri": u}})
+            c.wait_notification("textDocument/publishDiagnostics")
+
+        # Block traits parse/index/complete in every body and format without colons.
+        bt_src = (
+            "export module exp2Bt {\n"
+            "    @static_root: true;\n"
+            "    public {\n"
+            "        pub i32 one() { return 1; };\n"
+            "    };\n"
+            "    namespace ns {\n"
+            "        public { pub i32 two() { return 2; }; };\n"
+            "    };\n"
+            "    pub struct S {\n"
+            "        public {\n"
+            "            u32 x;\n"
+            "        };\n"
+            "    };\n"
+            "    pub extension E {\n"
+            "        required { i32 need(); };\n"
+            "        provided { i32 give() { return 3; }; };\n"
+            "        defined { i32 own() { return 4; }; };\n"
+            "    };\n"
+            "};\n"
+        )
+        bt_uri = "file:///tmp/xpp_block_traits_lsp.xpp"
+        c.notify("textDocument/didOpen", {"textDocument": {"uri": bt_uri, "languageId": "xpp", "version": 1, "text": bt_src}})
+        bt_diag = c.wait_notification("textDocument/publishDiagnostics").get("diagnostics", [])
+        assert not any(d.get("severity") == 1 for d in bt_diag), bt_diag
+        bt_syms, _ = c.request("textDocument/documentSymbol", {"textDocument": {"uri": bt_uri}})
+        bt_names = {s["name"] for s in flatten_symbols(bt_syms)}
+        for want in ("one", "two", "S", "x", "E", "need", "give", "own"):
+            assert want in bt_names, (want, bt_names)
+        for line_kw in ("export module exp2Bt {", "namespace ns {", "pub struct S {", "pub extension E {"):
+            lp = byte_pos(bt_src, line_kw, 0, len(line_kw))
+            kc, _ = c.request("textDocument/completion", {"textDocument": {"uri": bt_uri}, "position": lp})
+            klabels = {it["label"] for it in kc["items"]}
+            for kw in ("public", "required", "provided", "defined"):
+                assert kw in klabels, (line_kw, kw, klabels)
+        bt_fmt, _ = c.request("textDocument/formatting", {"textDocument": {"uri": bt_uri}, "options": {"tabSize": 4, "insertSpaces": True}})
+        assert bt_fmt and "public {" in bt_fmt[0]["newText"] and "required {" in bt_fmt[0]["newText"], bt_fmt
+        assert "provided {" in bt_fmt[0]["newText"] and "defined {" in bt_fmt[0]["newText"], bt_fmt
+        assert "public:" not in bt_fmt[0]["newText"] and "require:" not in bt_fmt[0]["newText"], bt_fmt
+        c.notify("textDocument/didClose", {"textDocument": {"uri": bt_uri}})
+        c.wait_notification("textDocument/publishDiagnostics")
+
+        # Block-trait completion is filtered by context and has no colons.
+        bc_src = (
+            "export module exp2Bc {\n"
+            "    @static_root: true;\n"
+            "    pub i32 probe(i32 x) {\n"
+            "        return pu;\n"
+            "    };\n"
+            "};\n"
+        )
+        bc_uri = "file:///tmp/xpp_block_traits_context_lsp.xpp"
+        c.notify("textDocument/didOpen", {"textDocument": {"uri": bc_uri, "languageId": "xpp", "version": 1, "text": bc_src}})
+        c.wait_notification("textDocument/publishDiagnostics")
+        body_comp, _ = c.request("textDocument/completion", {"textDocument": {"uri": bc_uri}, "position": byte_pos(bc_src, "exp2Bc {", 0, len("exp2Bc {"))})
+        body_labels = {it["label"] for it in body_comp["items"]}
+        for kw in ("public", "required", "provided", "defined"):
+            assert kw in body_labels, (kw, body_labels)
+        expr_comp, _ = c.request("textDocument/completion", {"textDocument": {"uri": bc_uri}, "position": byte_pos(bc_src, "return pu", 0, len("return pu"))})
+        expr_labels = {it["label"] for it in expr_comp["items"]}
+        for kw in ("public", "required", "provided", "defined"):
+            assert kw not in expr_labels, (kw, expr_labels)
+        arg_src = bc_src.replace("return pu;", "return probe(public);")
+        c.notify("textDocument/didChange", {"textDocument": {"uri": bc_uri, "version": 2}, "contentChanges": [{"text": arg_src}]})
+        c.wait_notification("textDocument/publishDiagnostics")
+        arg_comp, _ = c.request("textDocument/completion", {"textDocument": {"uri": bc_uri}, "position": byte_pos(arg_src, "probe(public", 0, len("probe(public"))})
+        arg_labels = {it["label"] for it in arg_comp["items"]}
+        assert "public" not in arg_labels, arg_labels
+        c.notify("textDocument/didClose", {"textDocument": {"uri": bc_uri}})
+        c.wait_notification("textDocument/publishDiagnostics")
+
+        # Formatter rewrites old colon labels to block traits.
+        old_src = (
+            "export module exp2Old {\n"
+            "    @static_root: true;\n"
+            "    pub struct S {\n"
+            "        public:\n"
+            "            u32 x;\n"
+            "        private:\n"
+            "            u32 y;\n"
+            "    };\n"
+            "    pub extension E {\n"
+            "        require:\n"
+            "            i32 need();\n"
+            "        provide:\n"
+            "            i32 give() { return 3; };\n"
+            "        define:\n"
+            "            i32 own() { return 4; };\n"
+            "    };\n"
+            "};\n"
+        )
+        old_uri = "file:///tmp/xpp_block_traits_old_lsp.xpp"
+        c.notify("textDocument/didOpen", {"textDocument": {"uri": old_uri, "languageId": "xpp", "version": 1, "text": old_src}})
+        c.wait_notification("textDocument/publishDiagnostics")
+        old_fmt, _ = c.request("textDocument/formatting", {"textDocument": {"uri": old_uri}, "options": {"tabSize": 4, "insertSpaces": True}})
+        assert old_fmt and old_fmt[0]["newText"], old_fmt
+        fmt_text = old_fmt[0]["newText"]
+        for kw in ("public {", "required {", "provided {", "defined {"):
+            assert kw in fmt_text, (kw, fmt_text)
+        for old_kw in ("public:", "private:", "require:", "provide:", "define:"):
+            assert old_kw not in fmt_text, (old_kw, fmt_text)
+        c.notify("textDocument/didClose", {"textDocument": {"uri": old_uri}})
+        c.wait_notification("textDocument/publishDiagnostics")
+
+        test_block_trait_body_completion(c)
+        test_old_colon_form_no_keyword_completion(c)
+        test_doc_comment_formatting(c)
+
+        # Comptime type declarations, legacy and bare type-function calls.
+        ct_src = (
+            "comptime type GetFirstType<Ts: type[]>() { return Ts[0]; };\n"
+            "comptime type Identity<T>() { return T; };\n"
+            "enum exp2Err { OOM };\n"
+            "pub extension exp2AllocExt {\n"
+            "    required {\n"
+            "        comptime type PtrT();\n"
+            "        Result<PtrT, exp2Err> allocate(usize amount);\n"
+            "        Result<PtrT(), exp2Err> allocate_old(usize amount);\n"
+            "    };\n"
+            "};\n"
+            "struct exp2Holder {\n"
+            "    GetFirstType<u32, f64> value;\n"
+            "    GetFirstType<f32, f64> other;\n"
+            "    Identity<u8> small;\n"
+            "};\n"
+        )
+        ct_uri = "file:///tmp/xpp_comptime_type_lsp.xpp"
+        c.notify("textDocument/didOpen", {"textDocument": {"uri": ct_uri, "languageId": "xpp", "version": 1, "text": ct_src}})
+        ct_diag = c.wait_notification("textDocument/publishDiagnostics").get("diagnostics", [])
+        assert not any(d.get("severity") == 1 for d in ct_diag), ct_diag
+        # Bare use in a later signature and legacy `()` both jump to the required declaration.
+        for needle, occ in (("PtrT,", 0), ("PtrT()", 0)):
+            ppos = byte_pos(ct_src, needle, occ, 0)
+            cdef, _ = c.request("textDocument/definition", {"textDocument": {"uri": ct_uri}, "position": ppos})
+            assert cdef and cdef[0]["range"]["start"]["line"] == 5, (needle, cdef)
+        cdecl, _ = c.request("textDocument/hover", {"textDocument": {"uri": ct_uri}, "position": byte_pos(ct_src, "allocate(", 0, 0)})
+        assert cdecl and "Result<PtrT, exp2Err> allocate" in cdecl["contents"]["value"], cdecl
+        # Type-returning comptime function in type position: bare and legacy `()`.
+        for needle, expect, defline in (("GetFirstType<u32, f64>", "u32", 0), ("GetFirstType<f32, f64>", "f32", 0), ("Identity<u8>", "u8", 1)):
+            gpos = byte_pos(ct_src, needle, 0, 0)
+            gdef, _ = c.request("textDocument/definition", {"textDocument": {"uri": ct_uri}, "position": gpos})
+            assert gdef and gdef[0]["range"]["start"]["line"] == defline, (needle, gdef)
+            ghov, _ = c.request("textDocument/hover", {"textDocument": {"uri": ct_uri}, "position": gpos})
+            assert ghov and ("\n\n**Resolves to:** `" + expect + "`") in ghov["contents"]["value"], (needle, ghov)
+        legacy_src = ct_src.replace("Identity<u8> small;", "Identity<u8>() legacy;")
+        c.notify("textDocument/didChange", {"textDocument": {"uri": ct_uri, "version": 2}, "contentChanges": [{"text": legacy_src}]})
+        c.wait_notification("textDocument/publishDiagnostics")
+        lpos = byte_pos(legacy_src, "Identity<u8>()", 0, 0)
+        ldef, _ = c.request("textDocument/definition", {"textDocument": {"uri": ct_uri}, "position": lpos})
+        assert ldef and ldef[0]["range"]["start"]["line"] == 1, ldef
+        lhov, _ = c.request("textDocument/hover", {"textDocument": {"uri": ct_uri}, "position": lpos})
+        assert lhov and "\n\n**Resolves to:** `u8`" in lhov["contents"]["value"], lhov
+        c.notify("textDocument/didClose", {"textDocument": {"uri": ct_uri}})
+        c.wait_notification("textDocument/publishDiagnostics")
+
+        # Comptime hover evaluates branches, switch, loops and nested calls.
+        ch_src = (
+            "comptime type Helper<T>() { return T; };\n"
+            "comptime type IfPick<T>() { if true { return Helper<T>(); } else { return f64; }; };\n"
+            "comptime type SwitchPick<T>() { switch T { u32: { return u32; }; default: { return f32; }; }; };\n"
+            "comptime type LoopPick<T>() { let i = 0; while i < 2 { i = i + 1; }; return T; };\n"
+            "comptime type ForPick<T>() { for (let i = 0; i < 2; i = i + 1) { }; return T; };\n"
+            "comptime type CannotPick<T>() { return UnknownTypeFn<T>(); };\n"
+            "struct chHolder {\n"
+            "    IfPick<u8> a;\n"
+            "    SwitchPick<u32> b;\n"
+            "    SwitchPick<u8> c;\n"
+            "    LoopPick<u8> d;\n"
+            "    ForPick<u8> e;\n"
+            "    CannotPick<u8> f;\n"
+            "};\n"
+        )
+        ch_uri = "file:///tmp/xpp_comptime_hover_lsp.xpp"
+        c.notify("textDocument/didOpen", {"textDocument": {"uri": ch_uri, "languageId": "xpp", "version": 1, "text": ch_src}})
+        ch_diag = c.wait_notification("textDocument/publishDiagnostics").get("diagnostics", [])
+        assert all(d.get("code") == "E4004" for d in ch_diag if d.get("severity") == 1), ch_diag
+        for needle, expect in (("IfPick<u8>", "u8"), ("SwitchPick<u32>", "u32"), ("SwitchPick<u8>", "f32"), ("LoopPick<u8>", "u8"), ("ForPick<u8>", "u8")):
+            hp, _ = c.request("textDocument/hover", {"textDocument": {"uri": ch_uri}, "position": byte_pos(ch_src, needle, 0, 0)})
+            assert hp and ("**Resolves to:** `" + expect + "`") in hp["contents"]["value"], (needle, hp)
+        unknown_hp, _ = c.request("textDocument/hover", {"textDocument": {"uri": ch_uri}, "position": byte_pos(ch_src, "CannotPick<u8>", 0, 0)})
+        assert unknown_hp and "Comptime result is unknown" in unknown_hp["contents"]["value"], unknown_hp
+        c.notify("textDocument/didClose", {"textDocument": {"uri": ch_uri}})
+        c.wait_notification("textDocument/publishDiagnostics")
+
+        # Type receivers resolve to members through comptime aliases and block traits.
+        ty_src = (
+            "struct MyType {\n"
+            "    public { i32 alpha; };\n"
+            "    required { i32 beta(); };\n"
+            "    defined { i32 gamma() { return 3; }; };\n"
+            "    provided { i32 delta() { return 4; }; };\n"
+            "};\n"
+            "comptime type PtrT() { return MyType; };\n"
+            "i32 use(PtrT p) { return p.alpha; };\n"
+        )
+        ty_uri = "file:///tmp/xpp_type_members_lsp.xpp"
+        c.notify("textDocument/didOpen", {"textDocument": {"uri": ty_uri, "languageId": "xpp", "version": 1, "text": ty_src}})
+        c.wait_notification("textDocument/publishDiagnostics")
+        for recv in ("MyType", "PtrT"):
+            probe_src = ty_src.replace("return p.alpha;", "return " + recv + ".;")
+            c.notify("textDocument/didChange", {"textDocument": {"uri": ty_uri, "version": 2}, "contentChanges": [{"text": probe_src}]})
+            c.wait_notification("textDocument/publishDiagnostics")
+            cp, _ = c.request("textDocument/completion", {"textDocument": {"uri": ty_uri}, "position": byte_pos(probe_src, recv + ".", 0, len(recv) + 1)})
+            labels = {it["label"] for it in cp["items"]}
+            for m in ("alpha", "beta", "gamma", "delta"):
+                assert m in labels, (recv, labels)
+            c.notify("textDocument/didChange", {"textDocument": {"uri": ty_uri, "version": 3}, "contentChanges": [{"text": ty_src}]})
+            c.wait_notification("textDocument/publishDiagnostics")
+        p_hov, _ = c.request("textDocument/hover", {"textDocument": {"uri": ty_uri}, "position": byte_pos(ty_src, "p.alpha", 0, 2)})
+        assert p_hov and "alpha" in p_hov["contents"]["value"], p_hov
+        alias_src = ty_src.replace("return p.alpha;", "return PtrT.alpha;")
+        c.notify("textDocument/didChange", {"textDocument": {"uri": ty_uri, "version": 4}, "contentChanges": [{"text": alias_src}]})
+        c.wait_notification("textDocument/publishDiagnostics")
+        a_hov, _ = c.request("textDocument/hover", {"textDocument": {"uri": ty_uri}, "position": byte_pos(alias_src, "PtrT.alpha", 0, 5)})
+        assert a_hov and "alpha" in a_hov["contents"]["value"], a_hov
+        c.notify("textDocument/didClose", {"textDocument": {"uri": ty_uri}})
         c.wait_notification("textDocument/publishDiagnostics")
 
         shutdown, _ = c.request("shutdown", {})
@@ -2304,6 +3612,12 @@ def main():
         except Exception:
             pass
         raise
+    test_library_include_resolution()
+    test_library_missing_pin_e3008()
+    test_formatting_parity_and_edges()
+    test_extension_doc_fallback()
+    test_amendments_lsp_features()
+    test_compiler_diagnostics()
     print("PASS lsp features")
     return 0
 

@@ -1,0 +1,588 @@
+// Catpp v0 flow IR lowering: declaration collection helper class.
+// Part of module irlower (spec/ir.md version 3).
+
+pub module irlower {
+    @static_root: true;
+
+pub class CollectLower {
+        public:
+    Lower* l;
+
+    void record_axiom_target_si(u32 si) {
+        using this;
+        usize i = 0;
+        while i < this.l->axiom_targets_len {
+            if this.l->axiom_targets[i] == si { return; };
+            i = i + 1;
+        };
+        if !libAether::v0::vec::append<u32>(*this.l->a, &this.l->axiom_targets, this.l->axiom_targets_len, this.l->axiom_targets_cap, si, 8) { return; };
+    };
+
+    void collect_extend(ast::AstUnit* u, ast::AstNode* n, u32 id) {
+        using this;
+        u32 target_si = 0;
+        if !this.l->types_places.find_struct_by_name(n->text, target_si) {
+            this.l->err_unsup(n->span, libAether::v0::str::from_cstr("extend target type"));
+            return;
+        };
+        u32 ch = n->first_child;
+        while ch != 0 {
+            ast::AstNode* cn = u->get(ch);
+            if cn == null { break; }
+            u32 nx = cn->next_sibling;
+            if cn->kind == ast::NodeKind::Ident || cn->kind == ast::NodeKind::Path {
+                if is_apex_axiom_ext_name(cn->text) {
+                    this.record_axiom_target_si(target_si);
+                    ch = nx;
+                    continue;
+                };
+            };
+            if cn->kind == ast::NodeKind::Ident {
+                i32 xi = this.l->find_ext(cn->text);
+                if xi >= 0 {
+                ExtEnt xe = this.l->exts[usize(xi)];
+                u32 ec = xe.unit->get(xe.node)->first_child;
+                while ec != 0 {
+                    ast::AstNode* en = xe.unit->get(ec);
+                    if en == null { break; }
+                    u32 enx = en->next_sibling;
+                    if en->kind == ast::NodeKind::Function {
+                        let pl = u32(en->payload);
+                        if pl == 2 || pl == 3 || pl == 7 || pl == 8 {
+                            this.collect_one(xe.unit, xe.node, ec, target_si + 1);
+                            if this.l->failed { return; }
+                        };
+                    };
+                    ec = enx;
+                };
+                };
+            };
+            ch = nx;
+        };
+    };
+
+    libAether::TL::String::View module_prefix_of(ast::AstUnit* u) {
+        using this;
+        if this.l->collect_prefix.length > 0 { return this.l->collect_prefix; };
+        ast::AstNode* r = u->get(u32(1));
+        if r != null && r->kind == ast::NodeKind::Module && r->text.length > 0 && r->span.file != 0 {
+            return join2(*this.l->a, r->text, empty_sv(), libAether::v0::str::from_cstr("::"));
+        };
+        return empty_sv();
+    };
+
+    void collect_one(ast::AstUnit* u, u32 parent, u32 id, u32 owner_struct_plus) {
+        using this;
+        ast::AstNode* n = u->get(id);
+        if n == null { return; };
+        if n->kind == ast::NodeKind::Module || n->kind == ast::NodeKind::Namespace {
+            libAether::TL::String::View oldp = this.l->collect_prefix;
+            libAether::TL::String::View basep = oldp;
+            if n->kind == ast::NodeKind::Module && (n->payload & 2u64) != 0 { basep = empty_sv(); }
+            else if basep.length == 0 { basep = this.module_prefix_of(u); };
+            this.l->collect_prefix = join2(*this.l->a, join2(*this.l->a, basep, n->text, empty_sv()), empty_sv(), libAether::v0::str::from_cstr("::"));
+            this.collect_children(u, id, owner_struct_plus);
+            this.l->collect_prefix = oldp;
+            return;
+        };
+        if n->kind == ast::NodeKind::Attribute || n->kind == ast::NodeKind::Using || n->kind == ast::NodeKind::TraitApply || n->kind == ast::NodeKind::Export || (n->kind == ast::NodeKind::Block && owner_struct_plus == 0) {
+            return;
+        };
+        if n->kind == ast::NodeKind::Contract {
+            if n->payload == 1u64 { return; };
+            this.l->err_unsup(n->span, libAether::v0::str::from_cstr("type invariant"));
+            return;
+        };
+        if n->kind == ast::NodeKind::Struct {
+            StructEnt se;
+            se.is_safe = false;
+            se.unit = u;
+            se.node = id;
+            se.name = n->text;
+            se.qname = n->text;
+            let se_mp = this.module_prefix_of(u);
+            if owner_struct_plus > 0 && owner_struct_plus <= u32(this.l->structs_len) {
+                se.qname = join2(*this.l->a, this.l->structs[usize(owner_struct_plus - 1)].qname, n->text, libAether::v0::str::from_cstr("::"));
+            } else if se_mp.length > 0 { se.qname = join2(*this.l->a, se_mp, n->text, empty_sv()); };
+            se.ir_ty = ir::none();
+            se.is_safe = n->flags.is_safe;
+            se.scope_prefix = se_mp;
+            se.alt_scope_prefix = empty_sv();
+            se.is_enum = false;
+            se.is_enum_struct = false;
+            se.is_generic = false;
+            se.is_packed = n->flags.is_packed;
+            se.built = false;
+            se.generic_text = empty_sv();
+            se.next_tag = 0;
+            if n->text2.length > 0 {
+                se.is_generic = true;
+                se.generic_text = n->text2;
+                this.l->push_struct(se);
+                return;
+            };
+            u32 si = this.l->structs_len;
+            this.l->push_struct(se);
+            // Predeclare the IR struct type so recursive members can refer to it.
+            StructEnt tmp = this.l->structs[usize(si)];
+            let sty = ir::type_struct((*this.l->m).str_intern(*this.l->a, n->text), ir::list_zero(), true, ir::none());
+            sty.is_packed = n->flags.is_packed;
+            tmp.ir_ty = (*this.l->m).add_type(*this.l->a, sty);
+            this.l->structs[usize(si)] = tmp;
+            this.collect_children(u, id, si + 1);
+            return;
+        };
+        if n->kind == ast::NodeKind::Field {
+            if owner_struct_plus == 0 {
+                this.l->err_unsup(n->span, libAether::v0::str::from_cstr("top-level field"));
+                return;
+            };
+            FieldEnt fe;
+            fe.unit = u;
+            fe.owner = owner_struct_plus - 1;
+            fe.variant = 0;
+            fe.name = n->text;
+            fe.type_text = n->text2;
+            fe.span = n->span;
+            fe.ir_ty = ir::none();
+            fe.subst_ty = ir::none();
+            this.l->push_field(fe);
+            return;
+        };
+        if n->kind == ast::NodeKind::Function {
+            FuncEnt fe;
+            fe.from_generic = false;
+            let fe_mp = this.module_prefix_of(u);
+            fe.scope_prefix = fe_mp;
+            fe.alt_scope_prefix = empty_sv();
+            fe.unit = u;
+            fe.node = id;
+            fe.name = n->text;
+            fe.owner = owner_struct_plus;
+            fe.ir_fn = ir::none();
+            fe.result_ty = ir::none();
+            fe.is_method = owner_struct_plus != 0;
+            fe.is_dtor = false;
+            fe.is_ctor = false;
+            fe.is_extern = false;
+            fe.has_body = false;
+            fe.body_node = 0;
+            fe.is_template = false;
+            fe.body_lowered = false;
+            fe.sp_names = null;
+            fe.sp_types = null;
+            fe.sp_count = 0;
+            fe.variant_idx = 0;
+            let payload = u32(n->payload);
+            if n->flags.is_comptime && !n->flags.is_lax && owner_struct_plus == 0 {
+                libAether::TL::String::View fn_nm = last_segment(trim_sv(n->text));
+                let taken = false;
+                usize aui = 0;
+                while aui < this.l->all_units_len && !taken {
+                    ast::AstUnit* au = &this.l->all_units[aui];
+                    usize ani = 1;
+                    while ani < au->len && !taken {
+                        ast::AstNode* an = &au->nodes[ani];
+                        if an.kind == ast::NodeKind::Unary && view_eq_cstr(trim_sv(an.text), "&") && an.first_child != 0 {
+                            ast::AstNode* ac = au->get(an.first_child);
+                            if ac != null && (ac->kind == ast::NodeKind::Ident || ac->kind == ast::NodeKind::Path) && view_eq(last_segment(trim_sv(ac->text)), fn_nm) { taken = true; }
+                        };
+                        ani = ani + 1;
+                    };
+                    aui = aui + 1;
+                };
+                if !taken { return; }
+            };
+            if payload == 5 {
+                fe.is_dtor = true;
+                fe.name = join2(*this.l->a, libAether::v0::str::from_cstr("~"), n->text, empty_sv());
+            } else if payload == 4 || payload == 7 || payload == 8 {
+                fe.is_ctor = true;
+                libAether::TL::String::View cn0 = n->text;
+                if view_eq_cstr(cn0, "Self") && owner_struct_plus > 0 && owner_struct_plus <= u32(this.l->structs_len) { cn0 = this.l->structs[usize(owner_struct_plus - 1)].name; };
+                fe.name = join2(*this.l->a, libAether::v0::str::from_cstr("ctor"), cn0, empty_sv());
+            } else if payload == 1 || payload == 6 {
+                // Extension requirement declaration: no body.
+                return;
+            } else if payload > 3 && payload != 5 {
+                this.l->err_unsup(n->span, libAether::v0::str::from_cstr("function section (required/provided/defined)"));
+                return;
+            };
+            if n->flags.is_extern_c {
+                fe.qname = fe.name;
+            } else if fe.is_method && owner_struct_plus <= u32(this.l->structs_len) {
+                StructEnt se = this.l->structs[usize(owner_struct_plus - 1)];
+                fe.qname = join2(*this.l->a, se.name, fe.name, libAether::v0::str::from_cstr("::"));
+            } else if fe_mp.length > 0 && !view_eq_cstr(fe.name, "main") {
+                fe.qname = join2(*this.l->a, fe_mp, fe.name, empty_sv());
+            } else {
+                fe.qname = fe.name;
+            };
+            // Collect signature type aliases attached to this function.
+            u32 ac = n->first_child;
+            while ac != 0 {
+                ast::AstNode* an = u->get(ac);
+                if an == null { break; }
+                if an->kind == ast::NodeKind::TypeAlias {
+                    TypeEnt te;
+                    te.name = an->text;
+                    te.ty = ir::none();
+                    te.unit = u;
+                    te.text = an->text2;
+                    te.span = an->span;
+                    this.l->push_type_name(te);
+                };
+                ac = an->next_sibling;
+            };
+            // Detect generic parameter nodes; templates are instantiated on call.
+            u32 tc = n->first_child;
+            while tc != 0 {
+                ast::AstNode* tn = u->get(tc);
+                if tn == null { break; }
+                if tn->kind == ast::NodeKind::TypeParam { fe.is_template = true; }
+                tc = tn->next_sibling;
+            };
+            this.l->push_func(fe);
+            return;
+        };
+        if n->kind == ast::NodeKind::EnumDecl || n->kind == ast::NodeKind::EnumStruct {
+            let is_struct = n->kind == ast::NodeKind::EnumStruct;
+            if n->text2.length > 0 {
+                StructEnt gse;
+                gse.unit = u;
+                gse.node = id;
+                gse.name = n->text;
+                gse.qname = n->text;
+                let gse_mp = this.module_prefix_of(u);
+                if owner_struct_plus > 0 && owner_struct_plus <= u32(this.l->structs_len) {
+                    gse.qname = join2(*this.l->a, this.l->structs[usize(owner_struct_plus - 1)].qname, n->text, libAether::v0::str::from_cstr("::"));
+                } else if gse_mp.length > 0 { gse.qname = join2(*this.l->a, gse_mp, n->text, empty_sv()); };
+                gse.ir_ty = ir::none();
+                gse.is_enum = true;
+                gse.is_enum_struct = is_struct;
+                gse.scope_prefix = gse_mp;
+                gse.alt_scope_prefix = empty_sv();
+                gse.is_generic = true;
+                gse.built = false;
+                gse.generic_text = n->text2;
+                gse.next_tag = 0;
+                this.l->push_struct(gse);
+                return;
+            };
+            StructEnt se;
+            se.is_safe = false;
+            se.unit = u;
+            se.node = id;
+            se.name = n->text;
+            se.qname = n->text;
+            let se_mp = this.module_prefix_of(u);
+            if owner_struct_plus > 0 && owner_struct_plus <= u32(this.l->structs_len) {
+                se.qname = join2(*this.l->a, this.l->structs[usize(owner_struct_plus - 1)].qname, n->text, libAether::v0::str::from_cstr("::"));
+            } else if se_mp.length > 0 { se.qname = join2(*this.l->a, se_mp, n->text, empty_sv()); };
+            se.ir_ty = ir::none();
+            se.is_enum = true;
+            se.is_enum_struct = is_struct;
+            se.scope_prefix = se_mp;
+            se.alt_scope_prefix = empty_sv();
+            se.is_generic = false;
+            se.built = false;
+            se.generic_text = empty_sv();
+            se.next_tag = 0;
+            u32 si = this.l->structs_len;
+            this.l->push_struct(se);
+            StructEnt tmp = this.l->structs[usize(si)];
+            tmp.ir_ty = (*this.l->m).add_type(*this.l->a, ir::type_enum((*this.l->m).str_intern(*this.l->a, n->text), ir::list_zero(), true));
+            this.l->structs[usize(si)] = tmp;
+            u32 ch = n->first_child;
+            while ch != 0 {
+                ast::AstNode* cn = u->get(ch);
+                if cn == null { break; }
+                u32 nx = cn->next_sibling;
+                if cn->kind == ast::NodeKind::Variant {
+                    VariantEnt ve;
+                    ve.unit = u;
+                    ve.node = ch;
+                    ve.owner = si;
+                    ve.name = cn->text;
+                    let pay = u64(cn->payload);
+                    if pay > 0u64 { ve.tag = i64(pay - 1u64); }
+                    else { ve.tag = this.l->structs[usize(si)].next_tag; };
+                    this.l->structs[usize(si)].next_tag = ve.tag + 1;
+                    ve.payload_ty = ir::none();
+                    u32 vi = this.l->variants_len;
+                    this.l->push_variant(ve);
+                    // Variant fields.
+                    u32 vf = cn->first_child;
+                    while vf != 0 {
+                        ast::AstNode* fn = u->get(vf);
+                        if fn == null { break; }
+                        u32 fnx = fn->next_sibling;
+                        if fn->kind == ast::NodeKind::Field {
+                            FieldEnt fe;
+                            fe.unit = u;
+                            fe.owner = si;
+                            fe.variant = vi + 1;
+                            fe.name = fn->text;
+                            fe.type_text = fn->text2;
+                            fe.span = fn->span;
+                            fe.ir_ty = ir::none();
+                            fe.subst_ty = ir::none();
+                            this.l->push_field(fe);
+                        } else if fn->kind == ast::NodeKind::Function {
+                            this.collect_one(u, vf, vf, si + 1);
+                            if this.l->failed { return; };
+                            if this.l->funcs_len > 0 { this.l->funcs[usize(this.l->funcs_len - 1)].variant_idx = vi + 1; };
+                        };
+                        vf = fnx;
+                    };
+                } else if cn->kind == ast::NodeKind::Field {
+                    FieldEnt fe;
+                    fe.unit = u;
+                    fe.owner = si;
+                    fe.variant = 0;
+                    fe.name = cn->text;
+                    fe.type_text = cn->text2;
+                    fe.span = cn->span;
+                    fe.ir_ty = ir::none();
+                    fe.subst_ty = ir::none();
+                    this.l->push_field(fe);
+                } else if cn->kind == ast::NodeKind::Function {
+                    this.collect_one(u, id, ch, si + 1);
+                };
+                ch = nx;
+            };
+            return;
+        };
+        if n->kind == ast::NodeKind::Variant {
+            this.l->err_unsup(n->span, libAether::v0::str::from_cstr("enum variant outside an enum"));
+            return;
+        };
+        if n->kind == ast::NodeKind::Global {
+            GlobalEnt ge;
+            ge.unit = u;
+            ge.node = id;
+            ge.name = n->text;
+            ge.type_text = n->text2;
+            ge.span = n->span;
+            ge.ir_global = ir::none();
+            ge.ir_ty = ir::none();
+            this.l->push_global(ge);
+            return;
+        };
+        if n->kind == ast::NodeKind::ExternBlock {
+            this.collect_children(u, id, owner_struct_plus);
+            return;
+        };
+        if n->kind == ast::NodeKind::ExternFn {
+            FuncEnt fe;
+            fe.from_generic = false;
+            fe.scope_prefix = this.module_prefix_of(u);
+            fe.alt_scope_prefix = empty_sv();
+            fe.unit = u;
+            fe.node = id;
+            fe.name = n->text;
+            fe.qname = n->text;
+            fe.variant_idx = 0;
+            fe.owner = 0;
+            fe.ir_fn = ir::none();
+            fe.result_ty = ir::none();
+            fe.is_method = false;
+            fe.is_dtor = false;
+            fe.is_ctor = false;
+            fe.is_extern = true;
+            fe.has_body = false;
+            fe.body_node = 0;
+            u32 ech = n->first_child;
+            while ech != 0 {
+                ast::AstNode* ecn = u->get(ech);
+                if ecn == null { break; }
+                if ecn->kind == ast::NodeKind::Block { fe.has_body = true; fe.body_node = ech; break; }
+                ech = ecn->next_sibling;
+            };
+            fe.is_template = false;
+            fe.body_lowered = false;
+            fe.sp_names = null;
+            fe.sp_types = null;
+            fe.sp_count = 0;
+            this.l->push_func(fe);
+            return;
+        };
+        if n->kind == ast::NodeKind::Extend {
+            return;
+        };
+        if n->kind == ast::NodeKind::Extension {
+            ExtEnt ee;
+            ee.unit = u;
+            ee.node = id;
+            ee.name = n->text;
+            this.l->push_ext(ee);
+            return;
+        };
+        if n->kind == ast::NodeKind::TypeAlias {
+            TypeEnt te;
+            te.name = n->text;
+            te.ty = ir::none();
+            te.unit = u;
+            te.text = n->text2;
+            te.span = n->span;
+            this.l->push_type_name(te);
+            return;
+        };
+        if n->kind == ast::NodeKind::Error { return; };
+        // Other top-level nodes are not part of step 2.
+        this.l->err_unsup(n->span, libAether::v0::str::from_cstr("top-level declaration"));
+    };
+
+    void collect_children(ast::AstUnit* u, u32 parent, u32 owner_struct_plus) {
+        using this;
+        ast::AstNode* pn = u->get(parent);
+        if pn == null { return; };
+        u32 c = pn->first_child;
+        while c != 0 {
+            ast::AstNode* cn = u->get(c);
+            if cn == null { break; };
+            u32 nx = cn->next_sibling;
+            this.collect_one(u, parent, c, owner_struct_plus);
+            c = nx;
+        };
+    };
+
+    void collect_deferred_extends(ast::AstUnit* u, u32 parent) {
+        using this;
+        ast::AstNode* pn = u->get(parent);
+        if pn == null { return; }
+        u32 c = pn->first_child;
+        while c != 0 {
+            ast::AstNode* cn = u->get(c);
+            if cn == null { break; }
+            u32 nx = cn->next_sibling;
+            if cn->kind == ast::NodeKind::Extend {
+                this.collect_extend(u, cn, c);
+                if this.l->failed { return; }
+            } else if cn->kind == ast::NodeKind::Module || cn->kind == ast::NodeKind::Namespace {
+                this.collect_deferred_extends(u, c);
+                if this.l->failed { return; }
+            };
+            c = nx;
+        };
+    };
+
+    u32 build_field_list(u32 owner, u32 variant_plus, u32& out_off) {
+        using this;
+        libAether::TL::String::View pscope = this.l->cur_scope_prefix;
+        libAether::TL::String::View palt = this.l->alt_scope_prefix;
+        if owner < u32(this.l->structs_len) {
+            this.l->cur_scope_prefix = this.l->structs[usize(owner)].scope_prefix;
+            this.l->alt_scope_prefix = this.l->structs[usize(owner)].alt_scope_prefix;
+        };
+        let count = 0u32;
+        u32 fi = 0;
+        while fi < this.l->fields_len {
+            FieldEnt fe = this.l->fields[usize(fi)];
+            if fe.owner == owner && fe.variant == variant_plus {
+                u32 ft = fe.subst_ty;
+                if ir::is_none(ft) { ft = this.l->types_places.resolve_type_text(fe.unit, fe.type_text, fe.span); }
+                if this.l->failed { out_off = this.l->m->fields_len; this.l->cur_scope_prefix = pscope; this.l->alt_scope_prefix = palt; return count; };
+                this.l->fields[usize(fi)].ir_ty = ft;
+                count = count + 1;
+            };
+            fi = fi + 1;
+        };
+        u32 off = this.l->m->fields_len;
+        fi = 0;
+        while fi < this.l->fields_len {
+            FieldEnt fe = this.l->fields[usize(fi)];
+            if fe.owner == owner && fe.variant == variant_plus {
+                u32 nm = (*this.l->m).str_intern(*this.l->a, fe.name);
+                ir::IrField rec = ir::field_make(nm, fe.ir_ty);
+                (*this.l->m).add_field(*this.l->a, rec);
+            };
+            fi = fi + 1;
+        };
+        out_off = off;
+        this.l->cur_scope_prefix = pscope;
+        this.l->alt_scope_prefix = palt;
+        return count;
+    };
+
+    void build_struct_fields() {
+        using this;
+        if this.l->building_fields { return; };
+        this.l->building_fields = true;
+        u32 si = 0;
+        while si < this.l->structs_len {
+            StructEnt se = this.l->structs[usize(si)];
+            if se.is_generic { si = si + 1; continue; };
+            if se.built { si = si + 1; continue; };
+            this.l->structs[usize(si)].built = true;
+            if !se.is_enum {
+                u32 off = 0;
+                u32 count = this.build_field_list(si, 0, off);
+                if this.l->failed { return; };
+                ir::IrType st = this.l->m->types[usize(se.ir_ty)];
+                st.fields = ir::list_make(off, count);
+                st.is_packed = se.is_packed;
+                this.l->m->types[usize(se.ir_ty)] = st;
+            } else {
+                u32 shared_off = 0;
+                u32 shared_count = this.build_field_list(si, 0, shared_off);
+                if this.l->failed { return; };
+                let var_off = this.l->m->variants_len;
+                let var_count = 0u32;
+                u32 vi = 0;
+                while vi < this.l->variants_len {
+                    if this.l->variants[usize(vi)].owner == si {
+                        VariantEnt ve = this.l->variants[usize(vi)];
+                        // Build the variant fields (shared fields come first in layout).
+                        u32 voff = 0;
+                        u32 vcount = this.build_field_list(si, vi + 1, voff);
+                        if this.l->failed { return; };
+                        u32 payload = ir::none();
+                        let total = shared_count + vcount;
+                        if se.is_enum_struct && total > 0 {
+                            u32 foff = this.l->m->fields_len;
+                            // Copy shared then variant fields into one contiguous payload list.
+                            u32 shi = 0;
+                            while shi < shared_count {
+                                u32 at = shared_off + shi;
+                                if at < this.l->m->fields_len {
+                                    ir::IrField fcopy = this.l->m->fields[usize(at)];
+                                    (*this.l->m).add_field(*this.l->a, fcopy);
+                                };
+                                shi = shi + 1;
+                            };
+                            u32 vfi = 0;
+                            while vfi < vcount {
+                                u32 at = voff + vfi;
+                                if at < this.l->m->fields_len {
+                                    ir::IrField fcopy = this.l->m->fields[usize(at)];
+                                    (*this.l->m).add_field(*this.l->a, fcopy);
+                                };
+                                vfi = vfi + 1;
+                            };
+                            payload = (*this.l->m).add_type(*this.l->a, ir::type_struct((*this.l->m).str_intern(*this.l->a, make_name_u(*this.l->a, "variant:", vi)), ir::list_make(foff, total), true, ir::none()));
+                        };
+                        this.l->variants[usize(vi)].payload_ty = payload;
+                        u32 vnm = (*this.l->m).str_intern(*this.l->a, ve.name);
+                        ir::IrVariant rec = ir::variant_make(vnm, ve.tag, payload);
+                        // Record the variant field slice for the printer; payload fields
+                        // live in the payload struct type when present.
+                        rec.fields = ir::list_make(voff, vcount);
+                        (*this.l->m).add_variant(*this.l->a, rec);
+                        var_count = var_count + 1;
+                    };
+                    vi = vi + 1;
+                };
+                ir::IrType et = this.l->m->types[usize(se.ir_ty)];
+                et.variants = ir::list_make(var_off, var_count);
+                this.l->m->types[usize(se.ir_ty)] = et;
+            };
+            si = si + 1;
+        };
+        this.l->building_fields = false;
+    };
+
+};
+
+};
+

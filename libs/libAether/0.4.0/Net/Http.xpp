@@ -1,0 +1,622 @@
+// libAether::Net HTTP/1.1 client helpers: URL parser, header parser and a
+// blocking GET/POST client on top of Connection. Included by Net.xpp.
+pub module libAether {
+    @static_root: true;
+
+    pub module Net {
+        // Case-insensitive header lookup over a raw "Name: value\r\n" block.
+        pub struct Headers {
+            private:
+            libAether::TL::String raw_;
+
+            bool parse_slice(c8* data, usize len) {
+                using this;
+                this.destroy();
+                if data == null && len > 0 { return false; };
+                if len == 0 { return true; };
+                usize start = 0;
+                while start < len {
+                    usize end = start;
+                    while end + 1 < len && !(data[end] == '\r' && data[end + 1] == '\n') { end = end + 1; };
+                    if end + 1 >= len { this.destroy(); return false; };
+                    if end == start { break; };
+                    usize colon = start;
+                    while colon < end && data[colon] != ':' { colon = colon + 1; };
+                    if colon == start || colon >= end { this.destroy(); return false; };
+                    if !this.raw_.append_range_bytes(data + start, end - start) { this.destroy(); return false; };
+                    if !this.raw_.append_cstr("\r\n") { this.destroy(); return false; };
+                    start = end + 2;
+                };
+                return true;
+            };
+
+            bool line_range(usize index, usize& ls, usize& le) {
+                using this;
+                usize pos = 0;
+                usize k = 0;
+                usize len = this.raw_.length();
+                while pos + 1 < len {
+                    usize end = pos;
+                    while end + 1 < len && !(this.raw_.byte_at(end) == 13 && this.raw_.byte_at(end + 1) == 10) { end = end + 1; };
+                    if end + 1 >= len { return false; };
+                    if k == index { ls = pos; le = end; return true; };
+                    k = k + 1;
+                    pos = end + 2;
+                };
+                return false;
+            };
+
+            bool ci_equals(libAether::TL::String::View v, c8* text) {
+                if text == null { return false; };
+                usize n = 0;
+                while text[n] != 0 { n = n + 1; };
+                if n != v.length { return false; };
+                usize i = 0;
+                while i < n {
+                    u8 a = u8(v.data[i])!;
+                    u8 b = u8(text[i])!;
+                    if a >= u8('A')! && a <= u8('Z')! { a = u8(a + 32u8)!; };
+                    if b >= u8('A')! && b <= u8('Z')! { b = u8(b + 32u8)!; };
+                    if a != b { return false; };
+                    i = i + 1;
+                };
+                return true;
+            };
+
+            public:
+            // Parses "Name: value\r\n" lines. A blank line ends the block.
+            // Rejects lines without a colon and a non-empty name.
+            bool parse(c8* raw) {
+                using this;
+                if raw == null { this.destroy(); return false; };
+                usize n = 0;
+                while raw[n] != 0 { n = n + 1; };
+                return this.parse_slice(raw, n);
+            };
+
+            bool parse_range(libAether::TL::String& src, usize start, usize stop) {
+                using this;
+                if stop > src.length() { stop = src.length(); };
+                if start > stop { start = stop; };
+                if start == stop { this.destroy(); return true; };
+                return this.parse_slice(src.cstr() + start, stop - start);
+            };
+
+            void destroy() {
+                using this;
+                this.raw_.destroy();
+            };
+
+            usize count() {
+                using this;
+                usize n = 0;
+                usize pos = 0;
+                usize len = this.raw_.length();
+                while pos + 1 < len {
+                    usize end = pos;
+                    while end + 1 < len && !(this.raw_.byte_at(end) == 13 && this.raw_.byte_at(end + 1) == 10) { end = end + 1; };
+                    if end + 1 >= len { break; };
+                    n = n + 1;
+                    pos = end + 2;
+                };
+                return n;
+            };
+
+            libAether::TL::String::View name_at(usize index) {
+                using this;
+                usize ls = 0;
+                usize le = 0;
+                if !this.line_range(index, ls, le) { return libAether::TL::String::View { .data = "", .length = 0 }; };
+                usize end = ls;
+                while end < le && this.raw_.byte_at(end) != u8(':')! { end = end + 1; };
+                while end > ls && (this.raw_.byte_at(end - 1) == u8(' ')! || this.raw_.byte_at(end - 1) == u8('\t')!) { end = end - 1; };
+                return libAether::TL::String::View { .data = this.raw_.cstr() + ls, .length = end - ls };
+            };
+
+            libAether::TL::String::View value_at(usize index) {
+                using this;
+                usize ls = 0;
+                usize le = 0;
+                if !this.line_range(index, ls, le) { return libAether::TL::String::View { .data = "", .length = 0 }; };
+                usize vs = ls;
+                while vs < le && this.raw_.byte_at(vs) != u8(':')! { vs = vs + 1; };
+                if vs < le { vs = vs + 1; };
+                while vs < le && (this.raw_.byte_at(vs) == u8(' ')! || this.raw_.byte_at(vs) == u8('\t')!) { vs = vs + 1; };
+                while le > vs && (this.raw_.byte_at(le - 1) == u8(' ')! || this.raw_.byte_at(le - 1) == u8('\t')!) { le = le - 1; };
+                return libAether::TL::String::View { .data = this.raw_.cstr() + vs, .length = le - vs };
+            };
+
+            // First value for a header name (case-insensitive), or empty view.
+            libAether::TL::String::View get(c8* name) {
+                using this;
+                usize n = this.count();
+                usize i = 0;
+                while i < n {
+                    if this.ci_equals(this.name_at(i), name) { return this.value_at(i); };
+                    i = i + 1;
+                };
+                return libAether::TL::String::View { .data = "", .length = 0 };
+            };
+        };
+
+        // Parsed http:// URL: host, port (default 80), path (default "/"), query.
+        pub struct Url {
+            public:
+            libAether::TL::String host;
+            u16 port;
+            libAether::TL::String path;
+            libAether::TL::String query;
+
+            public:
+            // Only http:// URLs are supported. Rejects empty hosts, bad ports and
+            // embedded spaces/control bytes.
+            bool parse(c8* url) {
+                using this;
+                this.destroy();
+                this.port = 80u16;
+                if url == null { return false; };
+                usize n = 0;
+                while url[n] != 0 { n = n + 1; };
+                usize i = 0;
+                while i < n {
+                    if u8(url[i])! <= 32u8 { this.destroy(); return false; };
+                    i = i + 1;
+                };
+                if n < 8 { this.destroy(); return false; };
+                if url[0] != 'h' || url[1] != 't' || url[2] != 't' || url[3] != 'p' || url[4] != ':' || url[5] != '/' || url[6] != '/' { this.destroy(); return false; };
+                i = 7;
+                usize host_start = i;
+                while i < n && url[i] != ':' && url[i] != '/' && url[i] != '?' { i = i + 1; };
+                if i == host_start { this.destroy(); return false; };
+                if !this.host.append_range_bytes(url + host_start, i - host_start) { this.destroy(); return false; };
+                if i < n && url[i] == ':' {
+                    i = i + 1;
+                    usize pstart = i;
+                    u32 p = 0;
+                    while i < n && url[i] >= '0' && url[i] <= '9' {
+                        p = p * 10u32 + u32(u8(url[i])! - 48u8);
+                        if p > 65535u32 { this.destroy(); return false; };
+                        i = i + 1;
+                    };
+                    if i == pstart || p == 0u32 { this.destroy(); return false; };
+                    this.port = u16(p);
+                };
+                if i < n && url[i] != '/' && url[i] != '?' { this.destroy(); return false; };
+                if i < n && url[i] == '/' {
+                    usize path_start = i;
+                    while i < n && url[i] != '?' { i = i + 1; };
+                    if !this.path.append_range_bytes(url + path_start, i - path_start) { this.destroy(); return false; };
+                } else {
+                    if !this.path.append_cstr("/") { this.destroy(); return false; };
+                };
+                if i < n && url[i] == '?' {
+                    i = i + 1;
+                    usize qstart = i;
+                    while i < n { i = i + 1; };
+                    if !this.query.append_range_bytes(url + qstart, i - qstart) { this.destroy(); return false; };
+                };
+                return true;
+            };
+
+            void destroy() {
+                using this;
+                this.host.destroy();
+                this.path.destroy();
+                this.query.destroy();
+                this.port = 80u16;
+            };
+        };
+
+        // Blocking HTTP/1.1 client. Request header extras are raw "Name: value\r\n"
+        // lines. Every wait uses the supplied timeout. The client only dials
+        // loopback hosts ("127.0.0.1" or "localhost") in get()/post().
+        pub struct HttpClient {
+            private:
+            bool append_header_lines(libAether::TL::String& out, c8* extra_headers) {
+                using this;
+                if extra_headers == null { return true; };
+                usize n = 0;
+                while extra_headers[n] != 0 { n = n + 1; };
+                if n == 0 { return true; };
+                if !out.append_range_bytes(extra_headers, n) { return false; };
+                if n >= 2 && extra_headers[n - 2] == '\r' && extra_headers[n - 1] == '\n' { return true; };
+                return out.append_cstr("\r\n");
+            };
+
+            bool append_host_header(libAether::TL::String& out, libAether::Net::Url& u) {
+                using this;
+                if !out.append_cstr("Host: ") { return false; };
+                if !out.append_string(u.host) { return false; };
+                if u.port != 80u16 {
+                    if !out.append_cstr(":") { return false; };
+                    if !out.append_uint(u64(u.port)) { return false; };
+                };
+                return out.append_cstr("\r\n");
+            };
+
+            libAether::TL::Result<libAether::TL::String, Error> build_request(c8* method, c8* url, c8* content_type, libAether::TL::String* body, c8* extra_headers) {
+                using this;
+                Url u;
+                if !u.parse(url) {
+                    return libAether::TL::Result<libAether::TL::String, Error>::Error { .err = Error::BadUrl };
+                };
+                libAether::TL::String req;
+                let ok = true;
+                if ok { ok = req.append_cstr(method); };
+                if ok { ok = req.append_cstr(" "); };
+                if ok { ok = req.append_string(u.path); };
+                if ok && u.query.length() > 0 {
+                    if ok { ok = req.append_cstr("?"); };
+                    if ok { ok = req.append_string(u.query); };
+                };
+                if ok { ok = req.append_cstr(" HTTP/1.1\r\n"); };
+                if ok { ok = this.append_host_header(req, u); };
+                if ok { ok = this.append_header_lines(req, extra_headers); };
+                if body != null {
+                    if ok { ok = req.append_cstr("Content-Type: "); };
+                    if ok {
+                        if content_type != null && content_type[0] != 0 { ok = req.append_cstr(content_type); }
+                        else { ok = req.append_cstr("application/octet-stream"); };
+                    };
+                    if ok { ok = req.append_cstr("\r\nContent-Length: "); };
+                    if ok { ok = req.append_uint(u64(body->length())); };
+                    if ok { ok = req.append_cstr("\r\n"); };
+                };
+                if ok { ok = req.append_cstr("Connection: close\r\n\r\n"); };
+                if ok && body != null { ok = req.append_string(*body); };
+                u.destroy();
+                if !ok {
+                    req.destroy();
+                    return libAether::TL::Result<libAether::TL::String, Error>::Error { .err = Error::OutOfMemory };
+                };
+                return libAether::TL::Result<libAether::TL::String, Error>::Value { .val = req };
+            };
+
+            libAether::TL::Result<libAether::TL::String, Error> read_raw(Connection& conn, u32 timeout_ms) {
+                using this;
+                libAether::TL::String raw;
+                usize header_end = 0;
+                usize body_start = 0;
+                let have_headers = false;
+                let has_len = false;
+                usize target = 0;
+                let max_header = 65536usize;
+                let max_body = 4194304usize;
+                while !have_headers {
+                    if raw.length() >= max_header {
+                        raw.destroy();
+                        return libAether::TL::Result<libAether::TL::String, Error>::Error { .err = Error::BadResponse };
+                    };
+                    usize cap = 4096usize;
+                    if max_header - raw.length() < cap { cap = max_header - raw.length(); };
+                    libAether::TL::Result<libAether::TL::String, Error> rr = conn.read_up_to(cap, timeout_ms);
+                    switch (rr) {
+                        libAether::TL::Result<libAether::TL::String, Error>::Value: {
+                            if !raw.append_string(rr.val) {
+                                rr.val.destroy();
+                                raw.destroy();
+                                return libAether::TL::Result<libAether::TL::String, Error>::Error { .err = Error::OutOfMemory };
+                            };
+                            rr.val.destroy();
+                        };
+                        libAether::TL::Result<libAether::TL::String, Error>::Error: {
+                            Error e = rr.err;
+                            raw.destroy();
+                            if e == Error::Closed { return libAether::TL::Result<libAether::TL::String, Error>::Error { .err = Error::BadResponse }; };
+                            return libAether::TL::Result<libAether::TL::String, Error>::Error { .err = e };
+                        };
+                    };
+                    i64 split = raw.find_cstr("\r\n\r\n");
+                    if split >= 0 {
+                        header_end = usize(split);
+                        body_start = header_end + 4;
+                        i64 line_end = raw.find_cstr("\r\n");
+                        if line_end < 0 || usize(line_end) > header_end {
+                            raw.destroy();
+                            return libAether::TL::Result<libAether::TL::String, Error>::Error { .err = Error::BadResponse };
+                        };
+                        Headers h;
+                        if !h.parse_range(raw, usize(line_end) + 2, header_end + 2) {
+                            h.destroy();
+                            raw.destroy();
+                            return libAether::TL::Result<libAether::TL::String, Error>::Error { .err = Error::BadResponse };
+                        };
+                        libAether::TL::String::View cl = h.get("Content-Length");
+                        if cl.length > 0 {
+                            u64 value = 0;
+                            let digits_ok = true;
+                            usize k = 0;
+                            while k < cl.length {
+                                u8 b = u8(cl.data[k])!;
+                                if b < u8('0')! || b > u8('9')! { digits_ok = false; break; };
+                                value = value * 10u64 + u64(b - 48u8);
+                                if value > 4194304u64 { digits_ok = false; break; };
+                                k = k + 1;
+                            };
+                            if !digits_ok {
+                                h.destroy();
+                                raw.destroy();
+                                return libAether::TL::Result<libAether::TL::String, Error>::Error { .err = Error::BadResponse };
+                            };
+                            has_len = true;
+                            target = body_start + usize(value);
+                        };
+                        h.destroy();
+                        have_headers = true;
+                    };
+                };
+                if has_len {
+                    while raw.length() < target {
+                        usize remaining = target - raw.length();
+                        usize cap = 4096usize;
+                        if remaining < cap { cap = remaining; };
+                        libAether::TL::Result<libAether::TL::String, Error> rr = conn.read_up_to(cap, timeout_ms);
+                        switch (rr) {
+                            libAether::TL::Result<libAether::TL::String, Error>::Value: {
+                                if !raw.append_string(rr.val) {
+                                    rr.val.destroy();
+                                    raw.destroy();
+                                    return libAether::TL::Result<libAether::TL::String, Error>::Error { .err = Error::OutOfMemory };
+                                };
+                                rr.val.destroy();
+                            };
+                            libAether::TL::Result<libAether::TL::String, Error>::Error: {
+                                Error e = rr.err;
+                                raw.destroy();
+                                if e == Error::Closed { return libAether::TL::Result<libAether::TL::String, Error>::Error { .err = Error::BadResponse }; };
+                                return libAether::TL::Result<libAether::TL::String, Error>::Error { .err = e };
+                            };
+                        };
+                    };
+                } else {
+                    let reading = true;
+                    while reading {
+                        libAether::TL::Result<libAether::TL::String, Error> rr = conn.read_up_to(4096usize, timeout_ms);
+                        switch (rr) {
+                            libAether::TL::Result<libAether::TL::String, Error>::Value: {
+                                if raw.length() + rr.val.length() > max_body + max_header {
+                                    rr.val.destroy();
+                                    raw.destroy();
+                                    return libAether::TL::Result<libAether::TL::String, Error>::Error { .err = Error::BadResponse };
+                                };
+                                if !raw.append_string(rr.val) {
+                                    rr.val.destroy();
+                                    raw.destroy();
+                                    return libAether::TL::Result<libAether::TL::String, Error>::Error { .err = Error::OutOfMemory };
+                                };
+                                rr.val.destroy();
+                            };
+                            libAether::TL::Result<libAether::TL::String, Error>::Error: {
+                                Error e = rr.err;
+                                if e == Error::Closed { reading = false; }
+                                else {
+                                    raw.destroy();
+                                    return libAether::TL::Result<libAether::TL::String, Error>::Error { .err = e };
+                                };
+                            };
+                        };
+                    };
+                };
+                return libAether::TL::Result<libAether::TL::String, Error>::Value { .val = raw };
+            };
+
+            bool host_is_loopback(libAether::TL::String& host) {
+                using this;
+                if host.equals_cstr("127.0.0.1") { return true; };
+                if host.equals_cstr("localhost") { return true; };
+                if host.equals_cstr("LOCALHOST") { return true; };
+                if host.equals_cstr("Localhost") { return true; };
+                return false;
+            };
+
+            public:
+            libAether::TL::Result<libAether::TL::String, Error> build_get_request(c8* url, c8* extra_headers) {
+                using this;
+                return this.build_request("GET", url, null, null, extra_headers);
+            };
+
+            libAether::TL::Result<libAether::TL::String, Error> build_post_request(c8* url, c8* content_type, libAether::TL::String& body, c8* extra_headers) {
+                using this;
+                return this.build_request("POST", url, content_type, &body, extra_headers);
+            };
+
+            // Parses "HTTP/1.x status ...\r\n" and headers from raw. Copies the
+            // body, honoring Content-Length when present.
+            libAether::TL::Result<bool, Error> parse_response(libAether::TL::String& raw, Response& out) {
+                using this;
+                out.destroy();
+                i64 line_end_i = raw.find_cstr("\r\n");
+                if line_end_i < 0 { return libAether::TL::Result<bool, Error>::Error { .err = Error::BadResponse }; };
+                usize line_end = usize(line_end_i);
+                if line_end < 12 { return libAether::TL::Result<bool, Error>::Error { .err = Error::BadResponse }; };
+                c8* s = raw.cstr();
+                if s[0] != 'H' || s[1] != 'T' || s[2] != 'T' || s[3] != 'P' || s[4] != '/' || s[5] != '1' || s[6] != '.' { return libAether::TL::Result<bool, Error>::Error { .err = Error::BadResponse }; };
+                usize sp = 0;
+                while sp < line_end && s[sp] != ' ' { sp = sp + 1; };
+                if sp + 4 > line_end { return libAether::TL::Result<bool, Error>::Error { .err = Error::BadResponse }; };
+                sp = sp + 1;
+                u16 status = 0u16;
+                usize k = 0;
+                while k < 3 {
+                    u8 b = u8(s[sp + k])!;
+                    if b < u8('0')! || b > u8('9')! { return libAether::TL::Result<bool, Error>::Error { .err = Error::BadResponse }; };
+                    status = u16(u32(status) * 10u32 + u32(b - 48u8));
+                    k = k + 1;
+                };
+                if status < 100u16 || status > 599u16 { return libAether::TL::Result<bool, Error>::Error { .err = Error::BadResponse }; };
+                i64 split_i = raw.find_cstr("\r\n\r\n");
+                if split_i < 0 { return libAether::TL::Result<bool, Error>::Error { .err = Error::BadResponse }; };
+                usize split = usize(split_i);
+                if split < line_end { return libAether::TL::Result<bool, Error>::Error { .err = Error::BadResponse }; };
+                if !out.headers.parse_range(raw, line_end + 2, split + 2) {
+                    out.destroy();
+                    return libAether::TL::Result<bool, Error>::Error { .err = Error::BadResponse };
+                };
+                libAether::TL::String::View ct = out.headers.get("Content-Type");
+                if ct.length > 0 {
+                    if !out.content_type.append(ct) { out.destroy(); return libAether::TL::Result<bool, Error>::Error { .err = Error::OutOfMemory }; };
+                };
+                usize body_start = split + 4;
+                usize body_stop = raw.length();
+                libAether::TL::String::View cl = out.headers.get("Content-Length");
+                if cl.length > 0 {
+                    u64 value = 0;
+                    usize j = 0;
+                    while j < cl.length {
+                        u8 b = u8(cl.data[j])!;
+                        if b < u8('0')! || b > u8('9')! {
+                            out.destroy();
+                            return libAether::TL::Result<bool, Error>::Error { .err = Error::BadResponse };
+                        };
+                        value = value * 10u64 + u64(b - 48u8);
+                        j = j + 1;
+                    };
+                    if value > u64(body_stop - body_start) {
+                        out.destroy();
+                        return libAether::TL::Result<bool, Error>::Error { .err = Error::BadResponse };
+                    };
+                    body_stop = body_start + usize(value);
+                };
+                if !out.body.append_range(raw, body_start, body_stop) {
+                    out.destroy();
+                    return libAether::TL::Result<bool, Error>::Error { .err = Error::OutOfMemory };
+                };
+                out.status = status;
+                return libAether::TL::Result<bool, Error>::Value { .val = true };
+            };
+
+            // Sends GET on an open connection and reads one response.
+            libAether::TL::Result<Response, Error> get_on(Connection& conn, c8* url, c8* extra_headers, u32 timeout_ms) {
+                using this;
+                libAether::TL::Result<libAether::TL::String, Error> br = this.build_get_request(url, extra_headers);
+                libAether::TL::String req;
+                switch (br) {
+                    libAether::TL::Result<libAether::TL::String, Error>::Value: { req = br.val; };
+                    libAether::TL::Result<libAether::TL::String, Error>::Error: {
+                        Response bad;
+                        return libAether::TL::Result<Response, Error>::Error { .err = br.err };
+                    };
+                };
+                libAether::TL::Result<usize, Error> wr = conn.write_all(req, timeout_ms);
+                req.destroy();
+                switch (wr) {
+                    libAether::TL::Result<usize, Error>::Value: { };
+                    libAether::TL::Result<usize, Error>::Error: {
+                        return libAether::TL::Result<Response, Error>::Error { .err = wr.err };
+                    };
+                };
+                libAether::TL::Result<libAether::TL::String, Error> rr = this.read_raw(conn, timeout_ms);
+                libAether::TL::String raw;
+                switch (rr) {
+                    libAether::TL::Result<libAether::TL::String, Error>::Value: { raw = rr.val; };
+                    libAether::TL::Result<libAether::TL::String, Error>::Error: {
+                        return libAether::TL::Result<Response, Error>::Error { .err = rr.err };
+                    };
+                };
+                Response out;
+                libAether::TL::Result<bool, Error> pr = this.parse_response(raw, out);
+                raw.destroy();
+                switch (pr) {
+                    libAether::TL::Result<bool, Error>::Value: {
+                        return libAether::TL::Result<Response, Error>::Value { .val = out };
+                    };
+                    libAether::TL::Result<bool, Error>::Error: {
+                        out.destroy();
+                        return libAether::TL::Result<Response, Error>::Error { .err = pr.err };
+                    };
+                };
+            };
+
+            // Sends POST with body on an open connection and reads one response.
+            libAether::TL::Result<Response, Error> post_on(Connection& conn, c8* url, c8* content_type, libAether::TL::String& body, c8* extra_headers, u32 timeout_ms) {
+                using this;
+                libAether::TL::Result<libAether::TL::String, Error> br = this.build_post_request(url, content_type, body, extra_headers);
+                libAether::TL::String req;
+                switch (br) {
+                    libAether::TL::Result<libAether::TL::String, Error>::Value: { req = br.val; };
+                    libAether::TL::Result<libAether::TL::String, Error>::Error: {
+                        return libAether::TL::Result<Response, Error>::Error { .err = br.err };
+                    };
+                };
+                libAether::TL::Result<usize, Error> wr = conn.write_all(req, timeout_ms);
+                req.destroy();
+                switch (wr) {
+                    libAether::TL::Result<usize, Error>::Value: { };
+                    libAether::TL::Result<usize, Error>::Error: {
+                        return libAether::TL::Result<Response, Error>::Error { .err = wr.err };
+                    };
+                };
+                libAether::TL::Result<libAether::TL::String, Error> rr = this.read_raw(conn, timeout_ms);
+                libAether::TL::String raw;
+                switch (rr) {
+                    libAether::TL::Result<libAether::TL::String, Error>::Value: { raw = rr.val; };
+                    libAether::TL::Result<libAether::TL::String, Error>::Error: {
+                        return libAether::TL::Result<Response, Error>::Error { .err = rr.err };
+                    };
+                };
+                Response out;
+                libAether::TL::Result<bool, Error> pr = this.parse_response(raw, out);
+                raw.destroy();
+                switch (pr) {
+                    libAether::TL::Result<bool, Error>::Value: {
+                        return libAether::TL::Result<Response, Error>::Value { .val = out };
+                    };
+                    libAether::TL::Result<bool, Error>::Error: {
+                        out.destroy();
+                        return libAether::TL::Result<Response, Error>::Error { .err = pr.err };
+                    };
+                };
+            };
+
+            // Connects to a loopback URL, performs GET and closes the socket.
+            libAether::TL::Result<Response, Error> get(c8* url, c8* extra_headers, u32 timeout_ms) {
+                using this;
+                Url u;
+                if !u.parse(url) { return libAether::TL::Result<Response, Error>::Error { .err = Error::BadUrl }; };
+                if !this.host_is_loopback(u.host) {
+                    u.destroy();
+                    return libAether::TL::Result<Response, Error>::Error { .err = Error::BadUrl };
+                };
+                u16 port = u.port;
+                u.destroy();
+                Connection conn;
+                libAether::TL::Result<bool, Error> cr = conn.connect_loopback(port);
+                switch (cr) {
+                    libAether::TL::Result<bool, Error>::Value: { };
+                    libAether::TL::Result<bool, Error>::Error: {
+                        conn.close();
+                        return libAether::TL::Result<Response, Error>::Error { .err = cr.err };
+                    };
+                };
+                libAether::TL::Result<Response, Error> res = this.get_on(conn, url, extra_headers, timeout_ms);
+                conn.close();
+                return res;
+            };
+
+            // Connects to a loopback URL, performs POST and closes the socket.
+            libAether::TL::Result<Response, Error> post(c8* url, c8* content_type, libAether::TL::String& body, c8* extra_headers, u32 timeout_ms) {
+                using this;
+                Url u;
+                if !u.parse(url) { return libAether::TL::Result<Response, Error>::Error { .err = Error::BadUrl }; };
+                if !this.host_is_loopback(u.host) {
+                    u.destroy();
+                    return libAether::TL::Result<Response, Error>::Error { .err = Error::BadUrl };
+                };
+                u16 port = u.port;
+                u.destroy();
+                Connection conn;
+                libAether::TL::Result<bool, Error> cr = conn.connect_loopback(port);
+                switch (cr) {
+                    libAether::TL::Result<bool, Error>::Value: { };
+                    libAether::TL::Result<bool, Error>::Error: {
+                        conn.close();
+                        return libAether::TL::Result<Response, Error>::Error { .err = cr.err };
+                    };
+                };
+                libAether::TL::Result<Response, Error> res = this.post_on(conn, url, content_type, body, extra_headers, timeout_ms);
+                conn.close();
+                return res;
+            };
+        };
+    };
+};

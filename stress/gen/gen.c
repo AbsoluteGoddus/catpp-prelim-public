@@ -418,7 +418,7 @@ int main(int argc, char **argv) {
             return 3;
         }
         fprintf(bf, "// generated blocked-write probe seed=%llu\n", (unsigned long long)seed);
-        fprintf(bf, "@static_include: [\"../../../include/libAether.xpp\"];\n");
+        fprintf(bf, "@static_include: [\"../../../libs/libAether/0.4.0/v0.xpp\"];\n");
         fprintf(bf, "i32 main() {\n");
         fprintf(bf, "    bool ok = libAether::v0::io::write_file(\"./build/.gen/blocked_%llu/bad.txt\", \"blocked\", 7usize);\n", (unsigned long long)seed);
         fprintf(bf, "    if ok { return 2; };\n    return 0;\n};\n");
@@ -430,7 +430,7 @@ int main(int argc, char **argv) {
             return 3;
         }
         fprintf(wf, "// generated allowed-write probe seed=%llu\n", (unsigned long long)seed);
-        fprintf(wf, "@static_include: [\"../../../include/libAether.xpp\"];\n");
+        fprintf(wf, "@static_include: [\"../../../libs/libAether/0.4.0/v0.xpp\"];\n");
         fprintf(wf, "@c_include: [\"stdio.h\"];\n");
         fprintf(wf, "extern(\"C\") { i32 printf(c8* fmt, ...); };\n");
         fprintf(wf, "i32 main() {\n");
@@ -445,15 +445,15 @@ int main(int argc, char **argv) {
     printf("\n");
     printf("@c_include: [\"stdio.h\"%s];\n", has_str && !has_sbx_env ? ", \"string.h\"" : "");
     if (has_sbx_env) {
-        printf("@static_include: [\"../../../include/libAether.xpp\"];\n");
+        printf("@static_include: [\"../../../libs/libAether/0.4.0/v0.xpp\"];\n");
     } else {
-        if (has_str || has_apex) printf("@static_include: [\"../../../include/libAether/v0/str.xpp\"];\n");
-        if (has_var) printf("@static_include: [\"../../../include/libAether/TL/Var.xpp\"];\n");
-        if (has_apex) printf("@static_include: [\"../../../include/libAether/apex/core.xpp\"];\n");
-        if (has_sandbox) printf("@static_include: [\"../../../include/libAether/Sandbox/Pointer.xpp\"];\n");
+        if (has_str || has_apex) printf("@static_include: [\"../../../libs/libAether/0.4.0/v0/str.xpp\"];\n");
+        if (has_var) printf("@static_include: [\"../../../libs/libAether/0.4.0/TL/Var.xpp\"];\n");
+        if (has_apex) printf("@static_include: [\"../../../libs/libAether/0.4.0/apex/core.xpp\"];\n");
+        if (has_sandbox) printf("@static_include: [\"../../../libs/libAether/0.4.0/Sandbox/Pointer.xpp\"];\n");
     }
-    if (has_thread) printf("@static_include: [\"../../../include/libAether/async/Thread.xpp\"];\n");
-    if (has_html) printf("@static_include: [\"../../../include/libAether/HTML.xpp\"];\n");
+    if (has_thread) printf("@static_include: [\"../../../libs/libAether/0.4.0/async/Thread.xpp\"];\n");
+    if (has_html) printf("@static_include: [\"../../../libs/libAether/0.4.0/HTML.xpp\"];\n");
     if (outdir) {
         printf("@static_include: [\"gen_aux_%llu.xpp\"];\n", (unsigned long long)seed);
         printf("extern(\"C\") { i32 printf(c8* fmt, ...); };\n");

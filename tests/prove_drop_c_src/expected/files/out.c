@@ -15,6 +15,7 @@ static void catpp_safe_trap(const char* fn, const char* reason) {
   catpp_trap_active = 1;
   exit(1);
 }
+static inline uint64_t catpp_safe_index(uint64_t idx, uint64_t len, const char* fn) { if (idx >= len) { catpp_safe_trap(fn, "index out of bounds"); }; return idx; }
 static inline uint8_t catpp_safe_add_u8(uint8_t a, uint8_t b, const char* fn) { uint8_t r = (uint8_t)(a + b); if (r < a) catpp_safe_trap(fn, "overflow"); return r; }
 static inline uint16_t catpp_safe_add_u16(uint16_t a, uint16_t b, const char* fn) { uint16_t r = (uint16_t)(a + b); if (r < a) catpp_safe_trap(fn, "overflow"); return r; }
 static inline uint32_t catpp_safe_add_u32(uint32_t a, uint32_t b, const char* fn) { uint32_t r = a + b; if (r < a) catpp_safe_trap(fn, "overflow"); return r; }

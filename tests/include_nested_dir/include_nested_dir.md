@@ -4,6 +4,6 @@ Checks that an `@static_include` path in a subdirectory is resolved relative to 
 
 Input: `sub/util.xpp` defines `twice`; main returns `util::twice(21)`.
 
-Command: `-g AetherC --run`.
+Command: `run --backend c`.
 
 Expected: exit code 42.

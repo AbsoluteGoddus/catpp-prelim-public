@@ -91,7 +91,7 @@ Wave 3 adds 33 cases, each with an `edge_check()` function covering integer
 minimum/maximum values (`u8`, `u16`, `u32`, `u64`, `i8`, `i32`, `i64`) and
 float edges (NaN comparison, positive infinity, `0.1 + 0.2` precision, small
 positive value). The paired `_i` cases run `--interp`; the paired `_c` cases
-run `-g AetherC --run`; `stress/divergence.sh` runs all 33 cases in both
+run `run --backend c`; `stress/divergence.sh` runs all 33 cases in both
 backends and compares output byte-for-byte.
 
 | Area | Cases |
@@ -107,7 +107,7 @@ backends and compares output byte-for-byte.
 ## Wave-4 new cases (37 cases)
 
 Wave 4 adds 37 cases. The paired `_i` cases run `--interp`; the paired `_c`
-cases run `-g AetherC --run`; sandbox cases use the policy driver and
+cases run `run --backend c`; sandbox cases use the policy driver and
 `sandbox.conf`. `stress/divergence.sh` runs the 22 paired wave-4 pass cases in
 both backends and compares output byte-for-byte.
 
@@ -139,7 +139,7 @@ These exercise areas the generator cannot reach yet; all are expected to pass.
 
 `stress/divergence.sh` runs every arithmetic/literal case, every wave-3 case,
 and 22 paired wave-4 pass cases in the corpus with both `--interp` and
-`-g AetherC --run`, compares exit code, stdout and stderr byte-for-byte (after
+`run --backend c`, compares exit code, stdout and stderr byte-for-byte (after
 only CRLF normalization), and requires equality.
 
 - Cases: 76 (21 wave-1/2 arithmetic/literal cases, 33 wave-3 cases, 22 wave-4 paired pass cases).
@@ -197,8 +197,8 @@ and sandbox pointer environments. Each program ends with
 in it.
 
 For every seed the runner executes:
-1. `catpp <case>.xpp --interp` and checks exit 0 plus the known line.
-2. `catpp <case>.xpp -g AetherC --run` (Catpp to C, GCC to binary, run) and
+1. `catpp run <case>.xpp` and checks exit 0 plus the known line.
+2. `catpp run --backend c <case>.xpp` (Catpp to C, GCC to binary, run) and
    checks exit 0 plus the known line, comparing output byte-for-byte with the
    interpreter.
 
@@ -272,8 +272,8 @@ one-command repro `bash stress/fuzz/run.sh --seed <mutant> --count 1`.
 
 | # | Seed/mutant and mutation | Severity | What happened | Minimal reproduction | Fix / status |
 |---|--------------------------|----------|---------------|----------------------|--------------|
-| 1 | mutants `120` (gen_seed 3321, duplicate `.`), `147` (868, duplicate `)`), `178` (1459, duplicate `)`), `179` (1220, delete `(`), `249` (491, duplicate `..`) | High | Both backends hung past 10 s on malformed variadic `extern("C")` declarations (`....`, `...))`, `.....`, `printfc8*`). In `parse_extern_block`, recovery did `continue` after `skip_to_semi`, which returns without consuming an unmatched `)`, so the loop never advanced. | `printf 'extern("C") { i32 printf(c8* fmt, ....); };\ni32 main() { return 0; };\n' > build/.gen_bad.xpp && timeout 3 ./build/catpp.exe build/.gen_bad.xpp --interp`; fuzzer repro: `bash stress/fuzz/run.sh --seed 120 --count 1` (same class for 147/178/179/249). | Fixed in `code/v0/shared/parser.xpp`: after `skip_to_semi` in the extern block error branch, advance if the cursor did not move. Now exits 1 in milliseconds with catalog `E2006`/`E2003` diagnostics. |
-| 2 | mutant `20` (gen_seed 3221, empty-string) | High | `@c_include: [""]` was accepted by the interpreter/front end, then AetherC emitted `#include <>`; GCC failed and catpp printed only `catpp: error: C compiler failed...` with no catalog diagnostic or location. | `printf '@c_include: [""];\ni32 main() { return 0; };\n' > build/.gen_bad.xpp && ./build/catpp.exe build/.gen_bad.xpp -g AetherC --run --dFormat=agent`; repro `bash stress/fuzz/run.sh --seed 20 --count 1`. | Fixed in `code/v0/shared/parser.xpp`: empty `@c_include` / `@static_include` entries report `E3003` at the string token span (`empty include name`). |
+| 1 | mutants `120` (gen_seed 3321, duplicate `.`), `147` (868, duplicate `)`), `178` (1459, duplicate `)`), `179` (1220, delete `(`), `249` (491, duplicate `..`) | High | Both backends hung past 10 s on malformed variadic `extern("C")` declarations (`....`, `...))`, `.....`, `printfc8*`). In `parse_extern_block`, recovery did `continue` after `skip_to_semi`, which returns without consuming an unmatched `)`, so the loop never advanced. | `printf 'extern("C") { i32 printf(c8* fmt, ....); };\ni32 main() { return 0; };\n' > build/.gen_bad.xpp && timeout 3 ./build/catpp.exe run build/.gen_bad.xpp`; fuzzer repro: `bash stress/fuzz/run.sh --seed 120 --count 1` (same class for 147/178/179/249). | Fixed in `code/v0/shared/parser.xpp`: after `skip_to_semi` in the extern block error branch, advance if the cursor did not move. Now exits 1 in milliseconds with catalog `E2006`/`E2003` diagnostics. |
+| 2 | mutant `20` (gen_seed 3221, empty-string) | High | `@c_include: [""]` was accepted by the interpreter/front end, then AetherC emitted `#include <>`; GCC failed and catpp printed only `catpp: error: C compiler failed...` with no catalog diagnostic or location. | `printf '@c_include: [""];\ni32 main() { return 0; };\n' > build/.gen_bad.xpp && ./build/catpp.exe run --backend c build/.gen_bad.xpp --format agent`; repro `bash stress/fuzz/run.sh --seed 20 --count 1`. | Fixed in `code/v0/shared/parser.xpp`: empty `@c_include` / `@static_include` entries report `E3003` at the string token span (`empty include name`). |
 | 3 | mutants `55` (gen_seed 2857, delete `i32` in `thread_create<i32, i32>`) and `71` (3032, duplicate `gen_assert`) | Medium | AetherC emitted a valid file/line/col diagnostic but used `E9999` (`malformed thread entry signature in AetherC`, `unknown function called in AetherC`), which is the fallback code for internal code `5001` and is not in the diagnostic catalog. | `bash stress/fuzz/run.sh --seed 55 --count 1`; `bash stress/fuzz/run.sh --seed 71 --count 1`; also covered by updated `tests/apex_a8_bad_member_agent`, `tests/apex_a8_bad_member_human`, `tests/ct_let_type_err`, `tests/emit_nested_generator` expectations. | Fixed: `aerr` in `code/v0/generators/aetherc.xpp` now uses catalog code `E2006` instead of internal `5001`, so agent and human views show `E2006` with a real span. |
 | 4 | mutants `26` (gen_seed 1787, swap `u32`->`bool` in `Pointer<u32>`), `63` (944, swap `i32`->`f32` in `Thread<i32(i32)>`), `69` (3510, swap `i32`->`isize` in `thread_create`), `243` (1924, swap `c8`->`u64` in `gen_assert`), `43` (1724, delete `0` in `return 0`), `50`/`134`/`144`/`179`/`216`/`241` (malformed type paths in `Var` table switch labels) | Medium | Type/path mutations in generated source reached C generation as invalid C; GCC failed and catpp returned exit 1 with no catalog diagnostic (`C compiler failed on the generated C output`), while the interpreter sometimes accepted the mutant. | Repros: `bash stress/fuzz/run.sh --seed 26 --count 1`, `--seed 63`, `--seed 69`, `--seed 243`, `--seed 43`, `--seed 50`, `--seed 134`, `--seed 144`, `--seed 179`, `--seed 216`, `--seed 241`. Minimal examples: `libAether::Sandbox::Pointer<u32> p = libAether::Sandbox::Pointer<bool> { .value = &u32var };`, `thread_create<f32, i32>(&i32_fn, 1)`, `i32 f(){ return ; };`. | Generator refactored so generated feature helpers, generic types, `Var` table switches and `gen_assert` live in the companion `@static_root` module `gen_aux_<seed>.xpp`; the mutable main file only calls one module entry point. This removes these C-compiler-failure mutants from the fuzzer surface and keeps the valid generated programs full-featured. Latent compiler type-check gaps (mismatched generic arguments, bare `return;` in non-void functions, malformed switch-label paths accepted by the interpreter) are documented here for future semantic checking; the fuzzer no longer produces them from the generated main file. |
 | 5 | mutants `25`, `41`, `46`, `53`, `56`, `65`, `74`, `90`, `140` | Low | Fuzzer false positives: mutants whose program legitimately returned a nonzero exit (for example `GEN_FAIL` from an out-of-range array/logic boundary, or `return 2147483647` giving process exit 255), with no diagnostic. The old harness treated every exit 1 as needing a compiler diagnostic and rejected normal exit codes above 1. | Repros with old harness: `bash stress/fuzz/run.sh --seed 25 --count 1`; `--seed 140 --count 1`. | Fixed in `stress/fuzz/fuzz.py`: a clean run may return any normal exit code 0..255; both backends must agree on the exit code and stdout. Non-JSON stderr is still a failure, and compiler errors still require catalog diagnostics. |
@@ -297,7 +297,7 @@ one-command repro `bash stress/fuzz/run.sh --seed <mutant> --count 1`.
 - `bash stress/fuzz/run.sh` default run: `fuzz: total=2000 pass=2000 fail=0`; wall 495.564 s; seed log `build/.fuzz/seeds.log` has 2000 lines and `build/.fuzz/run.log` has 2000 lines (`PASS mutant=1..2000`).
 - Known pre-existing failing tests from the brief (`emit_nested_err_span_*`, `proc_operator_overload_noderive_agent`, `trait_*`) still fail with the untouched store binary; they were not changed or investigated in wave 6.
 - Catpp wave-6 code commit: "Add wave 6 stress generator, fuzzer and fixes" (HEAD).
-- Binary store entry: recorded in `E:/Dev/catpp_binaries/README.md` for the wave-6 commit.
+- Binary store entry: recorded in `the binary store/README.md` for the wave-6 commit.
 
 ## Wave-7 adversarial cases and fixed defects
 
@@ -381,14 +381,14 @@ Open findings for the user (not changed in wave 7):
 - Wave-7 stress cases: 47 new (`w7_*`), all pass; total stress corpus 255 cases.
 - Normal-suite tests added for every fixed defect: 24 new tests (12 fixed bases, interpreter and codegen).
 - Catpp wave-7 code commit: this commit (HEAD at wave 7); binary store entry records both hashes.
-- Binary store entry: recorded in `E:/Dev/catpp_binaries/README.md` for the wave-7 commit.
+- Binary store entry: recorded in `the binary store/README.md` for the wave-7 commit.
 
 ## Wave-8 resolutions, fixed defects and gate record
 
 ### Wave-7 open findings resolved in wave 8
 
 - **Interpreter `%s` on a `c8*` value** now prints the C string bytes, not `<ptr>`. `%.*s` precision with a `*` width argument is implemented. Any format the interpreter cannot render (for example `%p`, star width, a non-byte pointer or a missing bound) reports `R1007`; it never prints `<ptr>`.
-- **Missing C symbol for a bodyless `extern("C")` call** now gives `R1006 unknown extern C function` in both backends. AetherC checks program definitions, local `@c_include` headers and known C symbols before emitting a call. It does not let a raw GCC implicit-declaration error reach the user. The check runs for run/build linking, not for codegen-only `--emit-single`.
+- **Missing C symbol for a bodyless `extern("C")` call** now gives `R1006 unknown extern C function` in both backends. AetherC checks program definitions, local `@c_include` headers and known C symbols before emitting a call. It does not let a raw GCC implicit-declaration error reach the user. The check runs for run/build linking, not for codegen-only `--single`.
 - **Duplicate `extern("C")` predeclaration plus definition** is accepted when return type, parameter types and `...` agree. The definition serves calls and is not ambiguous. If signatures differ, both backends report `E2006 extern("C") declaration and definition of `name` have different signatures` with a help line. The rule is written in `spec/drafts/v0/06-language-v0.md`.
 - **Sandbox `String("literal")` construction** is allowed. A string literal is not a runtime pointer into user memory, so the pointer rule does not deny it. Pointer work inside library handle methods (private buffer, `null` checks, `realloc` result, internal `extern` return) is treated as internal and allowed. Passing a real runtime pointer to the String constructor is still denied with `R1024`. The rule is written in `spec/environment-sandboxing.md`.
 - **Typed `trait_args(n)` rendering** now returns the value rendered by type, using the same text conversion as `Var` string conversion: `i32 42` gives `"42"`, `-7` gives `"-7"`, `true` gives `"true"`, and `u64 18446744073709551615` gives `"18446744073709551615"`. String arguments keep their bytes. The rule is written in `spec/block-traits.md`.
@@ -402,7 +402,7 @@ Open findings for the user (not changed in wave 7):
 
 - Raw `c8* p = "literal"` is still denied in a sandbox, while `String("literal")` and path literals are allowed. Should any pointer target accept a string literal, or only library String construction and allowed path arguments?
 - Pointer checks inside library handle methods are bypassed as a general rule so String internals work. Should this apply to every `libAether` handle, or only a narrower set of allowed internal operations?
-- AetherC missing-extern validation is skipped for codegen-only `--emit-single` (no link/run). Should an undefined symbol also fail there, even though some tests intentionally emit C with helper symbols?
+- AetherC missing-extern validation is skipped for codegen-only `--single` (no link/run). Should an undefined symbol also fail there, even though some tests intentionally emit C with helper symbols?
 - The interpreter rejects `%p` explicitly, while AetherC prints a pointer value. Should the interpreter support `%p` with a stable text form, or keep the explicit error?
 - `trait_args` on struct, table or object arguments uses Var string conversion (`<Type>`, `{...}`). Is that the intended text for all value kinds?
 
@@ -429,14 +429,14 @@ Open findings for the user (not changed in wave 7):
 
 - **Raw string literals stay denied in a sandbox.** `c8* p = "literal"` is still `R1024`: the sandbox denies raw pointers outright, so a string literal must not become one. `String("literal")` and path literals remain the allowed ways. Recorded in `spec/environment-sandboxing.md`.
 - **Pointer bypass narrowed to String internals.** The general library-handle bypass was replaced by a String-only internal check (`libAether::TL::String` and `libAether::TL::String::*`): the private buffer, `null` checks and `realloc`/`malloc`/`calloc` results are exempt. Other `libAether::` handle methods now get the normal `R1024` pointer diagnostics. Recorded in `spec/environment-sandboxing.md`; covered by `env_pointer_aetherc` and three `w9_sbx_other_handle_*` stress cases.
-- **Missing-extern validation applies to every output mode, including `--emit-single`.** Emission now always uses link-mode validation, so interpreter, `--emit-single`, `-g AetherC`, `--build` and `--run` report the same `R1006 unknown extern C function`. Tests: `error_missing_extern_i/c`, `error_missing_extern_emit_single`, `error_missing_extern_build`, `error_missing_extern_run`.
+- **Missing-extern validation applies to every output mode, including `--single`.** Emission now always uses link-mode validation, so interpreter, `--single`, `check --emit c`, `build` and `run --backend c` report the same `R1006 unknown extern C function`. Tests: `error_missing_extern_i/c`, `error_missing_extern_emit_single`, `error_missing_extern_build`, `error_missing_extern_run`.
 - **Interpreter supports `%p` like AetherC.** On Windows AetherC prints fixed-width 16 uppercase hex digits with no `0x` prefix; null prints `0000000000000000`. The interpreter now does the same for pointers, arrays, strings and integers, and keeps `R1007` for unsupported formats such as width `*`. Tests: `interp_print_ptr_null_i/c`, `interp_print_ptr_nonnull_i/c`, `interp_print_ptr_err_i`, `interp_print_ptr_int_i/c`, and `w9_pct_*`.
 - **`trait_args` Var text is intended for all value kinds.** Documented in `spec/block-traits.md` with one example each for struct (`<Point>`), table (`{a=1}`) and object (`<Point>`). Tests: `trait_args_var_kinds_i/c` and `w9_trait_var_kinds_i/c`.
 
 ### Wave-9 fixed defects
 
 1. **Overloaded operators inside trait angle arguments failed with `E4020`.** The trait argument snippet was evaluated before operator lowering, so `pick<(Box{...} + Box{...}).v>` reported `unsupported operand types`. Fixed by lowering freshly parsed snippet operators with the program's operator symbols before trait argument evaluation. Regression tests: `ct_trait_operator_arg_i/c` plus `w9_op_ct_trait_arg_i/c` and `w9_op_ct_layer_i/c`.
-2. **`safe` bodies in generic and template code accepted an unresolved `T` as a `bool` condition.** `if a` with `<T: type>` and `if this->v` in a template method silently passed, because `convert_child` returned early for an unresolved source type. Fixed to report `E4021 implicit conversion from \`T\` to \`bool\`` in safe code when the source is not a builtin; exact-type generic/template safe code still compiles. Regression tests: `safe_generic_cond_err_i/c`, `safe_template_cond_err_i/c`, plus `w9_safe_*` pairs.
+2. **`safe` bodies in generic and template code accepted an unresolved `T` as a `bool` condition.** `if a` with `<T: type>` and `if this.v` in a template method silently passed, because `convert_child` returned early for an unresolved source type. Fixed to report `E4021 implicit conversion from \`T\` to \`bool\`` in safe code when the source is not a builtin; exact-type generic/template safe code still compiles. Regression tests: `safe_generic_cond_err_i/c`, `safe_template_cond_err_i/c`, plus `w9_safe_*` pairs.
 
 ### Wave-9 new design questions for the user
 
@@ -460,7 +460,7 @@ Open findings for the user (not changed in wave 7):
 - `bash analysis/tests/run.sh`: builds `build/xpp-analysis.exe`; 5/5 tests pass; wall 3.415 s.
 - Wave-9 stress cases: 30 new (`w9_*`), all pass; total stress corpus 309 cases. Divergence covers new `w9_*` cases except release-only prover cases, sandbox-conf cases and the interpreter-only unsupported `%*s` error case.
 - Normal-suite tests: 17 new tests (654 to 671): `error_missing_extern_build`, `error_missing_extern_emit_single`, `error_missing_extern_run`, `interp_print_ptr_null_i/c`, `interp_print_ptr_nonnull_i/c`, `interp_print_ptr_int_i/c`, `safe_generic_cond_err_i/c`, `safe_template_cond_err_i/c`, `trait_args_var_kinds_i/c`, `ct_trait_operator_arg_i/c`; plus updated `env_pointer_aetherc`, `interp_print_ptr_err_i` and `itanium_mangle_c`.
-- Module count check: the real split-build module count is 64 (fresh `CATPP_BUILD_TIMING=1 ... --build` and `tests/cache_ext_include.sh` both report `modules=64`). The 63/63 record in `build/gate_cache.log` and older timing notes predates the addition of `include/libAether/TL/String.xpp` (commit `bc2a24c`), now the 64th split module. The LSP stress test itself prints no module count.
+- Module count check: the real split-build module count is 64 (fresh `CATPP_BUILD_TIMING=1 ... build` and `tests/cache_ext_include.sh` both report `modules=64`). The 63/63 record in `build/gate_cache.log` and older timing notes predates the addition of `include/libAether/TL/String.xpp` (commit `bc2a24c`), now the 64th split module. The LSP stress test itself prints no module count.
 - Catpp wave-9 code commit: this commit; the binary store entry records the commit hash, message, size and SHA-256.
 
 
@@ -494,7 +494,7 @@ Open findings for the user (not changed in wave 7):
 | `%p` agreement with integer and string formats side by side | `w10_pct_agree_i/c` |
 | Sandbox: String exemption row exercised; unlisted handle still `R1024` | `w10_sbx_string_exempt`, `w10_sbx_unlisted_deny` |
 | `String::View` operators with comptime layers 0 and 1 | `w10_string_view_ct_i/c` |
-| `--emit-single` and split build same errors for E4034 and E4014 | `w10_emit_single_var_err`, `w10_split_var_err`, `w10_emit_single_trait_err`, `w10_split_trait_err` |
+| `--single` and split build same errors for E4034 and E4014 | `w10_emit_single_var_err`, `w10_split_var_err`, `w10_emit_single_trait_err`, `w10_split_trait_err` |
 
 ### Gate record (wave 10)
 
@@ -510,7 +510,7 @@ Open findings for the user (not changed in wave 7):
 - `tests/cache_ext_include.sh`: pass, modules=64 rebuilt_after_csupport_change=64.
 - Analysis build and tests: 5/5 passed.
 - Wave-10 commits: `9220646` (trait angle parentheses), `b6122aa` (comptime Var E4034), `3d5e8e4` (`%p` pointer width), `f9bbcec` (sandbox exemption attribute/table), plus the wave-10 corpus commit.
-- Binary store entry: see `E:/Dev/catpp_binaries/README.md`.
+- Binary store entry: see `the binary store/README.md`.
 
 ### Remaining open design questions
 
@@ -535,7 +535,7 @@ Open findings for the user (not changed in wave 7):
 | Block traits: nested call with typed values on module; stacked traits with typed args on module | `w11_trait_args_nested_typed_i/c`, `w11_trait_args_stack_typed_i/c` |
 | Comptime layers: higher-layer calls in one function run first; layer 0 reads layer 1 value | `w11_ct_layer_call_first_i/c` |
 | Sandbox: gate script checks rows; unlisted handle denial `R1024` | `w11_sbx_gate`, `w11_sbx_unlisted_deny` |
-| `%p`: runtime-built and literal text same in `--emit-single` and split builds | `w11_pct_single_runtime`, `w11_pct_split_runtime` |
+| `%p`: runtime-built and literal text same in `--single` and split builds | `w11_pct_single_runtime`, `w11_pct_split_runtime` |
 
 Wave-11 stress case count: 30. All pass in both backends except intentional error cases; divergence checks 20 of them and skips 10 release-prover, sandbox-conf and known diagnostic-difference cases.
 
@@ -544,7 +544,7 @@ Wave-11 stress case count: 30. All pass in both backends except intentional erro
 - `old()` is not a callable name; `start` blocks replace it. A contract that calls `old(x)` fails as an unknown function in the interpreter (`R1005`) and AetherC (`E2006`). Decide whether to keep unknown-function diagnostics or add a dedicated diagnostic for `old()`.
 - Loop invariants have no clause kind: `§1: { invariant: { ... }; }` is rejected with `E2006`. `max N` is the implemented loop bound/variant. Decide whether loop invariants become a clause kind or stay omitted until a proof need exists.
 - A nested block trait angle argument cannot name an outer trait parameter (`inner<label>` reports `E4020` unknown name); typed nested calls work only with literals or const expressions available at the application. Decide whether outer trait parameters become part of nested argument scope.
-- Overloaded operators inside a generic/template body (`Wrap<Box>::add` using `this->v + o`) are not resolved; the interpreter reports `R1005` unsupported operand types and AetherC emits invalid C. Decide where generic operator resolution belongs.
+- Overloaded operators inside a generic/template body (`Wrap<Box>::add` using `this.v + o`) are not resolved; the interpreter reports `R1005` unsupported operand types and AetherC emits invalid C. Decide where generic operator resolution belongs.
 
 ### Gate record (wave 11)
 
@@ -561,7 +561,7 @@ Wave-11 stress case count: 30. All pass in both backends except intentional erro
 - Sandbox gate: `sandbox_exempt_gate: ok (1 attribute, 1 row)`; also runs in the full suite as `sandbox_exempt_gate`.
 - Analysis build and tests: 5/5 passed.
 - Wave-11 commits: `3190879` (tuple/table literal only form), `e643ebf` (library `%p` formatter and pointer-width override), `f6733ef` (sandbox exemption gate), `69945bb` (wave-11 stress corpus and divergence), plus this gate record commit.
-- Binary store entry: see `E:/Dev/catpp_binaries/README.md`.
+- Binary store entry: see `the binary store/README.md`.
 
 ## Wave 12 design answers (normative)
 
@@ -612,7 +612,7 @@ Wave-11 stress case count: 30. All pass in both backends except intentional erro
 | Nested trait arguments naming outer parameters, shadowing, three levels | `w12_trait_nested_outer_arg_i/c`, `w12_trait_nested_shadow_i/c`, `w12_trait_nested_three_i/c` |
 | `=>` inside templates and `safe` with `=>` | `w12_fatarrow_generic_i/c`, `w12_fatarrow_safe_i/c` |
 | User/builtin literal suffixes inside templates, builtin wins, `Var` suffixes | `w12_suffix_template_i/c`, `w12_suffix_builtin_override_i/c`, `w12_suffix_var_i/c` |
-| `--emit-single` against split output for generic operators, `=>`, suffixes | `w12_emit_single_ops_c`, `w12_split_ops_c` |
+| `--single` against split output for generic operators, `=>`, suffixes | `w12_emit_single_ops_c`, `w12_split_ops_c` |
 
 Wave-12 stress case count: 30. Normal regression tests added: 20.
 
@@ -645,7 +645,7 @@ Wave-12 stress case count: 30. Normal regression tests added: 20.
 - Sandbox gate: `sandbox_exempt_gate: ok (1 attribute, 1 row)`; no new exemption appeared in wave 12.
 - Analysis build and tests: 5/5 passed.
 - Wave-12 commits: `0aa0d44` (part 1 diagnostics, scoped nested traits, instantiation-time generic operator lowering, spec answers), `1bc5c6f` (normal regression tests and 30 wave-12 stress cases), plus this gate record commit.
-- Binary store entry: see `E:/Dev/catpp_binaries/README.md`; new `catpp.exe` size 1721319 bytes, SHA-256 `45944686ef646bd51d89a451b1685179fa5784824dbdbb5d860b9eedeb8a7cdf`.
+- Binary store entry: see `the binary store/README.md`; new `catpp.exe` size 1721319 bytes, SHA-256 `45944686ef646bd51d89a451b1685179fa5784824dbdbb5d860b9eedeb8a7cdf`.
 
 ## Wave 13 design answers (normative)
 
@@ -788,7 +788,7 @@ Wave-16 stress case count: 23 (467 to 490). Normal regression: `tests/apex_a14_s
 
 ### Wave-17 changes
 
-- Task 01: `parse_ct_layer` in `code/v0/shared/parser/items.xpp` now accepts only one decimal `Int` argument in `0..254` and reports `E2006` at the argument for empty, named, negative, suffix, hex, expression and `>= 255` arguments. Added 8 tests (`ct_layer_bad_name_i/_c`, `ct_layer_bad_negative_i/_c`, `ct_layer_bad_range`, `ct_layer_bad_forms`, `ct_layer_bounds_i/_c`), suite 744 to 752. Report and open question are in `claude-work-assignments/01-comptime-layer-errors/`.
+- Task 01: `parse_ct_layer` in `code/v0/shared/parser/items.xpp` now accepts only one decimal `Int` argument in `0..254` and reports `E2006` at the argument for empty, named, negative, suffix, hex, expression and `>= 255` arguments. Added 8 tests (`ct_layer_bad_name_i/_c`, `ct_layer_bad_negative_i/_c`, `ct_layer_bad_range`, `ct_layer_bad_forms`, `ct_layer_bounds_i/_c`), suite 744 to 752. Report and open question are in the design notes.
 - Part 2: added 8 showcase folders under `examples/` (`comptime_layers`, `block_traits`, `operator_overloading`, `var_dot`, `string_view`, `safe_contracts`, `apex_match`, `sandbox_capabilities`) with READMEs and self-checks. `examples/run_all.sh` builds each AetherC example to a temp folder, runs it, and runs the 7 interpreter-capable examples with `--interp`; 15 runs total.
 - Part 3: added `spec/examples.md` standing rule: each new feature gets its showcase in the same wave and in the gate through `examples/run_all.sh`.
 
@@ -811,7 +811,7 @@ Wave-16 stress case count: 23 (467 to 490). Normal regression: `tests/apex_a14_s
 
 ### Open design questions (wave 17)
 
-- Layer `255` range question is recorded in `claude-work-assignments/01-comptime-layer-errors/comm.md`: storage uses `flags.layer` (u8) as `N + 1` modulo 256, so `255` wraps to layer 0; accepted range is `0..254`, with widening the field suggested if `255` is needed later.
+- Layer `255` range question is recorded in the design notes: storage uses `flags.layer` (u8) as `N + 1` modulo 256, so `255` wraps to layer 0; accepted range is `0..254`, with widening the field suggested if `255` is needed later.
 - Local `comptime(...)` parsing in `code/v0/shared/parser/stmts.xpp` was not changed because task 01 targeted `parse_ct_layer`; raise a separate task if local layer arguments show the same silent fallback.
 - Prior open questions (pointer/lifetime and concurrency checks, APEX undefined spans/tokenisation, single-pass emitter option, interface header split, optional LSP follow-ups) remain unchanged.
 
@@ -910,9 +910,9 @@ Wave-19 stress case count: 28 new `w18_*` cases (14 pairs `_i/_c`; 5 try payload
 
 ### Wave-20 changes
 
-- Part 1: the four diagnostic-level questions are answered under each question in `claude-work-assignments/01-comptime-layer-errors/comm.md` and implemented. Unknown level names in `#demote`/`#promote` are `E4039` with a hint listing `debug`, `note`, `off`, `warning`, `warn`, `error`; bare names and `xpp::Level::*` paths work. Precedence stays (promotion to error wins, errors are never demoted) and a demotion blocked by an enclosing promote-to-error warns `W1004` (code 9007). Inline expression-position directives stay unparsed and the rule is in `spec/safety-and-contracts.md`. A missing or empty reason is `E4029` everywhere, including outside `safe` and on lax proof blocks. Tests: `tests/diag_levels_*` (5 new pairs plus updated `diag_levels_promote_err_*` expectations).
-- Part 2: `xpp-lax-proof` demotion is valid only on one exact lax proof block; module, function or type targets report `E4040` and the demotion has no effect. Added `--build-report` which prints every lax proof use on stderr (`build-report: lax proof at <path>:<line> in function <fn>: "<reason>" (checked|demoted)`), including demoted uses. Tests: `lax_proof_block_demote_*`, `lax_proof_module_demote_err_*`, `lax_proof_report_demoted_*`, `lax_proof_report_checked_*`; showcase `examples/lax_proof_report/`; updated `examples/run_all.sh`, `examples/README.md`, `spec/examples.md`, `tests/cli_help` expected help and `spec/gap-audit.md`.
-- Part 3: optimization round 19 changes `build.sh` to read signatures with bash builtins instead of `cat`/subshells and to parse the timing line with bash builtins, and to build the bootstrap compiler with `-Og` via new `CATPP_CC_LEVEL` support (`code/v0/cli.xpp` cache key and `include/csupport.h`, plus `-fno-asynchronous-unwind-tables` in the split compile command). Generated C stayed byte-identical before versus after on unchanged input: `--emit-single` for all 13 examples and the split header plus module files for `examples/block_traits`.
+- Part 1: the four diagnostic-level questions are answered under each question in the design notes and implemented. Unknown level names in `#demote`/`#promote` are `E4039` with a hint listing `debug`, `note`, `off`, `warning`, `warn`, `error`; bare names and `xpp::Level::*` paths work. Precedence stays (promotion to error wins, errors are never demoted) and a demotion blocked by an enclosing promote-to-error warns `W1004` (code 9007). Inline expression-position directives stay unparsed and the rule is in `spec/safety-and-contracts.md`. A missing or empty reason is `E4029` everywhere, including outside `safe` and on lax proof blocks. Tests: `tests/diag_levels_*` (5 new pairs plus updated `diag_levels_promote_err_*` expectations).
+- Part 2: `xpp-lax-proof` demotion is valid only on one exact lax proof block; module, function or type targets report `E4040` and the demotion has no effect. Added `--report` which prints every lax proof use on stderr (`build-report: lax proof at <path>:<line> in function <fn>: "<reason>" (checked|demoted)`), including demoted uses. Tests: `lax_proof_block_demote_*`, `lax_proof_module_demote_err_*`, `lax_proof_report_demoted_*`, `lax_proof_report_checked_*`; showcase `examples/lax_proof_report/`; updated `examples/run_all.sh`, `examples/README.md`, `spec/examples.md`, `tests/cli_help` expected help and `spec/gap-audit.md`.
+- Part 3: optimization round 19 changes `build.sh` to read signatures with bash builtins instead of `cat`/subshells and to parse the timing line with bash builtins, and to build the bootstrap compiler with `-Og` via new `CATPP_CC_LEVEL` support (`code/v0/cli.xpp` cache key and `include/csupport.h`, plus `-fno-asynchronous-unwind-tables` in the split compile command). Generated C stayed byte-identical before versus after on unchanged input: `--single` for all 13 examples and the split header plus module files for `examples/block_traits`.
 - Left open: larger design items (type invariants, ownership/borrow checker, default `Result` indexing and indexed writes, pointer/lifetime, atomics ordering, per-module interface headers, single-pass emitter, IR steps) are not started; they still need design decisions.
 
 ### Wave-20 optimization and cold-build measurement
@@ -949,19 +949,19 @@ Wave-19 stress case count: 28 new `w18_*` cases (14 pairs `_i/_c`; 5 try payload
   keeps a source list and stamp for `build/catpp.stamp`; the warm no-op path
   uses one `find` listing and one `find -newer` check and no globs or hashing.
   Generated C stayed byte-identical before versus after on unchanged input:
-  `--emit-single` for all 13 examples and `examples/apex_match` with the final
+  `--single` for all 13 examples and `examples/apex_match` with the final
   stored build.
 - Part 2: no clearly defined spec item remained open outside the excluded items
   (type invariants, ownership/borrow checker, default `Result` indexing and
   indexed writes). All nine remaining open design topics are written as numbered
   questions with suggested answers at the end of
-  `claude-work-assignments/01-comptime-layer-errors/comm.md`: alternative generic
+  the design notes: alternative generic
   bounds and `if comptime`, loop invariant syntax, `start` copies, Apex negation
   spans, Apex signed typed slots, environment API choices, pointer/lifetime
   items, interface header split, and safety race/ordering/lock/borrow checks.
 - Part 3: added 28 `w21_*` stress cases (14 both-backend pairs) on waves 18-20
   features: `err` clauses and `?` propagation, `?` struct payload, lax proof
-  block demotion and `--build-report` checked/demoted, diagnostic levels
+  block demotion and `--report` checked/demoted, diagnostic levels
   (demote off, unknown name `E4039`, missing reason `E4029`, demotion under
   promote `W1004`), lax module demotion `E4040`, `Sendable`/`Shareable` fields
   and nested `Sendable`. All 28 are in `stress/divergence.sh` coverage. No new
@@ -1027,7 +1027,7 @@ Wave-19 stress case count: 28 new `w18_*` cases (14 pairs `_i/_c`; 5 try payload
   function and on an expression statement under `--release`, an undemoted
   `W1003` warning kept on `add3`, negative file `error_demote.xpp` (`E4022`
   cannot be demoted), and agent diagnostics compared between backends.
-- Added `tests/run_examples.sh` (both backends on output and `--dFormat=agent`
+- Added `tests/run_examples.sh` (both backends on output and `--format agent`
   diagnostics, negative files must fail with their `.code` diagnostic) and added
   it to `build/run_gates.sh`.
 - Audit projects not built in this wave: `workspace_smoke` (needs a Workspace API

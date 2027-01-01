@@ -191,6 +191,7 @@ static int catpp_write_file(const char* path, const char* data, unsigned long lo
     }
     return bad ? -1 : 0;
 }
+
 /* ------------------------------------------------------------------------
  * Test runner helpers (tests/tester.xpp). Not used by generated programs.
  * ---------------------------------------------------------------------- */
@@ -198,10 +199,39 @@ static int catpp_write_file(const char* path, const char* data, unsigned long lo
 #include <dirent.h>
 #ifdef _WIN32
 #include <direct.h>
+#include <io.h>
+#include <process.h>
 #else
 #include <unistd.h>
 #include <sys/wait.h>
 #endif
+
+/* Reads one line from stdin into buf (cap bytes including NUL). Returns the
+ * byte count, or -1 on end of input or read failure. */
+static int catpp_read_line(char* buf, int cap) {
+    size_t n;
+    if (buf == NULL || cap <= 0) { return -1; }
+    if (fgets(buf, cap, stdin) == NULL) { return -1; }
+    n = strlen(buf);
+    return (int)n;
+}
+
+/* 1 when stdout is a terminal, 0 otherwise. */
+static int catpp_stdout_is_tty(void) {
+#ifdef _WIN32
+    return _isatty(_fileno(stdout)) ? 1 : 0;
+#else
+    return isatty(fileno(stdout)) ? 1 : 0;
+#endif
+}
+
+/* Clears the terminal screen and moves the cursor to the top left. Does
+ * nothing when stdout is not a terminal. */
+static void catpp_clear_screen(void) {
+    if (!catpp_stdout_is_tty()) { return; }
+    fputs("\x1b[2J\x1b[H", stdout);
+    fflush(stdout);
+}
 
 /* 1 when path exists, 0 otherwise. */
 static int catpp_file_exists(const char* path) {
@@ -296,7 +326,7 @@ static int catpp_mkdir_p(const char* dir) {
         if (tmp[i] == '/' || tmp[i] == '\\') {
             saved = tmp[i];
             tmp[i] = '\0';
-            if (!(i == 1 && tmp[0] == ':')) {
+            if (!((i == 1 && tmp[0] == ':') || (i == 2 && tmp[1] == ':'))) {
                 if (catpp_mkdir(tmp) != 0) {
                     tmp[i] = saved;
                     return -1;
@@ -514,6 +544,249 @@ static char* catpp_list_files(const char* dir) {
     return catpp_list_kind(dir, 0);
 }
 
+/* Directory of the running executable (for the global library store).
+ * Returns malloc memory without a trailing separator, or NULL. */
+#ifdef _WIN32
+struct HINSTANCE__;
+__declspec(dllimport) unsigned long __stdcall GetModuleFileNameW(struct HINSTANCE__* hmod, wchar_t* buf, unsigned long size);
+#endif
+static char* catpp_self_dir(void) {
+#ifdef _WIN32
+    wchar_t wbuf[4096];
+    char buf[8192];
+    unsigned long n;
+    int cn;
+    size_t len;
+    char* out;
+    n = GetModuleFileNameW(NULL, wbuf, 4096);
+    if (n == 0 || n >= 4096) { return NULL; }
+    cn = WideCharToMultiByte(65001, 0, wbuf, (int)n, buf, 8191, NULL, NULL);
+    if (cn <= 0) { return NULL; }
+    buf[cn] = '\0';
+    len = (size_t)cn;
+    while (len > 0 && (buf[len - 1] == '\\' || buf[len - 1] == '/')) { len = len - 1; }
+    while (len > 0 && buf[len - 1] != '\\' && buf[len - 1] != '/') { len = len - 1; }
+    if (len > 0) { len = len - 1; }
+    out = (char*)malloc(len + 1);
+    if (out == NULL) { return NULL; }
+    memcpy(out, buf, len);
+    out[len] = '\0';
+    return out;
+#else
+    char buf[4096];
+    ssize_t n;
+    size_t len;
+    char* out;
+    n = readlink("/proc/self/exe", buf, 4095);
+    if (n <= 0) { return NULL; }
+    buf[n] = '\0';
+    len = (size_t)n;
+    while (len > 0 && buf[len - 1] != '/') { len = len - 1; }
+    if (len > 0) { len = len - 1; }
+    out = (char*)malloc(len + 1);
+    if (out == NULL) { return NULL; }
+    memcpy(out, buf, len);
+    out[len] = '\0';
+    return out;
+#endif
+}
+
+/* ---------------------------------------------------------------- project command helpers */
+/* Quotes one shell argument for cmd.exe (Windows) or sh (other systems).
+ * Returns malloc memory; the caller may leak it in short-lived CLI paths. */
+static char* catpp_shell_quote(const char* s) {
+    size_t n;
+    char* out;
+    char* q;
+    size_t i;
+    if (s == NULL) { s = ""; }
+    n = strlen(s);
+#ifdef _WIN32
+    out = (char*)malloc(n * 2 + 3);
+    if (out == NULL) { return NULL; }
+    q = out;
+    *q++ = '"';
+    for (i = 0; i < n; i++) {
+        if (s[i] == '"') { *q++ = '\\'; }
+        *q++ = s[i];
+    }
+    *q++ = '"';
+    *q = '\0';
+#else
+    out = (char*)malloc(n * 4 + 3);
+    if (out == NULL) { return NULL; }
+    q = out;
+    *q++ = '\'';
+    for (i = 0; i < n; i++) {
+        if (s[i] == '\'') {
+            *q++ = '\''; *q++ = '\\'; *q++ = '\''; *q++ = '\'';
+        } else {
+            *q++ = s[i];
+        }
+    }
+    *q++ = '\'';
+    *q = '\0';
+#endif
+    return out;
+}
+
+/* Makes a unique temporary folder under the system temp directory. Returns
+ * malloc path, or NULL on failure. */
+static char* catpp_make_temp_dir(const char* tag) {
+    static unsigned long counter = 0;
+    const char* base = getenv("TEMP");
+    char clean[64];
+    size_t i;
+    unsigned long pid;
+    char path[1200];
+    if (base == NULL || base[0] == '\0') { base = getenv("TMP"); }
+    if (base == NULL || base[0] == '\0') { base = getenv("TMPDIR"); }
+    if (base == NULL || base[0] == '\0') { base = "."; }
+    if (tag == NULL || tag[0] == '\0') { tag = "catpp"; }
+    for (i = 0; i < sizeof(clean) - 1 && tag[i] != '\0'; i++) {
+        char c = tag[i];
+        clean[i] = ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') ? c : '_';
+    }
+    clean[i] = '\0';
+#ifdef _WIN32
+    pid = (unsigned long)_getpid();
+#else
+    pid = (unsigned long)getpid();
+#endif
+    for (i = 0; i < 1000; i++) {
+        counter++;
+        snprintf(path, sizeof(path), "%s/catpp_%s_%lu_%lu", base, clean, pid, counter);
+        if (catpp_mkdir(path) == 0) {
+            char* out = (char*)malloc(strlen(path) + 1);
+            if (out != NULL) { strcpy(out, path); }
+            return out;
+        }
+    }
+    return NULL;
+}
+
+static int catpp_wait_code(int rc) {
+    if (rc == -1) { return -1; }
+#ifdef _WIN32
+    return rc;
+#else
+    return (rc >> 8) & 0xff;
+#endif
+}
+
+/* Runs a shell command in `cwd` (when not NULL), redirecting standard output
+ * and standard error to the given paths. Git prompt environment variables are
+ * set so a command never waits for credentials. Returns the exit code, or -1
+ * when the command could not start. */
+static int catpp_run_capture(const char* cwd, const char* command, const char* out_path, const char* err_path) {
+    char old[4096];
+    char* full;
+    size_t need;
+    int rc;
+    char* qout;
+    char* qerr;
+    if (command == NULL || out_path == NULL || err_path == NULL) { return -1; }
+    old[0] = '\0';
+    if (cwd != NULL && cwd[0] != '\0') {
+#ifdef _WIN32
+        if (_getcwd(old, sizeof(old)) == NULL) { old[0] = '\0'; }
+        if (_chdir(cwd) != 0) { return -1; }
+#else
+        if (getcwd(old, sizeof(old)) == NULL) { old[0] = '\0'; }
+        if (chdir(cwd) != 0) { return -1; }
+#endif
+    }
+    qout = catpp_shell_quote(out_path);
+    qerr = catpp_shell_quote(err_path);
+    if (qout == NULL || qerr == NULL) { free(qout); free(qerr); if (old[0] != '\0') { chdir(old); } return -1; }
+    need = strlen(command) + strlen(qout) + strlen(qerr) + 320;
+    full = (char*)malloc(need);
+    if (full == NULL) { free(qout); free(qerr); if (old[0] != '\0') { chdir(old); } return -1; }
+#ifdef _WIN32
+    snprintf(full, need, "set \"GIT_TERMINAL_PROMPT=0\" && set \"GCM_INTERACTIVE=never\" && set \"GIT_ASKPASS=echo\" && %s > %s 2> %s", command, qout, qerr);
+#else
+    snprintf(full, need, "GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never GIT_ASKPASS=echo GIT_SSH_COMMAND='ssh -o BatchMode=yes' %s > %s 2> %s", command, qout, qerr);
+#endif
+    fflush(stdout);
+    fflush(stderr);
+    rc = system(full);
+    free(full);
+    free(qout);
+    free(qerr);
+    if (old[0] != '\0') {
+#ifdef _WIN32
+        _chdir(old);
+#else
+        chdir(old);
+#endif
+    }
+    return catpp_wait_code(rc);
+}
+
+/* Runs a shell command in `cwd` with inherited standard streams. */
+static int catpp_run_shell(const char* cwd, const char* command) {
+    char old[4096];
+    int rc;
+    if (command == NULL) { return -1; }
+    old[0] = '\0';
+    if (cwd != NULL && cwd[0] != '\0') {
+#ifdef _WIN32
+        if (_getcwd(old, sizeof(old)) == NULL) { old[0] = '\0'; }
+        if (_chdir(cwd) != 0) { return -1; }
+#else
+        if (getcwd(old, sizeof(old)) == NULL) { old[0] = '\0'; }
+        if (chdir(cwd) != 0) { return -1; }
+#endif
+    }
+    fflush(stdout);
+    fflush(stderr);
+    rc = system(command);
+    if (old[0] != '\0') {
+#ifdef _WIN32
+        _chdir(old);
+#else
+        chdir(old);
+#endif
+    }
+    return catpp_wait_code(rc);
+}
+
+/* Removes a directory tree. Returns 0 on success, nonzero otherwise. */
+static int catpp_remove_tree(const char* path) {
+    char* q;
+    char* cmd;
+    size_t need;
+    int rc;
+    if (path == NULL) { return -1; }
+    q = catpp_shell_quote(path);
+    if (q == NULL) { return -1; }
+#ifdef _WIN32
+    need = strlen(q) + 64;
+    cmd = (char*)malloc(need);
+    if (cmd == NULL) { free(q); return -1; }
+    snprintf(cmd, need, "cmd /c rmdir /s /q %s >nul 2>nul", q);
+#else
+    need = strlen(q) + 32;
+    cmd = (char*)malloc(need);
+    if (cmd == NULL) { free(q); return -1; }
+    snprintf(cmd, need, "rm -rf -- %s", q);
+#endif
+    rc = system(cmd);
+    free(cmd);
+    free(q);
+    return catpp_wait_code(rc);
+}
+
+/* Moves a directory to a destination that must not exist. Returns 0 on ok. */
+static int catpp_move_dir(const char* from, const char* to) {
+    if (from == NULL || to == NULL) { return -1; }
+#ifdef _WIN32
+    return MoveFileExA(from, to, 0UL) ? 0 : -1;
+#else
+    return rename(from, to) == 0 ? 0 : -1;
+#endif
+}
+
 /* Returns the next name of a list from catpp_list_dirs/files as new malloc
  * memory and moves *pos forward. NULL at the end. */
 static char* catpp_list_next(char* list, int* pos) {
@@ -598,17 +871,64 @@ static int catpp_files_equal(const char* a, const char* b) {
     fclose(fb);
     return eq;
 }
-/* Runs `"<exe>" "<xpp>" <args> [< "<in>"] > "<out>" 2> "<err>"` through the
- * system shell and returns its exit code, or -1 when it could not start.
- * in_path may be NULL; when set, its bytes go to the standard input. */
+/* Runs `"<exe>" <args-with-file>` through the system shell and returns its exit
+ * code, or -1 when it could not start. `args` is the full command line after
+ * the executable. `{file}` is replaced by the quoted input path; without it the
+ * quoted input path is appended. Fileless commands (help, version, explain,
+ * lsp, clean) are passed as written. in_path may be NULL; when set, its bytes
+ * go to the standard input. */
+static int catpp_test_no_file(const char* s) {
+    if (strcmp(s, "help") == 0 || strncmp(s, "help ", 5) == 0 || strcmp(s, "version") == 0 || strcmp(s, "clean") == 0 || strcmp(s, "lsp") == 0) { return 1; }
+    if (strncmp(s, "explain ", 8) == 0) { return 1; }
+    if (strncmp(s, "new", 3) == 0 && (s[3] == '\0' || s[3] == ' ')) { return 1; }
+    if (strncmp(s, "init", 4) == 0 && (s[4] == '\0' || s[4] == ' ')) { return 1; }
+    if (strncmp(s, "add", 3) == 0 && (s[3] == '\0' || s[3] == ' ')) { return 1; }
+    if (strncmp(s, "remove", 6) == 0 && (s[6] == '\0' || s[6] == ' ')) { return 1; }
+    if (strncmp(s, "update", 6) == 0 && (s[6] == '\0' || s[6] == ' ')) { return 1; }
+    if (strncmp(s, "task", 4) == 0 && (s[4] == '\0' || s[4] == ' ')) { return 1; }
+    if (strncmp(s, "doc", 3) == 0 && (s[3] == '\0' || s[3] == ' ')) { return 1; }
+    if (strncmp(s, "guide", 5) == 0 && (s[5] == '\0' || s[5] == ' ')) { return 1; }
+    return 0;
+}
 static int catpp_run_test(const char* exe, const char* xpp, const char* args, const char* in_path, const char* out_path, const char* err_path) {
     size_t n;
     char* cmd;
     char* envline;
+    char* argbuf;
+    const char* raw;
     int rc;
     if (exe == NULL || xpp == NULL || out_path == NULL || err_path == NULL) {
         return -1;
     }
+    raw = args ? args : "";
+    argbuf = (char*)malloc(strlen(raw) * 2 + strlen(xpp) * 3 + 64);
+    if (argbuf == NULL) {
+        return -1;
+    }
+    argbuf[0] = '\0';
+    if (catpp_test_no_file(raw)) {
+        strcpy(argbuf, raw);
+    } else {
+        const char* p = raw;
+        const char* q;
+        int used = 0;
+        while ((q = strstr(p, "{file}")) != NULL) {
+            size_t k = (size_t)(q - p);
+            strncat(argbuf, p, k);
+            strcat(argbuf, "\"");
+            strcat(argbuf, xpp);
+            strcat(argbuf, "\"");
+            p = q + 6;
+            used = 1;
+        };
+        strcat(argbuf, p);
+        if (!used) {
+            if (argbuf[0] != '\0') { strcat(argbuf, " "); }
+            strcat(argbuf, "\"");
+            strcat(argbuf, xpp);
+            strcat(argbuf, "\"");
+        };
+    };
     envline = NULL;
     {
         char envpath[2048];
@@ -621,7 +941,7 @@ static int catpp_run_test(const char* exe, const char* xpp, const char* args, co
             if (catpp_file_exists(envpath)) { envline = catpp_read_trimmed(envpath); }
         };
     };
-    n = strlen(exe) + strlen(xpp) + strlen(args ? args : "") + strlen(out_path) + strlen(err_path) + 64;
+    n = strlen(exe) + strlen(argbuf) + strlen(out_path) + strlen(err_path) + 64;
     if (in_path != NULL) {
         n += strlen(in_path) + 16;
     }
@@ -630,6 +950,7 @@ static int catpp_run_test(const char* exe, const char* xpp, const char* args, co
     }
     cmd = (char*)malloc(n + 512);
     if (cmd == NULL) {
+        free(argbuf);
         return -1;
     }
 #ifdef _WIN32
@@ -638,6 +959,7 @@ static int catpp_run_test(const char* exe, const char* xpp, const char* args, co
         char* win_exe = (char*)malloc(strlen(exe) + 1);
         if (win_exe == NULL) {
             free(cmd);
+            free(argbuf);
             return -1;
         }
         strcpy(win_exe, exe);
@@ -650,34 +972,36 @@ static int catpp_run_test(const char* exe, const char* xpp, const char* args, co
          * quote, so the whole command is wrapped in one extra pair. */
         if (envline != NULL) {
             if (in_path != NULL) {
-                snprintf(cmd, n + 512, "set \"%s\" && \"%s\" \"%s\" %s < \"%s\" > \"%s\" 2> \"%s\"", envline, win_exe, xpp, args ? args : "", in_path, out_path, err_path);
+                snprintf(cmd, n + 512, "set \"%s\" && \"%s\" %s < \"%s\" > \"%s\" 2> \"%s\"", envline, win_exe, argbuf, in_path, out_path, err_path);
             } else {
-                snprintf(cmd, n + 512, "set \"%s\" && \"%s\" \"%s\" %s > \"%s\" 2> \"%s\"", envline, win_exe, xpp, args ? args : "", out_path, err_path);
+                snprintf(cmd, n + 512, "set \"%s\" && \"%s\" %s > \"%s\" 2> \"%s\"", envline, win_exe, argbuf, out_path, err_path);
             }
         } else if (in_path != NULL) {
-            snprintf(cmd, n + 512, "\"\"%s\" \"%s\" %s < \"%s\" > \"%s\" 2> \"%s\"\"", win_exe, xpp, args ? args : "", in_path, out_path, err_path);
+            snprintf(cmd, n + 512, "\"\"%s\" %s < \"%s\" > \"%s\" 2> \"%s\"\"", win_exe, argbuf, in_path, out_path, err_path);
         } else {
-            snprintf(cmd, n + 512, "\"\"%s\" \"%s\" %s > \"%s\" 2> \"%s\"\"", win_exe, xpp, args ? args : "", out_path, err_path);
+            snprintf(cmd, n + 512, "\"\"%s\" %s > \"%s\" 2> \"%s\"\"", win_exe, argbuf, out_path, err_path);
         }
         free(win_exe);
     }
 #else
     if (envline != NULL) {
         if (in_path != NULL) {
-            snprintf(cmd, n + 512, "%s \"%s\" \"%s\" %s < \"%s\" > \"%s\" 2> \"%s\"", envline, exe, xpp, args ? args : "", in_path, out_path, err_path);
+            snprintf(cmd, n + 512, "%s \"%s\" %s < \"%s\" > \"%s\" 2> \"%s\"", envline, exe, argbuf, in_path, out_path, err_path);
         } else {
-            snprintf(cmd, n + 512, "%s \"%s\" \"%s\" %s > \"%s\" 2> \"%s\"", envline, exe, xpp, args ? args : "", out_path, err_path);
+            snprintf(cmd, n + 512, "%s \"%s\" %s > \"%s\" 2> \"%s\"", envline, exe, argbuf, out_path, err_path);
         }
     } else if (in_path != NULL) {
-        snprintf(cmd, n + 512, "\"%s\" \"%s\" %s < \"%s\" > \"%s\" 2> \"%s\"", exe, xpp, args ? args : "", in_path, out_path, err_path);
+        snprintf(cmd, n + 512, "\"%s\" %s < \"%s\" > \"%s\" 2> \"%s\"", exe, argbuf, in_path, out_path, err_path);
     } else {
-        snprintf(cmd, n + 512, "\"%s\" \"%s\" %s > \"%s\" 2> \"%s\"", exe, xpp, args ? args : "", out_path, err_path);
+        snprintf(cmd, n + 512, "\"%s\" %s > \"%s\" 2> \"%s\"", exe, argbuf, out_path, err_path);
     }
 #endif
     rc = system(cmd);
     free(cmd);
+    free(argbuf);
     free(envline);
     return rc;
 }
 
+#include "project.h"
 #endif

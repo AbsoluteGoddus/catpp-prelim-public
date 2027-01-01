@@ -1,0 +1,1733 @@
+// Catpp v0 flow IR lowering: statement lowering helper class.
+// Part of module irlower (spec/ir.md version 3).
+
+pub module irlower {
+    @static_root: true;
+
+pub class StmtLower {
+        public:
+    Lower* l;
+
+    void lower_block(u32 block_id) {
+        using this;
+        ast::AstUnit* u = this.l->unit;
+        ast::AstNode* b = u->get(block_id);
+        if b == null { return; };
+        let bumped = false;
+        let hard_bump = false;
+        if b->flags.is_safe || b->flags.is_proof {
+            this.l->safe_depth = this.l->safe_depth + 1;
+            bumped = true;
+        };
+        if b->flags.is_safe {
+            this.l->hard_safe_depth = this.l->hard_safe_depth + 1;
+            hard_bump = true;
+        };
+        usize save = this.l->locals_len;
+        u32 ch = b->first_child;
+        while ch != 0 && !this.l->failed {
+            if this.l->cur_term { break; };
+            ast::AstNode* cn = u->get(ch);
+            if cn == null { break; };
+            u32 nx = cn->next_sibling;
+            this.lower_stmt(ch);
+            ch = nx;
+        };
+        if !this.l->cur_term && ir::is_none(this.l->exit_block) && this.l->has_drops_down_to(save) {
+            u32 cont = this.l->new_block(this.l->cur_fn);
+            if this.l->emit_drops_down_to(save, cont, b->span) {
+                this.l->cur_block = cont;
+                this.l->cur_term = false;
+            };
+        };
+        if ir::is_none(this.l->exit_block) { this.l->locals_len = save; };
+        if bumped { this.l->safe_depth = this.l->safe_depth - 1; };
+        if hard_bump { this.l->hard_safe_depth = this.l->hard_safe_depth - 1; };
+    };
+
+    void lower_let(ast::AstUnit* u, ast::AstNode* n) {
+        using this;
+        u32 ty = ir::none();
+        u32 init = n->first_child;
+        libAether::TL::String::View ttext = trim_sv(n->text2);
+        let closure_brace_t = false;
+        if ttext.length > 0 {
+            if this.l->types_places.is_closure_type_text(ttext) {
+                closure_brace_t = true;
+            } else {
+                ty = this.l->types_places.resolve_type_text(u, ttext, n->span);
+                if this.l->failed { return; };
+            };
+        };
+        Val iv;
+        let has_iv = init != 0;
+        if has_iv {
+            if closure_brace_t && ir::is_none(ty) {
+                ast::AstNode* in0 = u->get(init);
+                if in0 != null && in0->kind == ast::NodeKind::Lambda {
+                    LambdaEnt le0;
+                    if (this.l->exprs.prepare_lambda(init, le0)) {
+                        if !ir::is_none(le0.closure_ty) { ty = le0.closure_ty; }
+                        else { ty = le0.fnptr_ty; };
+                    };
+                };
+                if ir::is_none(ty) {
+                    ty = this.l->exprs.peek_type(init, ir::none());
+                };
+                if ir::is_none(ty) {
+                    this.l->err_unsup(n->span, libAether::v0::str::from_cstr("closure type has no matching closure value"));
+                    return;
+                };
+            };
+            if ttext.length == 0 && ir::is_none(ty) {
+                i64 uv = 0;
+                if this.l->exprs.untyped_int_value(init, uv) { ty = this.l->exprs.smallest_untyped_int_type(uv); };
+            };
+            u32 hint = ty;
+            if ir::is_none(hint) {
+                ast::AstNode* in0 = u->get(init);
+                if in0 != null && in0->kind == ast::NodeKind::Lambda {
+                    LambdaEnt le0;
+                    if (this.l->exprs.prepare_lambda(init, le0)) {
+                        if !ir::is_none(le0.closure_ty) { hint = le0.closure_ty; } else { hint = le0.fnptr_ty; };
+                    };
+                } else {
+                    hint = this.l->exprs.peek_type(init, ir::none());
+                };
+                if ir::is_none(hint) {
+                    this.l->err_unsup(n->span, libAether::v0::str::from_cstr("local declaration with an unknown initializer type"));
+                    return;
+                };
+                ty = hint;
+            };
+            if this.l->types_places.is_var_like_ty(ty) {
+                ast::AstNode* inlit = u->get(init);
+                if inlit != null {
+                    if inlit->kind == ast::NodeKind::IntLit || (inlit->kind == ast::NodeKind::Unary && view_eq_cstr(trim_sv(inlit->text), "-")) {
+                        hint = this.l->types_places.ensure_simple_type(ir::TypeKind::TK_I64);
+                    } else if inlit->kind == ast::NodeKind::FloatLit {
+                        hint = this.l->types_places.ensure_simple_type(ir::TypeKind::TK_F64);
+                    };
+                };
+            };
+            let copy_init_done = false;
+            if !ir::is_none(ty) && this.l->types_places.is_struct_ty(ty) && !this.l->types_places.is_ref_ty(ty) && this.l->exprs.arg_is_copy_expr(init, ty) {
+                u32 cfn = this.l->exprs.copy_ctor_fn_for_ty(ty);
+                if !ir::is_none(cfn) {
+                    iv = this.l->exprs.lower_copy_ctor_value(cfn, ty, init, n->span);
+                    copy_init_done = true;
+                };
+            };
+            if !copy_init_done { iv = this.l->exprs.lower_expr(init, hint); };
+            if this.l->failed { return; };
+            {
+                ast::AstNode* inlit = u->get(init);
+                if inlit != null && inlit->kind == ast::NodeKind::StringLit && this.l->types_places.is_struct_ty(ty) {
+                    u32 si0 = this.l->types_places.struct_index_of_ty(ty);
+                    if !ir::is_none(si0) && si0 < this.l->structs_len && view_eq_cstr(this.l->structs[usize(si0)].name, "str") {
+                        u32 c8t = this.l->types_places.ensure_simple_type(ir::TypeKind::TK_C8);
+                        u32 c8p = this.l->types_places.type_ptr_of(c8t);
+                        Val pv = this.l->types_places.var_cstr_val(inlit->text2);
+                        if pv.ty != c8p { pv = this.l->exprs.lower_cast(c8p, pv, n->span); };
+                        u32 u64t = this.l->types_places.ensure_simple_type(ir::TypeKind::TK_U64);
+                        Val lv = this.l->const_int_val(u64t, i64(inlit->text2.length));
+                        Val* vals = libAether::v0::alloc::arena_alloc_type<Val>(*this.l->a, 3);
+                        if vals != null {
+                            vals[0] = pv;
+                            vals[1] = lv;
+                            iv = this.l->exprs.make_aggregate_temp(ty, ir::none(), vals, 2, n->span);
+                        };
+                    };
+                };
+            };
+            if iv.ty != ty && this.l->types_places.is_ref_ty(ty) {
+                ast::AstNode* in1 = u->get(init);
+                if in1 != null && (in1->kind == ast::NodeKind::Ident || in1->kind == ast::NodeKind::Member || in1->kind == ast::NodeKind::Index || in1->kind == ast::NodeKind::Unary || in1->kind == ast::NodeKind::This || in1->kind == ast::NodeKind::Path) {
+                    ir::IrPlace rp;
+                    u32 rpty = ir::none();
+                    if this.l->types_places.lower_place(init, rp, rpty) {
+                        if rpty == this.l->m->types[usize(ty)].data {
+                            ir::IrRvalue rr = ir::rvalue_empty(ir::RvalueKind::RK_Ref);
+                            rr.a = ir::operand_copy(rp);
+                            rr.ref_mode = ir::RefMode::RM_Shared;
+                            if this.l->m->types[usize(ty)].ref_mut { rr.ref_mode = ir::RefMode::RM_Mut; };
+                            iv = this.l->make_temp_assign(ty, rr, n->span);
+                        };
+                    };
+                };
+            };
+            if iv.ty != ty && !ir::is_none(ty) && this.l->types_places.is_ref_ty(iv.ty) && !this.l->types_places.is_ref_ty(ty) && this.l->m->types[usize(iv.ty)].data == ty {
+                iv = this.l->exprs.deref_ref_result_val(iv, n->span);
+                if this.l->failed { return; };
+            };
+            if iv.ty != ty {
+                if ttext.length == 0 { ty = iv.ty; }
+                else if this.l->exprs.can_implicit_convert(iv.ty, ty) {
+                    if this.l->types_places.is_var_like_ty(ty) {
+                        libAether::TL::String::View vtn = empty_sv();
+                        if this.l->types_places.var_tname_from_ast(u, init, vtn) { this.l->var_box_tname = vtn; this.l->var_box_tname_use = true; };
+                    };
+                    iv = this.l->exprs.implicit_convert(iv, ty, n->span);
+                    this.l->var_box_tname_use = false;
+                    if this.l->failed { return; };
+                } else {
+                    this.l->err_unsup(n->span, libAether::v0::str::from_cstr("implicit local initializer conversion"));
+                    return;
+                };
+            };
+        };
+        if ir::is_none(ty) {
+            this.l->err_unsup(n->span, libAether::v0::str::from_cstr("local declaration without a type or initializer"));
+            return;
+        };
+        this.l->types_places.add_local_name(n->text, ty, true, n->span);
+        if this.l->locals_len > 0 {
+            let lsi = this.l->locals_len - 1;
+            let lsf = text_is_safe_type(ttext) || (ttext.length == 0 && has_iv && this.l->types_places.safe_expr(init, 0));
+            this.l->locals[usize(lsi)].safe = lsf;
+            if lsf {
+                ir::IrFunction lf = this.l->m->functions[usize(this.l->cur_fn)];
+                u32 ll = this.l->locals[usize(lsi)].local;
+                if ll < lf.locals.count {
+                    u32 lat = lf.locals.off + ll;
+                    ir::IrLocal loc = this.l->m->locals[usize(lat)];
+                    loc.safe = true;
+                    this.l->m->locals[usize(lat)] = loc;
+                };
+            };
+        };
+        if has_iv {
+            i32 li = this.l->types_places.find_local(n->text);
+            if li < 0 { return; };
+            ir::IrInst i0 = ir::inst_empty(ir::InstKind::IK_Assign);
+            i0.place = ir::place_local(this.l->locals[usize(li)].local);
+            i0.rvalue = ir::rvalue_use(this.l->use_operand(iv.op));
+            this.l->emit_raw(this.l->cur_block, i0, n->span);
+            if this.l->types_places.is_var_like_ty(ty) {
+                ast::AstNode* inmv = u->get(init);
+                if inmv != null && inmv->kind == ast::NodeKind::Ident {
+                    ir::IrPlace sp0;
+                    u32 spty0 = ir::none();
+                    if this.l->types_places.lower_place(init, sp0, spty0) && this.l->types_places.is_var_like_ty(spty0) {
+                        this.l->types_places.place_append_proj(sp0, ir::projection_field(0));
+                        ir::IrInst z0i = ir::inst_empty(ir::InstKind::IK_Assign);
+                        z0i.place = sp0;
+                        ir::IrValue zv;
+                        zv.type = this.l->types_places.ensure_simple_type(ir::TypeKind::TK_U64); zv.kind = ir::ValueKind::VK_Int; zv.int_val = 0; zv.float_val = 0.0; zv.str_val = ir::none(); zv.bool_val = false;
+                        u32 zvi = (*this.l->m).add_value(*this.l->a, zv);
+                        z0i.rvalue = ir::rvalue_use(ir::operand_const(zvi));
+                        this.l->emit_raw(this.l->cur_block, z0i, n->span);
+                    };
+                };
+            };
+        };
+    };
+
+    void lower_assign(ast::AstUnit* u, ast::AstNode* n) {
+        using this;
+        ast::AstNode* ln = u->get(n->first_child);
+        u32 rid = 0;
+        if ln != null { rid = ln->next_sibling; };
+        if ln == null || rid == 0 {
+            this.l->err_unsup(n->span, libAether::v0::str::from_cstr("assignment without two operands"));
+            return;
+        };
+        libAether::TL::String::View op0 = trim_sv(n->text);
+        if view_eq_cstr(op0, "=") {
+            ast::AstNode* lnn = u->get(n->first_child);
+            if lnn != null && (lnn->kind == ast::NodeKind::Member || lnn->kind == ast::NodeKind::Index) {
+                let dyn_set = false;
+                let is_idx_set = false;
+                libAether::TL::String::View keytxt = empty_sv();
+                u32 keyid = 0;
+                if lnn->kind == ast::NodeKind::Member {
+                    if !view_eq_cstr(trim_sv(lnn->text), "id") { keytxt = lnn->text; };
+                };
+                u32 bid = lnn->first_child;
+                if lnn->kind == ast::NodeKind::Member && keytxt.length == 0 {
+                    dyn_set = false;
+                } else if bid != 0 {
+                    u32 bty0 = this.l->exprs.peek_type(bid, ir::none());
+                    if this.l->types_places.is_var_like_ty(bty0) {
+                        dyn_set = true;
+                        if lnn->kind == ast::NodeKind::Index {
+                            is_idx_set = true;
+                            ast::AstNode* bn0 = u->get(bid);
+                            if bn0 != null { keyid = bn0->next_sibling; };
+                        };
+                    };
+                };
+                if dyn_set && !is_idx_set {
+                    Val bv = this.l->exprs.lower_expr(bid, ir::none());
+                    if this.l->failed { return; };
+                    u32 rnid0 = rid;
+                    ast::AstNode* rn0 = u->get(rnid0);
+                    u32 rhint = ir::none();
+                    if rn0 != null {
+                        if rn0->kind == ast::NodeKind::IntLit || (rn0->kind == ast::NodeKind::Unary && view_eq_cstr(trim_sv(rn0->text), "-")) {
+                            rhint = this.l->types_places.ensure_simple_type(ir::TypeKind::TK_I64);
+                        } else if rn0->kind == ast::NodeKind::FloatLit {
+                            rhint = this.l->types_places.ensure_simple_type(ir::TypeKind::TK_F64);
+                        };
+                    };
+                    Val rv0 = this.l->exprs.lower_expr(rnid0, rhint);
+                    if this.l->failed { return; };
+                    let rv_was_var = this.l->types_places.is_var_like_ty(rv0.ty);
+                    if !rv_was_var { rv0 = this.l->types_places.var_box_value(rv0, bv.ty, n->span); };
+                    Val keyv = this.l->types_places.var_cstr_val(keytxt);
+                    this.l->types_places.var_set_key(bv, keyv, rv0, n->span);
+                    if rv_was_var {
+                        ast::AstNode* rnm0 = u->get(rid);
+                        if rnm0 != null && rnm0->kind == ast::NodeKind::Ident {
+                            ir::IrPlace ssp; u32 ssty0 = ir::none();
+                            if this.l->types_places.lower_place(rid, ssp, ssty0) && this.l->types_places.is_var_like_ty(ssty0) {
+                                this.l->types_places.place_append_proj(ssp, ir::projection_field(0));
+                                ir::IrInst z0i2 = ir::inst_empty(ir::InstKind::IK_Assign);
+                                z0i2.place = ssp;
+                                z0i2.rvalue = ir::rvalue_use(ir::operand_const((*this.l->m).add_value(*this.l->a, ir::value_int(this.l->types_places.ensure_simple_type(ir::TypeKind::TK_U64), 0))));
+                                this.l->emit_raw(this.l->cur_block, z0i2, n->span);
+                            };
+                        };
+                    };
+                    return;
+                };
+                if dyn_set && is_idx_set {
+                    Val bv = this.l->exprs.lower_expr(bid, ir::none());
+                    if this.l->failed { return; };
+                    Val keyv;
+                    ast::AstNode* ix0 = u->get(keyid);
+                    if ix0 != null && ix0->kind == ast::NodeKind::StringLit { keyv = this.l->types_places.var_cstr_val(ix0->text2); }
+                    else { keyv = this.l->exprs.lower_expr(keyid, this.l->types_places.type_ptr_of(this.l->types_places.ensure_simple_type(ir::TypeKind::TK_C8))); };
+                    if this.l->failed { return; };
+                    ast::AstNode* rn0 = u->get(rid);
+                    u32 rhint = ir::none();
+                    if rn0 != null {
+                        if rn0->kind == ast::NodeKind::IntLit || (rn0->kind == ast::NodeKind::Unary && view_eq_cstr(trim_sv(rn0->text), "-")) {
+                            rhint = this.l->types_places.ensure_simple_type(ir::TypeKind::TK_I64);
+                        } else if rn0->kind == ast::NodeKind::FloatLit {
+                            rhint = this.l->types_places.ensure_simple_type(ir::TypeKind::TK_F64);
+                        };
+                    };
+                    Val rv0 = this.l->exprs.lower_expr(rid, rhint);
+                    if this.l->failed { return; };
+                    let rv_was_var2 = this.l->types_places.is_var_like_ty(rv0.ty);
+                    if !rv_was_var2 { rv0 = this.l->types_places.var_box_value(rv0, bv.ty, n->span); };
+                    this.l->types_places.var_set_key(bv, keyv, rv0, n->span);
+                    if rv_was_var2 {
+                        ast::AstNode* rnm2 = u->get(rid);
+                        if rnm2 != null && rnm2->kind == ast::NodeKind::Ident {
+                            ir::IrPlace ssp2; u32 ssty2 = ir::none();
+                            if this.l->types_places.lower_place(rid, ssp2, ssty2) && this.l->types_places.is_var_like_ty(ssty2) {
+                                this.l->types_places.place_append_proj(ssp2, ir::projection_field(0));
+                                ir::IrInst z0i3 = ir::inst_empty(ir::InstKind::IK_Assign);
+                                z0i3.place = ssp2;
+                                z0i3.rvalue = ir::rvalue_use(ir::operand_const((*this.l->m).add_value(*this.l->a, ir::value_int(this.l->types_places.ensure_simple_type(ir::TypeKind::TK_U64), 0))));
+                                this.l->emit_raw(this.l->cur_block, z0i3, n->span);
+                            };
+                        };
+                    };
+                    return;
+                };
+            };
+        };
+        if this.l->checked_index && view_eq_cstr(trim_sv(n->text), "=") {
+            Val ures;
+            ast::AstNode* lhsn0 = u->get(n->first_child);
+            u32 aid0 = n->first_child;
+            if lhsn0 != null { aid0 = lhsn0->parent; };
+            if this.l->exprs.try_lower_checked_user_index_assign(u, aid0, ures) { return; };
+            ast::AstNode* cln = u->get(n->first_child);
+            if cln != null {
+                ast::AstNode* ctn = cln;
+                if cln->kind == ast::NodeKind::Unary && cln->first_child != 0 { ctn = u->get(cln->first_child); };
+                if ctn != null && ctn->kind == ast::NodeKind::Index {
+                    u32 cbt = this.l->exprs.peek_type(ctn->first_child, ir::none());
+                    if cbt < this.l->m->types_len && this.l->m->types[usize(cbt)].kind == ir::TypeKind::TK_Array {
+                        let cv = this.l->exprs.lower_checked_index_assign(u, cln->parent);
+                        if this.l->failed { return; };
+                        let _cv = cv;
+                        return;
+                    };
+                };
+            };
+        };
+        ir::IrPlace p;
+        u32 pty = ir::none();
+        if !this.l->types_places.lower_place(n->first_child, p, pty) { return; };
+        if this.l->types_places.is_ref_ty(pty) {
+            this.l->types_places.place_append_proj(p, ir::projection_deref());
+            pty = this.l->m->types[usize(pty)].data;
+        };
+        libAether::TL::String::View op = trim_sv(n->text);
+        if view_eq_cstr(op, "=") {
+            Val rv;
+            ast::AstNode* rn = u->get(rid);
+            if rn != null && !ir::is_none(pty) && this.l->types_places.is_struct_ty(pty) && !this.l->types_places.is_ref_ty(pty) && this.l->exprs.arg_is_copy_expr(rid, pty) {
+                u32 cfn = this.l->exprs.copy_ctor_fn_for_ty(pty);
+                if !ir::is_none(cfn) {
+                    ast::AstNode* lnr = u->get(n->first_child);
+                    if lnr != null && lnr->kind == ast::NodeKind::Ident && rn->kind == ast::NodeKind::Ident && view_eq(lnr->text, rn->text) { return; };
+                    if pty < this.l->m->types_len && !ir::is_none(this.l->m->types[usize(pty)].drop) {
+                        u32 cont = this.l->new_block(this.l->cur_fn);
+                        ir::IrInst di = ir::inst_empty(ir::InstKind::IK_Drop);
+                        di.place = p;
+                        di.target = cont;
+                        this.l->emit_raw(this.l->cur_block, di, n->span);
+                        this.l->cur_term = true;
+                        this.l->cur_block = cont;
+                        this.l->cur_term = false;
+                    };
+                    Val cv = this.l->exprs.lower_copy_ctor_value(cfn, pty, rid, n->span);
+                    if this.l->failed { return; };
+                    ir::IrInst ai = ir::inst_empty(ir::InstKind::IK_Assign);
+                    ai.place = p;
+                    ai.rvalue = ir::rvalue_use(this.l->use_operand(cv.op));
+                    this.l->emit_raw(this.l->cur_block, ai, n->span);
+                    return;
+                };
+            };
+            if rn != null && rn->kind == ast::NodeKind::Assign && view_eq_cstr(trim_sv(rn->text), "=") {
+                this.lower_assign(u, rn);
+                if this.l->failed { return; };
+                ast::AstNode* rln = u->get(rn->first_child);
+                if rln == null { this.l->err_unsup(rn->span, libAether::v0::str::from_cstr("assignment without two operands")); return; };
+                ir::IrPlace rp;
+                u32 rpty = ir::none();
+                if !this.l->types_places.lower_place(rn->first_child, rp, rpty) { return; };
+                rv.op = ir::operand_copy(rp);
+                rv.ty = rpty;
+            } else {
+                rv = this.l->exprs.lower_expr(rid, pty);
+            };
+            if this.l->failed { return; };
+            if rv.ty != pty && this.l->types_places.is_ref_ty(rv.ty) && !this.l->types_places.is_ref_ty(pty) && this.l->m->types[usize(rv.ty)].data == pty {
+                rv = this.l->exprs.deref_ref_result_val(rv, n->span);
+                if this.l->failed { return; };
+            };
+            if rv.ty != pty {
+                if this.l->exprs.can_implicit_convert(rv.ty, pty) {
+                    rv = this.l->exprs.implicit_convert(rv, pty, n->span);
+                    if this.l->failed { return; };
+                } else {
+                    this.l->err_unsup(n->span, libAether::v0::str::from_cstr("implicit assignment conversion"));
+                    return;
+                };
+            };
+            if !ir::is_none(pty) && pty < this.l->m->types_len && !ir::is_none(this.l->m->types[usize(pty)].drop) {
+                u32 cont = this.l->new_block(this.l->cur_fn);
+                ir::IrInst di = ir::inst_empty(ir::InstKind::IK_Drop);
+                di.place = p;
+                di.target = cont;
+                this.l->emit_raw(this.l->cur_block, di, n->span);
+                this.l->cur_term = true;
+                this.l->cur_block = cont;
+                this.l->cur_term = false;
+            };
+            ir::IrInst i0 = ir::inst_empty(ir::InstKind::IK_Assign);
+            i0.place = p;
+            i0.rvalue = ir::rvalue_use(this.l->use_operand(rv.op));
+            this.l->emit_raw(this.l->cur_block, i0, n->span);
+            if this.l->types_places.is_var_like_ty(pty) {
+                ast::AstNode* rn0 = u->get(rid);
+                if rn0 != null && rn0->kind == ast::NodeKind::Ident {
+                    ir::IrPlace sp0;
+                    u32 spty0 = ir::none();
+                    if this.l->types_places.lower_place(rid, sp0, spty0) && this.l->types_places.is_var_like_ty(spty0) {
+                        this.l->types_places.place_append_proj(sp0, ir::projection_field(0));
+                        ir::IrInst z0i = ir::inst_empty(ir::InstKind::IK_Assign);
+                        z0i.place = sp0;
+                        z0i.rvalue = ir::rvalue_use(ir::operand_const((*this.l->m).add_value(*this.l->a, ir::value_int(this.l->types_places.ensure_simple_type(ir::TypeKind::TK_U64), 0))));
+                        this.l->emit_raw(this.l->cur_block, z0i, n->span);
+                    };
+                };
+            };
+            return;
+        };
+        // Compound assignment: strip the trailing '='.
+        if op.length < 2 || u8(op.data[op.length - 1])! != 61 {
+            this.l->err_unsup(n->span, libAether::v0::str::from_cstr("this assignment operator"));
+            return;
+        };
+        libAether::TL::String::View bop = trim_sv(libAether::v0::str::slice(op, 0, op.length - 1));
+        Val lv;
+        lv.op = ir::operand_copy(p);
+        lv.ty = pty;
+        Val rv = this.l->exprs.lower_expr(rid, pty);
+        if this.l->failed { return; };
+        if rv.ty != pty && this.l->types_places.is_ref_ty(rv.ty) && !this.l->types_places.is_ref_ty(pty) && this.l->m->types[usize(rv.ty)].data == pty {
+            rv = this.l->exprs.deref_ref_result_val(rv, n->span);
+            if this.l->failed { return; };
+        };
+        if rv.ty != pty {
+            if this.l->exprs.can_implicit_convert(rv.ty, pty) {
+                rv = this.l->exprs.implicit_convert(rv, pty, n->span);
+                if this.l->failed { return; };
+            } else {
+                this.l->err_unsup(n->span, libAether::v0::str::from_cstr("implicit compound assignment conversion"));
+                return;
+            };
+        };
+        ir::RvalueKind rk = ir::RvalueKind::RK_Add;
+        if view_eq_cstr(bop, "+") { rk = ir::RvalueKind::RK_Add; }
+        else if view_eq_cstr(bop, "-") { rk = ir::RvalueKind::RK_Sub; }
+        else if view_eq_cstr(bop, "*") { rk = ir::RvalueKind::RK_Mul; }
+        else if view_eq_cstr(bop, "/") { rk = ir::RvalueKind::RK_Div; }
+        else if view_eq_cstr(bop, "%") { rk = ir::RvalueKind::RK_Rem; }
+        else if view_eq_cstr(bop, "&") { rk = ir::RvalueKind::RK_And; }
+        else if view_eq_cstr(bop, "|") { rk = ir::RvalueKind::RK_Or; }
+        else if view_eq_cstr(bop, "^") { rk = ir::RvalueKind::RK_Xor; }
+        else if view_eq_cstr(bop, "<<") { rk = ir::RvalueKind::RK_Shl; }
+        else if view_eq_cstr(bop, ">>") { rk = ir::RvalueKind::RK_Shr; }
+        else {
+            this.l->err_unsup(n->span, libAether::v0::str::from_cstr("this compound assignment operator"));
+            return;
+        };
+        ir::IrRvalue rr = ir::rvalue_binary(rk, lv.op, rv.op);
+        rr.mode = ir::OpMode::OM_Wrap;
+        ir::IrInst i0 = ir::inst_empty(ir::InstKind::IK_Assign);
+        i0.place = p;
+        i0.rvalue = rr;
+        this.l->emit_raw(this.l->cur_block, i0, n->span);
+    };
+
+    Val zero_of(u32 ty, source::Span sp) {
+        using this;
+        if this.l->types_places.is_unit_ty(ty) { return this.l->const_int_val(this.l->types_places.ensure_simple_type(ir::TypeKind::TK_I32), 0); };
+        return this.l->exprs.zero_const(ty, sp);
+    };
+
+    void lower_bv_assign(u32 local, u32 ty, Val v, source::Span sp) {
+        using this;
+        if this.l->types_places.is_unit_ty(ty) { return; };
+        if v.ty != ty {
+            let cok = false;
+            v = this.l->exprs.convert_call_arg(v, ty, sp, cok);
+            if !cok || this.l->failed {
+                this.l->err_unsup(sp, libAether::v0::str::from_cstr("implicit block value conversion"));
+                return;
+            };
+        };
+        ir::IrInst a0 = ir::inst_empty(ir::InstKind::IK_Assign);
+        a0.place = ir::place_local(local);
+        a0.rvalue = ir::rvalue_use(this.l->use_operand(v.op));
+        this.l->emit_raw(this.l->cur_block, a0, sp);
+    };
+
+    void lower_bv_branch(ast::AstUnit* u, u32 branch_id, ast::AstNode* owner, BlockValCtx ctx) {
+        using this;
+        if branch_id != 0 { this.lower_stmt_child(branch_id); };
+        if this.l->failed || this.l->cur_term { return; };
+        let zv = this.zero_of(ctx.result_ty, owner->span);
+        this.lower_bv_assign(ctx.result_local, ctx.result_ty, zv, owner->span);
+        if this.l->failed { return; };
+        this.l->emit_goto(ctx.merge_block, owner->span);
+    };
+
+    Val lower_if_value(ast::AstUnit* u, ast::AstNode* n, u32 want) {
+        using this;
+        ast::AstNode* cn = u->get(n->first_child);
+        if cn == null {
+            this.l->err_unsup(n->span, libAether::v0::str::from_cstr("if without a condition"));
+            return this.zero_of(this.l->types_places.ensure_simple_type(ir::TypeKind::TK_I32), n->span);
+        };
+        u32 then_id = cn->next_sibling;
+        u32 else_id = 0;
+        if then_id != 0 {
+            ast::AstNode* tn = u->get(then_id);
+            if tn != null { else_id = tn->next_sibling; };
+        };
+        u32 rty = want;
+        if ir::is_none(rty) {
+            u32 re = ast::ast_find_return_expr(*u, then_id, 0);
+            if re == 0 { re = ast::ast_find_return_expr(*u, else_id, 0); };
+            if re != 0 { rty = this.l->exprs.peek_type(re, ir::none()); };
+        };
+        if ir::is_none(rty) { rty = this.l->types_places.ensure_simple_type(ir::TypeKind::TK_Unit); };
+        u32 rlocal = this.l->add_temp(rty, n->span);
+        Val cv = this.l->exprs.lower_condition(n->first_child, cn->span);
+        if this.l->failed { return this.zero_of(rty, n->span); };
+        u32 then_b = this.l->new_block(this.l->cur_fn);
+        u32 else_b = ir::none();
+        let has_else = else_id != 0;
+        if has_else { else_b = this.l->new_block(this.l->cur_fn); };
+        u32 merge_b = this.l->new_block(this.l->cur_fn);
+        u32 false_target = merge_b;
+        if has_else { false_target = else_b; };
+        this.l->emit_branch(cv.op, then_b, false_target, n->span);
+        BlockValCtx ctx;
+        ctx.result_ty = rty;
+        ctx.result_local = rlocal;
+        ctx.merge_block = merge_b;
+        ctx.drop_base = this.l->locals_len;
+        this.l->push_bv(ctx);
+        this.l->cur_block = then_b;
+        this.l->cur_term = false;
+        this.lower_bv_branch(u, then_id, n, ctx);
+        if has_else {
+            if !this.l->failed && !this.l->cur_term {
+                this.l->cur_block = else_b;
+                this.l->cur_term = false;
+            };
+            if !this.l->failed {
+                this.lower_bv_branch(u, else_id, n, ctx);
+            };
+        } else {
+            if !this.l->failed {
+                this.l->cur_block = merge_b;
+                this.l->cur_term = false;
+                let zv = this.zero_of(rty, n->span);
+                this.lower_bv_assign(rlocal, rty, zv, n->span);
+                this.l->emit_goto(merge_b, n->span);
+            };
+        };
+        this.l->bvs_len = this.l->bvs_len - 1;
+        this.l->cur_block = merge_b;
+        this.l->cur_term = false;
+        Val out;
+        out.op = ir::operand_copy(ir::place_local(rlocal));
+        out.ty = rty;
+        return out;
+    };
+
+    Val lower_block_value(ast::AstUnit* u, u32 id, u32 want) {
+        using this;
+        ast::AstNode* b = u->get(id);
+        if b == null { return this.zero_of(this.l->types_places.ensure_simple_type(ir::TypeKind::TK_I32), source::span_make(0, 0, 0)); };
+        u32 rty = want;
+        if ir::is_none(rty) {
+            u32 re = ast::ast_find_return_expr(*u, b->first_child, 0);
+            if re != 0 { rty = this.l->exprs.peek_type(re, ir::none()); };
+        };
+        if ir::is_none(rty) { rty = this.l->types_places.ensure_simple_type(ir::TypeKind::TK_Unit); };
+        u32 rlocal = this.l->add_temp(rty, b->span);
+        u32 merge_b = this.l->new_block(this.l->cur_fn);
+        BlockValCtx ctx;
+        ctx.result_ty = rty;
+        ctx.result_local = rlocal;
+        ctx.merge_block = merge_b;
+        ctx.drop_base = this.l->locals_len;
+        this.l->push_bv(ctx);
+        this.lower_block(id);
+        this.l->bvs_len = this.l->bvs_len - 1;
+        if !this.l->failed && !this.l->cur_term {
+            let zv = this.zero_of(rty, b->span);
+            this.lower_bv_assign(rlocal, rty, zv, b->span);
+            this.l->emit_goto(merge_b, b->span);
+        };
+        this.l->cur_block = merge_b;
+        this.l->cur_term = false;
+        Val out;
+        out.op = ir::operand_copy(ir::place_local(rlocal));
+        out.ty = rty;
+        return out;
+    };
+
+    void lower_discard(ast::AstUnit* u, ast::AstNode* n) {
+        using this;
+        u32 ex = n->first_child;
+        if ex == 0 { return; };
+        Val v = this.l->exprs.lower_expr(ex, ir::none());
+        if this.l->failed { return; };
+        if ir::is_none(v.ty) || this.l->types_places.is_unit_ty(v.ty) { return; };
+        if !this.l->type_has_drop(v.ty) { return; };
+        u32 tmp = this.l->add_temp(v.ty, n->span);
+        ir::IrInst a0 = ir::inst_empty(ir::InstKind::IK_Assign);
+        a0.place = ir::place_local(tmp);
+        a0.rvalue = ir::rvalue_use(this.l->use_operand(v.op));
+        this.l->emit_raw(this.l->cur_block, a0, n->span);
+        u32 cont = this.l->new_block(this.l->cur_fn);
+        ir::IrInst di = ir::inst_empty(ir::InstKind::IK_Drop);
+        di.place = ir::place_local(tmp);
+        di.target = cont;
+        this.l->emit_raw(this.l->cur_block, di, n->span);
+        this.l->cur_term = true;
+        this.l->cur_block = cont;
+        this.l->cur_term = false;
+    };
+
+    void lower_defer_inline(u32 block_id, source::Span sp) {
+        using this;
+        if block_id == 0 { return; };
+        this.lower_block(block_id);
+    };
+
+    void lower_defer_stmt(ast::AstUnit* u, ast::AstNode* n) {
+        using this;
+        u32 body = n->first_child;
+        if body == 0 { return; };
+        this.l->push_defer(body);
+    };
+
+    void lower_defer_group(ast::AstUnit* u, ast::AstNode* n) {
+        using this;
+        u32 base = n->first_child;
+        if base == 0 { return; };
+        ast::AstNode* bn = u->get(base);
+        if bn == null { return; };
+        u32 def = bn->next_sibling;
+        this.lower_stmt(base);
+        if this.l->failed || this.l->cur_term { return; };
+        if def != 0 { this.lower_stmt(def); };
+    };
+
+    void lower_return(ast::AstUnit* u, ast::AstNode* n) {
+        using this;
+        u32 ex = n->first_child;
+        if this.l->bvs_len > 0 {
+            BlockValCtx bv = this.l->bvs[this.l->bvs_len - 1];
+            let is_u = this.l->types_places.is_unit_ty(bv.result_ty);
+            if !is_u {
+                if ex != 0 {
+                    Val v = this.l->exprs.lower_expr(ex, bv.result_ty);
+                    if this.l->failed { return; };
+                    this.lower_bv_assign(bv.result_local, bv.result_ty, v, n->span);
+                    if this.l->failed { return; };
+                } else {
+                    let zv = this.zero_of(bv.result_ty, n->span);
+                    this.lower_bv_assign(bv.result_local, bv.result_ty, zv, n->span);
+                    if this.l->failed { return; };
+                };
+            } else if ex != 0 {
+                Val v = this.l->exprs.lower_expr(ex, ir::none());
+                if this.l->failed { return; };
+            };
+            if this.l->has_drops_down_to(bv.drop_base) {
+                u32 ret_b = this.l->new_block(this.l->cur_fn);
+                if this.l->emit_drops_down_to(bv.drop_base, ret_b, n->span) {
+                    this.l->cur_block = ret_b;
+                    this.l->cur_term = false;
+                };
+            };
+            this.l->emit_goto(bv.merge_block, n->span);
+            return;
+        };
+        if ex != 0 {
+            if this.l->types_places.is_unit_ty(this.l->result_ty) {
+                Val v = this.l->exprs.lower_expr(ex, ir::none());
+                if this.l->failed { return; };
+                if ir::is_none(this.l->exit_block) { this.emit_inv_check_current(n->span); if this.l->failed { return; }; };
+                this.l->emit_return(n->span);
+                return;
+            };
+            Val v;
+            let made_ref = false;
+            if this.l->types_places.is_ref_ty(this.l->result_ty) {
+                ast::AstNode* en = u->get(ex);
+                if en != null && (en->kind == ast::NodeKind::Ident || en->kind == ast::NodeKind::Member || en->kind == ast::NodeKind::Index || en->kind == ast::NodeKind::Unary || en->kind == ast::NodeKind::This || en->kind == ast::NodeKind::Path || en->kind == ast::NodeKind::Call) {
+                    ir::IrPlace rp;
+                    u32 rpty = ir::none();
+                    if this.l->types_places.lower_place(ex, rp, rpty) && rpty == this.l->m->types[usize(this.l->result_ty)].data {
+                        ir::IrRvalue rr0 = ir::rvalue_empty(ir::RvalueKind::RK_Ref);
+                        rr0.a = ir::operand_copy(rp);
+                        rr0.ref_mode = ir::RefMode::RM_Shared;
+                        if this.l->m->types[usize(this.l->result_ty)].ref_mut { rr0.ref_mode = ir::RefMode::RM_Mut; };
+                        v = this.l->make_temp_assign(this.l->result_ty, rr0, n->span);
+                        made_ref = true;
+                    };
+                };
+            };
+            if !made_ref { v = this.l->exprs.lower_expr(ex, this.l->result_ty); };
+            if this.l->failed { return; };
+            if !made_ref && v.ty != this.l->result_ty {
+                let cok = false;
+                v = this.l->exprs.convert_call_arg(v, this.l->result_ty, n->span, cok);
+                if !cok || this.l->failed {
+                    this.l->err_unsup(n->span, libAether::v0::str::from_cstr("implicit return conversion"));
+                    return;
+                };
+            };
+            ir::IrInst a0 = ir::inst_empty(ir::InstKind::IK_Assign);
+            a0.place = ir::place_local(0);
+            a0.rvalue = ir::rvalue_use(this.l->use_operand(v.op));
+            this.l->emit_raw(this.l->cur_block, a0, n->span);
+            if !ir::is_none(this.l->exit_block) {
+                this.l->emit_goto(this.l->exit_block, n->span);
+                return;
+            };
+            if this.l->has_drops_down_to(0) {
+                u32 ret_b = this.l->new_block(this.l->cur_fn);
+                if this.l->emit_drops_down_to(0, ret_b, n->span) {
+                    this.l->cur_block = ret_b;
+                    this.l->cur_term = false;
+                };
+            };
+            this.emit_inv_check_current(n->span);
+            if this.l->failed { return; };
+            this.l->emit_return(n->span);
+            return;
+        };
+        if !this.l->types_places.is_unit_ty(this.l->result_ty) && !this.l->in_ctor {
+            this.l->err_unsup(n->span, libAether::v0::str::from_cstr("return without a value in a non-unit function"));
+            return;
+        };
+        if this.l->in_ctor {
+            if ir::is_none(this.l->exit_block) { this.emit_inv_check_current(n->span); if this.l->failed { return; }; };
+            this.l->exprs.emit_ctor_result(n->span);
+        };
+        if !ir::is_none(this.l->exit_block) {
+            this.l->emit_goto(this.l->exit_block, n->span);
+            return;
+        };
+        if this.l->has_drops_down_to(0) {
+            u32 ret_b = this.l->new_block(this.l->cur_fn);
+            if this.l->emit_drops_down_to(0, ret_b, n->span) {
+                this.l->cur_block = ret_b;
+                this.l->cur_term = false;
+            };
+        };
+        this.emit_inv_check_current(n->span);
+        if this.l->failed { return; };
+        this.l->emit_return(n->span);
+    };
+
+    void lower_stmt_child(u32 id) {
+        using this;
+        ast::AstUnit* u = this.l->unit;
+        ast::AstNode* n = u->get(id);
+        if n == null { return; };
+        if n->kind == ast::NodeKind::Block { this.lower_block(id); }
+        else { this.lower_stmt(id); };
+    };
+
+    void lower_if(ast::AstUnit* u, ast::AstNode* n) {
+        using this;
+        ast::AstNode* cn = u->get(n->first_child);
+        if cn == null {
+            this.l->err_unsup(n->span, libAether::v0::str::from_cstr("if without a condition"));
+            return;
+        };
+        u32 then_id = cn->next_sibling;
+        u32 else_id = 0;
+        if then_id != 0 {
+            ast::AstNode* tn = u->get(then_id);
+            if tn != null { else_id = tn->next_sibling; };
+        };
+        Val cv = this.l->exprs.lower_condition(n->first_child, cn->span);
+        if this.l->failed { return; };
+        u32 then_b = this.l->new_block(this.l->cur_fn);
+        u32 else_b = ir::none();
+        bool has_else = else_id != 0;
+        if has_else { else_b = this.l->new_block(this.l->cur_fn); };
+        u32 merge_b = this.l->new_block(this.l->cur_fn);
+        u32 false_target = merge_b;
+        if has_else { false_target = else_b; };
+        this.l->emit_branch(cv.op, then_b, false_target, n->span);
+        this.l->cur_block = then_b;
+        this.l->cur_term = false;
+        if then_id != 0 { this.lower_stmt_child(then_id); };
+        if this.l->failed { return; };
+        if !this.l->cur_term { this.l->emit_goto(merge_b, n->span); };
+        if has_else {
+            this.l->cur_block = else_b;
+            this.l->cur_term = false;
+            this.lower_stmt_child(else_id);
+            if this.l->failed { return; };
+            if !this.l->cur_term { this.l->emit_goto(merge_b, n->span); };
+        };
+        this.l->cur_block = merge_b;
+        this.l->cur_term = false;
+    };
+
+    bool emit_loop_max_prelude(ast::AstUnit* u, ast::AstNode* n, u32& cnt_local, u64& maxv) {
+        using this;
+        cnt_local = 0;
+        maxv = 0;
+        if trim_sv(n->text2).length == 0 { return true; };
+        maxv = parse_loop_max(n->text2);
+        u32 u64ty = this.l->types_places.ensure_simple_type(ir::TypeKind::TK_U64);
+        cnt_local = this.l->add_temp(u64ty, n->span);
+        ir::IrInst ci = ir::inst_empty(ir::InstKind::IK_Assign);
+        ci.place = ir::place_local(cnt_local);
+        ci.rvalue = ir::rvalue_use(ir::operand_const((*this.l->m).add_value(*this.l->a, ir::value_int(u64ty, 0))));
+        this.l->emit_raw(this.l->cur_block, ci, n->span);
+        return !this.l->failed;
+    };
+
+    bool emit_loop_max_check(ast::AstNode* n, u32 cnt_local, u64 maxv) {
+        using this;
+        if cnt_local == 0 { return true; };
+        u32 u64ty = this.l->types_places.ensure_simple_type(ir::TypeKind::TK_U64);
+        u32 bty = this.l->types_places.ensure_simple_type(ir::TypeKind::TK_Bool);
+        Val cv;
+        cv.op = ir::operand_copy(ir::place_local(cnt_local));
+        cv.ty = u64ty;
+        Val mv = this.l->const_int_val(u64ty, i64(maxv));
+        ir::IrRvalue gr = ir::rvalue_binary(ir::RvalueKind::RK_Ge, cv.op, mv.op);
+        Val gc = this.l->make_temp_assign(bty, gr, n->span);
+        u32 trap_b = this.l->new_block(this.l->cur_fn);
+        u32 cont_b = this.l->new_block(this.l->cur_fn);
+        this.l->emit_branch(gc.op, trap_b, cont_b, n->span);
+        this.l->cur_block = trap_b;
+        this.l->cur_term = false;
+        this.l->exprs.emit_trap(trap_b, libAether::v0::str::from_cstr("loop exceeded its max limit"), empty_sv(), n->span);
+        this.l->cur_term = true;
+        this.l->cur_block = cont_b;
+        this.l->cur_term = false;
+        ir::IrRvalue ar = ir::rvalue_binary(ir::RvalueKind::RK_Add, cv.op, this.l->const_int_val(u64ty, 1).op);
+        ar.mode = ir::OpMode::OM_Wrap;
+        Val nv = this.l->make_temp_assign(u64ty, ar, n->span);
+        ir::IrInst sa = ir::inst_empty(ir::InstKind::IK_Assign);
+        sa.place = ir::place_local(cnt_local);
+        sa.rvalue = ir::rvalue_use(nv.op);
+        this.l->emit_raw(this.l->cur_block, sa, n->span);
+        return !this.l->failed;
+    };
+
+    void lower_while(ast::AstUnit* u, ast::AstNode* n) {
+        using this;
+        u32 max_cnt = 0;
+        u64 maxv = 0;
+        if !this.emit_loop_max_prelude(u, n, max_cnt, maxv) { return; }
+        ast::AstNode* cn = u->get(n->first_child);
+        if cn == null {
+            this.l->err_unsup(n->span, libAether::v0::str::from_cstr("while without a condition"));
+            return;
+        };
+        u32 body_id = cn->next_sibling;
+        u32 cond_b = this.l->new_block(this.l->cur_fn);
+        u32 body_b = this.l->new_block(this.l->cur_fn);
+        u32 exit_b = this.l->new_block(this.l->cur_fn);
+        this.l->emit_goto(cond_b, n->span);
+        this.l->cur_block = cond_b;
+        this.l->cur_term = false;
+        Val cv = this.l->exprs.lower_condition(n->first_child, cn->span);
+        if this.l->failed { return; };
+        this.l->emit_branch(cv.op, body_b, exit_b, n->span);
+        this.l->cur_block = body_b;
+        this.l->cur_term = false;
+        if !this.emit_loop_max_check(n, max_cnt, maxv) { return; }
+        LoopEnt le;
+        le.break_block = exit_b;
+        le.continue_block = cond_b;
+        le.drop_base = this.l->locals_len;
+        this.l->push_loop(le);
+        if body_id != 0 { this.lower_stmt_child(body_id); };
+        this.l->loops_len = this.l->loops_len - 1;
+        if this.l->failed { return; };
+        if !this.l->cur_term { this.l->emit_goto(cond_b, n->span); };
+        this.l->cur_block = exit_b;
+        this.l->cur_term = false;
+    };
+
+    void lower_for(ast::AstUnit* u, ast::AstNode* n, u32 loop_id) {
+        using this;
+        u64 flags = n->payload;
+        if (flags & 8u64) != 0 || (flags & 16u64) != 0 {
+            if trim_sv(n->text2).length > 0 {
+                this.l->err_unsup(n->span, libAether::v0::str::from_cstr("foreach with a max bound"));
+                return;
+            };
+            this.lower_foreach(u, n, loop_id);
+            return;
+        };
+        u32 max_cnt = 0;
+        u64 maxv = 0;
+        if !this.emit_loop_max_prelude(u, n, max_cnt, maxv) { return; };
+        if (flags & 4294967288u64) != 0 {
+            this.l->err_unsup(n->span, libAether::v0::str::from_cstr("for loop header"));
+            return;
+        };
+        u32 init_id = 0;
+        u32 cond_id = 0;
+        u32 step_id = 0;
+        u32 body_id = 0;
+        u32 ch = n->first_child;
+        if (flags & 1u64) != 0 {
+            init_id = ch;
+            if ch != 0 { ast::AstNode* q = u->get(ch); if q != null { ch = q->next_sibling; } else { ch = 0; } };
+        };
+        if (flags & 2u64) != 0 {
+            cond_id = ch;
+            if ch != 0 { ast::AstNode* q = u->get(ch); if q != null { ch = q->next_sibling; } else { ch = 0; } };
+        };
+        if (flags & 4u64) != 0 {
+            step_id = ch;
+            if ch != 0 { ast::AstNode* q = u->get(ch); if q != null { ch = q->next_sibling; } else { ch = 0; } };
+        };
+        body_id = ch;
+        usize saved_locals = this.l->locals_len;
+        if init_id != 0 {
+            ast::AstNode* ini = u->get(init_id);
+            if ini != null && (ini->kind == ast::NodeKind::Let || ini->kind == ast::NodeKind::Assign) {
+                this.lower_stmt(init_id);
+            } else {
+                Val iv = this.l->exprs.lower_expr(init_id, ir::none());
+                if this.l->failed { this.l->locals_len = saved_locals; return; };
+            };
+            if this.l->failed { this.l->locals_len = saved_locals; return; };
+        };
+        u32 cond_b = this.l->new_block(this.l->cur_fn);
+        u32 body_b = this.l->new_block(this.l->cur_fn);
+        u32 step_b = this.l->new_block(this.l->cur_fn);
+        u32 exit_b = this.l->new_block(this.l->cur_fn);
+        this.l->emit_goto(cond_b, n->span);
+        this.l->cur_block = cond_b;
+        this.l->cur_term = false;
+        if cond_id != 0 {
+            Val cv = this.l->exprs.lower_condition(cond_id, n->span);
+            if this.l->failed { this.l->locals_len = saved_locals; return; };
+            this.l->emit_branch(cv.op, body_b, exit_b, n->span);
+        } else {
+            this.l->emit_goto(body_b, n->span);
+        };
+        this.l->cur_block = body_b;
+        this.l->cur_term = false;
+        if !this.emit_loop_max_check(n, max_cnt, maxv) { return; }
+        LoopEnt le;
+        le.break_block = exit_b;
+        le.continue_block = step_b;
+        le.drop_base = saved_locals;
+        this.l->push_loop(le);
+        if body_id != 0 { this.lower_stmt_child(body_id); };
+        this.l->loops_len = this.l->loops_len - 1;
+        if this.l->failed { this.l->locals_len = saved_locals; return; };
+        if !this.l->cur_term { this.l->emit_goto(step_b, n->span); };
+        this.l->cur_block = step_b;
+        this.l->cur_term = false;
+        if step_id != 0 {
+            ast::AstNode* st = u->get(step_id);
+            if st != null && st->kind == ast::NodeKind::Assign {
+                this.lower_stmt(step_id);
+            } else {
+                Val sv = this.l->exprs.lower_expr(step_id, ir::none());
+                if this.l->failed { this.l->locals_len = saved_locals; return; };
+            };
+        };
+        if !this.l->cur_term { this.l->emit_goto(cond_b, n->span); };
+        this.l->cur_block = exit_b;
+        this.l->cur_term = false;
+        this.l->locals_len = saved_locals;
+    };
+
+    void lower_foreach(ast::AstUnit* u, ast::AstNode* n, u32 loop_id) {
+        using this;
+        if (n->payload & 16u64) != 0 {
+            u32 fe_iter = n->first_child;
+            if fe_iter == 0 { this.l->err_unsup(n->span, libAether::v0::str::from_cstr("foreach without an iterable")); return; };
+            ast::AstNode* fe_in = u->get(fe_iter);
+            u32 fe_body = 0;
+            if fe_in != null { fe_body = fe_in->next_sibling; };
+            u32 fe_ty = this.l->exprs.peek_type(fe_iter, ir::none());
+            let is_arr = false;
+            if !ir::is_none(fe_ty) && fe_ty < this.l->m->types_len && this.l->m->types[usize(fe_ty)].kind == ir::TypeKind::TK_Array { is_arr = true; };
+            u32 fe_blk = 0;
+            if is_arr {
+                fe_blk = ast::ast_build_foreach_array_block(*u, *this.l->a, loop_id, n->span, n->text, fe_iter, fe_body);
+            } else {
+                fe_blk = ast::ast_build_foreach_iter_block(*u, *this.l->a, loop_id, n->span, n->text, fe_iter, fe_body);
+            };
+            this.lower_stmt_child(fe_blk);
+            return;
+        };
+        if trim_sv(n->text2).length > 0 {
+            this.l->err_unsup(n->span, libAether::v0::str::from_cstr("foreach with a max bound"));
+            return;
+        };
+        u32 lower_id = n->first_child;
+        if lower_id == 0 {
+            this.l->err_unsup(n->span, libAether::v0::str::from_cstr("foreach without a range"));
+            return;
+        };
+        ast::AstNode* ln = u->get(lower_id);
+        if ln == null { return; }
+        u32 upper_id = ln->next_sibling;
+        if upper_id == 0 {
+            this.l->err_unsup(n->span, libAether::v0::str::from_cstr("foreach without an upper bound"));
+            return;
+        };
+        ast::AstNode* un = u->get(upper_id);
+        u32 body_id = 0;
+        if un != null { body_id = un->next_sibling; };
+        u32 lty = ir::none();
+        ast::AstNode* lo_n = u->get(lower_id);
+        if lo_n != null && lo_n->kind == ast::NodeKind::IntLit && (un == null || un->kind != ast::NodeKind::IntLit) {
+            lty = this.l->exprs.peek_type(upper_id, ir::none());
+        } else {
+            lty = this.l->exprs.peek_type(lower_id, ir::none());
+        };
+        if ir::is_none(lty) { lty = this.l->types_places.ensure_simple_type(ir::TypeKind::TK_I32); }
+        if !ir::is_none(this.l->exprs.peek_type(upper_id, ir::none())) {
+            u32 uty = this.l->exprs.peek_type(upper_id, ir::none());
+            if uty != lty && (this.l->types_places.is_int_ty(uty) || this.l->types_places.is_float_ty(uty)) {
+                // Keep the loop variable type; upper is compared as its own type below.
+            };
+        };
+        Val lo = this.l->exprs.lower_expr(lower_id, lty);
+        if this.l->failed { return; }
+        if lo.ty != lty {
+            this.l->err_unsup(ln->span, libAether::v0::str::from_cstr("implicit foreach lower conversion"));
+            return;
+        };
+        usize saved_locals = this.l->locals_len;
+        this.l->types_places.add_local_name(n->text, lty, true, n->span);
+        i32 li = this.l->types_places.find_local(n->text);
+        if li < 0 { this.l->locals_len = saved_locals; return; }
+        u32 var_local = this.l->locals[usize(li)].local;
+        ir::IrInst a0 = ir::inst_empty(ir::InstKind::IK_Assign);
+        a0.place = ir::place_local(var_local);
+        a0.rvalue = ir::rvalue_use(lo.op);
+        this.l->emit_raw(this.l->cur_block, a0, n->span);
+        u32 cond_b = this.l->new_block(this.l->cur_fn);
+        u32 body_b = this.l->new_block(this.l->cur_fn);
+        u32 step_b = this.l->new_block(this.l->cur_fn);
+        u32 exit_b = this.l->new_block(this.l->cur_fn);
+        this.l->emit_goto(cond_b, n->span);
+        this.l->cur_block = cond_b;
+        this.l->cur_term = false;
+        u32 uty = this.l->exprs.peek_type(upper_id, ir::none());
+        if ir::is_none(uty) || !(this.l->types_places.is_int_ty(uty) || this.l->types_places.is_float_ty(uty)) { uty = lty; }
+        Val uv = this.l->exprs.lower_expr(upper_id, uty);
+        if this.l->failed { this.l->locals_len = saved_locals; return; }
+        ir::RvalueKind cmp_k = ir::RvalueKind::RK_Lt;
+        if this.l->types_places.is_float_ty(lty) || this.l->types_places.is_float_ty(uty) {
+            // Mixed numeric comparison is outside the lowered subset.
+            if lty != uty {
+                this.l->err_unsup(un->span, libAether::v0::str::from_cstr("mixed foreach bound types"));
+                this.l->locals_len = saved_locals;
+                return;
+            };
+        } else if lty != uty {
+            this.l->err_unsup(un->span, libAether::v0::str::from_cstr("mixed foreach bound types"));
+            this.l->locals_len = saved_locals;
+            return;
+        };
+        Val varv;
+        varv.op = ir::operand_copy(ir::place_local(var_local));
+        varv.ty = lty;
+        ir::IrRvalue cr = ir::rvalue_binary(cmp_k, varv.op, uv.op);
+        Val cv = this.l->make_temp_assign(this.l->types_places.ensure_simple_type(ir::TypeKind::TK_Bool), cr, n->span);
+        if this.l->failed { this.l->locals_len = saved_locals; return; }
+        this.l->emit_branch(cv.op, body_b, exit_b, n->span);
+        this.l->cur_block = body_b;
+        this.l->cur_term = false;
+        LoopEnt le;
+        le.break_block = exit_b;
+        le.continue_block = step_b;
+        le.drop_base = saved_locals;
+        this.l->push_loop(le);
+        if body_id != 0 { this.lower_stmt_child(body_id); };
+        this.l->loops_len = this.l->loops_len - 1;
+        if this.l->failed { this.l->locals_len = saved_locals; return; }
+        if !this.l->cur_term { this.l->emit_goto(step_b, n->span); };
+        this.l->cur_block = step_b;
+        this.l->cur_term = false;
+        ir::IrRvalue inc = ir::rvalue_binary(ir::RvalueKind::RK_Add, ir::operand_copy(ir::place_local(var_local)), this.l->const_int_val(lty, 1).op);
+        inc.mode = ir::OpMode::OM_Wrap;
+        ir::IrInst st = ir::inst_empty(ir::InstKind::IK_Assign);
+        st.place = ir::place_local(var_local);
+        st.rvalue = inc;
+        this.l->emit_raw(this.l->cur_block, st, n->span);
+        this.l->emit_goto(cond_b, n->span);
+        this.l->cur_block = exit_b;
+        this.l->cur_term = false;
+        this.l->locals_len = saved_locals;
+    };
+
+    i32 find_label_slot(libAether::TL::String::View name) {
+        using this;
+        libAether::TL::String::View nm = trim_sv(name);
+        u32 i = 0;
+        while i < this.l->labels_len {
+            if view_eq(this.l->labels[usize(i)].name, nm) { return i32(i); }
+            i = i + 1;
+        };
+        return -1;
+    };
+
+    u32 ensure_label_block(libAether::TL::String::View name) {
+        using this;
+        libAether::TL::String::View nm = trim_sv(name);
+        i32 si = this.find_label_slot(nm);
+        if si >= 0 { return this.l->labels[usize(si)].block; }
+        u32 b = this.l->new_block(this.l->cur_fn);
+        LabelEnt le;
+        le.name = nm;
+        le.block = b;
+        le.placed = false;
+        this.l->push_label(le);
+        return b;
+    };
+
+    void lower_label(ast::AstUnit* u, ast::AstNode* n) {
+        using this;
+        libAether::TL::String::View nm = trim_sv(n->text);
+        i32 si = this.find_label_slot(nm);
+        if si >= 0 {
+            LabelEnt le = this.l->labels[usize(si)];
+            if le.placed {
+                this.l->err_unsup(n->span, libAether::v0::str::from_cstr("duplicate label"));
+                return;
+            };
+            u32 cur = this.l->cur_block;
+            ir::IrFunction f = this.l->m->functions[usize(this.l->cur_fn)];
+            u32 bcnt = 0;
+            if cur < f.blocks.count {
+                bcnt = this.l->m->blocks[usize(f.blocks.off + cur)].insts.count;
+            };
+            if bcnt == 0 && !this.l->cur_term {
+                // The pre-created block is not the current block; jump or merge.
+                this.l->emit_goto(le.block, n->span);
+            } else if !this.l->cur_term {
+                this.l->emit_goto(le.block, n->span);
+            };
+            this.l->labels[usize(si)].placed = true;
+            this.l->cur_block = le.block;
+            this.l->cur_term = false;
+            return;
+        };
+        u32 b = this.l->new_block(this.l->cur_fn);
+        if !this.l->cur_term {
+            ir::IrFunction f0 = this.l->m->functions[usize(this.l->cur_fn)];
+            bool empty = this.l->cur_block < f0.blocks.count && this.l->m->blocks[usize(f0.blocks.off + this.l->cur_block)].insts.count == 0;
+            if !empty { this.l->emit_goto(b, n->span); };
+        };
+        LabelEnt le;
+        le.name = nm;
+        le.block = b;
+        le.placed = true;
+        this.l->push_label(le);
+        this.l->cur_block = b;
+        this.l->cur_term = false;
+    };
+
+    bool find_swcase(libAether::TL::String::View nm, u32& out_block) {
+        using this;
+        i32 i = i32(this.l->scases_len) - 1;
+        while i >= 0 {
+            SwCaseEnt sc = this.l->scases[usize(i)];
+            if sc.fn == this.l->cur_fn && view_eq(sc.key, nm) { out_block = sc.block; return true; };
+            i = i - 1;
+        };
+        return false;
+    };
+
+    void lower_goto(ast::AstUnit* u, ast::AstNode* n) {
+        using this;
+        libAether::TL::String::View nm = trim_sv(n->text);
+        u32 cblock = ir::none();
+        if this.find_swcase(nm, cblock) {
+            this.l->emit_goto(cblock, n->span);
+            u32 dead = this.l->new_block(this.l->cur_fn);
+            this.l->cur_block = dead;
+            this.l->cur_term = false;
+            return;
+        };
+        if nm.length == 0 || view_eq_cstr(nm, "default") {
+            this.l->err_unsup(n->span, libAether::v0::str::from_cstr("goto case"));
+            return;
+        };
+        let has_colon = false;
+        usize i = 0;
+        while i < nm.length { if u8(nm.data[i])! == 58 { has_colon = true; break; } i = i + 1; };
+        u8 c0 = u8(nm.data[0])!;
+        if has_colon || (c0 >= 48 && c0 <= 57) {
+            this.l->err_unsup(n->span, libAether::v0::str::from_cstr("goto case"));
+            return;
+        };
+        u32 target = this.ensure_label_block(nm);
+        this.l->emit_goto(target, n->span);
+        // Continue lowering unreachable code in a fresh block so a later label
+        // remains reachable in the same block list.
+        u32 dead = this.l->new_block(this.l->cur_fn);
+        this.l->cur_block = dead;
+        this.l->cur_term = false;
+    };
+
+    void lower_switch(ast::AstUnit* u, ast::AstNode* n) {
+        using this;
+        u32 cond_id = n->first_child;
+        if cond_id == 0 {
+            this.l->err_unsup(n->span, libAether::v0::str::from_cstr("switch without a value"));
+            return;
+        };
+        ast::AstNode* cn0 = u->get(cond_id);
+        if cn0 == null { return; };
+        Val sv = this.l->exprs.lower_expr(cond_id, ir::none());
+        if this.l->failed { return; }
+        i32 ei = this.l->exprs.enum_idx_by_type(sv.ty);
+        let is_enum = ei >= 0;
+        u32 sel_ty = sv.ty;
+        ir::IrOperand sel_op = sv.op;
+        libAether::TL::String::View base_name = place_base_name(u, cond_id);
+        if is_enum {
+            u32 u32_ty = this.l->types_places.ensure_simple_type(ir::TypeKind::TK_U32);
+            ir::IrRvalue tr = ir::rvalue_unary(ir::RvalueKind::RK_Tag, sv.op);
+            Val tv = this.l->make_temp_assign(u32_ty, tr, n->span);
+            sel_op = tv.op;
+            sel_ty = u32_ty;
+        } else if !this.l->types_places.is_int_ty(sv.ty) {
+            this.l->err_unsup(n->span, libAether::v0::str::from_cstr("switch on a non-integer and non-enum value"));
+            return;
+        };
+        let child_count = 0u32;
+        u32 ch = cn0->next_sibling;
+        while ch != 0 {
+            ast::AstNode* c = u->get(ch);
+            if c == null { break; }
+            child_count = child_count + 1;
+            ch = c->next_sibling;
+        };
+        CaseBuild* cb = libAether::v0::alloc::arena_alloc_type<CaseBuild>(*this.l->a, usize(child_count) + 1);
+        if cb == null { this.l->err_unsup(n->span, libAether::v0::str::from_cstr("out of memory")); return; }
+        let cb_count = 0u32;
+        let default_block = ir::none();
+        ch = cn0->next_sibling;
+        while ch != 0 {
+            ast::AstNode* c = u->get(ch);
+            if c == null { break; }
+            u32 nx = c->next_sibling;
+            if c->kind == ast::NodeKind::DefaultCase {
+                if !ir::is_none(default_block) {
+                    this.l->err_unsup(c->span, libAether::v0::str::from_cstr("switch with two default cases"));
+                    return;
+                };
+                default_block = this.l->new_block(this.l->cur_fn);
+                cb[usize(cb_count)].node = ch;
+                cb[usize(cb_count)].block = default_block;
+                cb[usize(cb_count)].variant = i32(-1);
+                cb[usize(cb_count)].is_default = true;
+                cb_count = cb_count + 1;
+            } else if c->kind == ast::NodeKind::Case {
+                i32 vi = i32(-1);
+                if is_enum {
+                    vi = this.l->types_places.find_variant_index(u32(ei), last_segment(trim_sv(c->text)));
+                    if vi < 0 {
+                        this.l->err_unsup(c->span, join2(*this.l->a, libAether::v0::str::from_cstr("switch case `"), c->text, libAether::v0::str::from_cstr("`")));
+                        return;
+                    };
+                } else {
+                    let iv = 0i64;
+                    if !parse_case_int(c->text, iv) {
+                        this.l->err_unsup(c->span, join2(*this.l->a, libAether::v0::str::from_cstr("switch case `"), c->text, libAether::v0::str::from_cstr("`")));
+                        return;
+                    };
+                };
+                cb[usize(cb_count)].node = ch;
+                cb[usize(cb_count)].block = this.l->new_block(this.l->cur_fn);
+                cb[usize(cb_count)].variant = vi;
+                cb[usize(cb_count)].is_default = false;
+                cb_count = cb_count + 1;
+            };
+            ch = nx;
+        };
+        u32 exit_b = this.l->new_block(this.l->cur_fn);
+        let need_dead_unreach = false;
+        let has_default = !ir::is_none(default_block);
+        if !has_default {
+            let all_covered = false;
+            if is_enum && n->next_sibling == 0 {
+                ir::IrType et = this.l->m->types[usize(sv.ty)];
+                if et.variants.count > 0 {
+                    all_covered = true;
+                    u32 vi = 0;
+                    while vi < et.variants.count && all_covered {
+                        let seen = false;
+                        u32 cj = 0;
+                        while cj < cb_count {
+                            if !cb[usize(cj)].is_default && cb[usize(cj)].variant >= 0 {
+                                if this.l->types_places.enum_variant_ordinal(u32(ei), u32(cb[usize(cj)].variant)) == vi { seen = true; break; };
+                            };
+                            cj = cj + 1;
+                        };
+                        if !seen { all_covered = false; };
+                        vi = vi + 1;
+                    };
+                };
+            };
+            if all_covered {
+                default_block = this.l->new_block(this.l->cur_fn);
+                need_dead_unreach = true;
+            } else {
+                default_block = exit_b;
+            };
+        };
+        // Build the switch terminator in the current block.
+        let case_off = this.l->m->switch_cases_len;
+        let case_n = 0u32;
+        u32 ci = 0;
+        while ci < cb_count {
+            if !cb[usize(ci)].is_default {
+                u32 val_vi = ir::none();
+                if is_enum {
+                    i32 vi = cb[usize(ci)].variant;
+                    if vi >= 0 { val_vi = (*this.l->m).add_value(*this.l->a, ir::value_int(sel_ty, this.l->variants[usize(vi)].tag)); }
+                } else {
+                    ast::AstNode* c = u->get(cb[usize(ci)].node);
+                    let iv = 0i64;
+                    if c != null && parse_case_int(c->text, iv) {
+                        val_vi = (*this.l->m).add_value(*this.l->a, ir::value_int(sel_ty, iv));
+                    };
+                };
+                if !ir::is_none(val_vi) {
+                    ir::IrSwitchCase sc;
+                    sc.value = val_vi;
+                    sc.block = cb[usize(ci)].block;
+                    (*this.l->m).add_switch_case(*this.l->a, sc);
+                    case_n = case_n + 1;
+                };
+            };
+            ci = ci + 1;
+        };
+        ir::IrInst sw = ir::inst_empty(ir::InstKind::IK_Switch);
+        sw.selector = sel_op;
+        sw.cases = ir::list_make(case_off, case_n);
+        sw.default_block = default_block;
+        this.l->emit_raw(this.l->cur_block, sw, n->span);
+        this.l->cur_term = true;
+        if need_dead_unreach {
+            this.l->cur_block = default_block;
+            this.l->cur_term = false;
+            ir::IrInst du = ir::inst_empty(ir::InstKind::IK_Unreachable);
+            this.l->emit_raw(this.l->cur_block, du, n->span);
+            this.l->cur_term = true;
+        };
+        u32 save_locals_before = this.l->locals_len;
+        let scases_before = this.l->scases_len;
+        ci = 0;
+        while ci < cb_count {
+            ast::AstNode* c = u->get(cb[usize(ci)].node);
+            SwCaseEnt sc;
+            sc.key = trim_sv(c->text);
+            if cb[usize(ci)].is_default { sc.key = libAether::v0::str::from_cstr("default"); };
+            sc.block = cb[usize(ci)].block;
+            sc.fn = this.l->cur_fn;
+            if !libAether::v0::vec::append<SwCaseEnt>(*this.l->a, &this.l->scases, this.l->scases_len, this.l->scases_cap, sc, 8) { break; };
+            ci = ci + 1;
+        };
+        u32 outer_cont = ir::none();
+        if this.l->loops_len > 0 { outer_cont = this.l->loops[usize(this.l->loops_len - 1)].continue_block; };
+        LoopEnt le;
+        le.break_block = exit_b;
+        le.continue_block = outer_cont;
+        le.drop_base = save_locals_before;
+        this.l->push_loop(le);
+        ci = 0;
+        while ci < cb_count {
+            this.l->cur_block = cb[usize(ci)].block;
+            this.l->cur_term = false;
+            let push_case = false;
+            if is_enum && !cb[usize(ci)].is_default && base_name.length > 0 && cb[usize(ci)].variant >= 0 {
+                EnumCaseEnt ec;
+                ec.base_name = base_name;
+                ec.enum_ty = sv.ty;
+                ec.variant_idx = this.l->types_places.enum_variant_ordinal(u32(ei), u32(cb[usize(ci)].variant));
+                this.l->push_enum_case(ec);
+                push_case = true;
+            };
+            ast::AstNode* c = u->get(cb[usize(ci)].node);
+            if c != null && c->first_child != 0 { this.lower_stmt_child(c->first_child); };
+            if push_case { this.l->enum_cases_len = this.l->enum_cases_len - 1; };
+            if this.l->failed { this.l->loops_len = this.l->loops_len - 1; return; }
+            if !this.l->cur_term { this.l->emit_goto(exit_b, n->span); };
+            ci = ci + 1;
+        };
+        this.l->loops_len = this.l->loops_len - 1;
+        this.l->scases_len = scases_before;
+        this.l->cur_block = exit_b;
+        this.l->cur_term = false;
+    };
+
+    void lower_break_continue(ast::AstUnit* u, ast::AstNode* n, bool is_break) {
+        using this;
+        u64 count = n->payload;
+        if count == 0u64 { count = 1u64; };
+        if count > u64(this.l->loops_len) {
+            if is_break { this.l->err_unsup(n->span, libAether::v0::str::from_cstr("break outside a loop or switch")); }
+            else { this.l->err_unsup(n->span, libAether::v0::str::from_cstr("continue outside a loop")); };
+            return;
+        };
+        LoopEnt le = this.l->loops[usize(this.l->loops_len - u32(count))];
+        u32 dest = le.break_block;
+        if !is_break {
+            if ir::is_none(le.continue_block) {
+                this.l->err_unsup(n->span, libAether::v0::str::from_cstr("continue inside a switch outside a loop"));
+                return;
+            };
+            dest = le.continue_block;
+        };
+        if !this.l->emit_drops_down_to(le.drop_base, dest, n->span) {
+            this.l->emit_goto(dest, n->span);
+        };
+    };
+
+    void lower_contract_exec(u32 block_id, u32 clause, ir::CheckKind ck, libAether::TL::String::View cid, source::Span sp) {
+        using this;
+        i32 saved_hs = this.l->hard_safe_depth;
+        this.l->hard_safe_depth = this.l->hard_safe_depth + 1;
+        ast::AstUnit* u = this.l->unit;
+        ast::AstNode* b = u->get(block_id);
+        if b == null { return; }
+        u32 ch = b->first_child;
+        while ch != 0 && !this.l->failed && !this.l->cur_term {
+            ast::AstNode* st = u->get(ch);
+            if st == null { break; }
+            u32 nx = st->next_sibling;
+            if st->kind == ast::NodeKind::Let {
+                this.lower_let(u, st);
+            } else if st->kind == ast::NodeKind::Block {
+                this.lower_block(ch);
+            } else if st->kind == ast::NodeKind::Assign || st->kind == ast::NodeKind::Return || st->kind == ast::NodeKind::If || st->kind == ast::NodeKind::While || st->kind == ast::NodeKind::For || st->kind == ast::NodeKind::Switch || st->kind == ast::NodeKind::Break || st->kind == ast::NodeKind::Continue || st->kind == ast::NodeKind::Label || st->kind == ast::NodeKind::Goto {
+                this.lower_stmt(ch);
+            } else if !st->flags.contract_proven {
+                u32 bool_ty = this.l->types_places.ensure_simple_type(ir::TypeKind::TK_Bool);
+                Val v = this.l->exprs.lower_expr(ch, bool_ty);
+                if this.l->failed { return; }
+                if v.ty != bool_ty {
+                    this.l->err_unsup(st->span, libAether::v0::str::from_cstr("non-bool contract condition"));
+                    return;
+                };
+                u32 ok_b = this.l->new_block(this.l->cur_fn);
+                u32 bad_b = this.l->new_block(this.l->cur_fn);
+                ir::IrInst ci = ir::inst_empty(ir::InstKind::IK_Check);
+                ci.cond = v.op;
+                ci.check_kind = ck;
+                ci.clause = clause;
+                ci.msg = (*this.l->m).str_intern(*this.l->a, cid);
+                ci.true_block = ok_b;
+                ci.false_block = bad_b;
+                this.l->emit_raw(this.l->cur_block, ci, st->span);
+                this.l->cur_term = true;
+                this.l->cur_block = bad_b;
+                this.l->cur_term = false;
+                libAether::TL::String::View cidv = cid;
+                if cidv.length == 0 {
+                    ir::IrFunction cf = this.l->m->functions[usize(this.l->cur_fn)];
+                    if clause < cf.clauses.count {
+                        ir::IrClause cl0 = this.l->m->clauses[usize(cf.clauses.off + clause)];
+                        cidv = (*this.l->m).str_view(cl0.id);
+                    };
+                };
+                text::TextBuf tb;
+                tb.init();
+                tb.str(*this.l->a, "clause ");
+                tb.view_add(*this.l->a, cidv);
+                if ck == ir::CheckKind::CK_Start { tb.str(*this.l->a, " (start) failed; caller fault"); }
+                else if ck == ir::CheckKind::CK_End { tb.str(*this.l->a, " (end) failed; function fault"); }
+                else { tb.str(*this.l->a, " (err) failed; function fault"); };
+                this.l->exprs.emit_trap(this.l->cur_block, libAether::v0::str::from_cstr("contract"), tb.view(), st->span);
+                this.l->cur_term = true;
+                this.l->cur_block = ok_b;
+                this.l->cur_term = false;
+            };
+            ch = nx;
+        };
+        this.l->hard_safe_depth = saved_hs;
+    };
+
+    u32 inv_clause_count(u32 si) {
+        using this;
+        if si >= this.l->structs_len { return 0; };
+        StructEnt se = this.l->structs[usize(si)];
+        ast::AstNode* tn = se.unit->get(se.node);
+        if tn == null { return 0; };
+        u32 cnt = 0;
+        u32 ch = tn->first_child;
+        while ch != 0 {
+            ast::AstNode* cn = se.unit->get(ch);
+            if cn == null { break; };
+            if cn->kind == ast::NodeKind::Contract && cn->payload == 1u64 { cnt = cnt + 1; };
+            ch = cn->next_sibling;
+        };
+        return cnt;
+    };
+
+    void emit_inv_check(u32 si, ir::IrPlace recv_place, u32 recv_data_ty, u32 which, bool force, source::Span sp) {
+        using this;
+        if si >= this.l->structs_len { return; };
+        StructEnt se = this.l->structs[usize(si)];
+        ast::AstNode* tn = se.unit->get(se.node);
+        if tn == null { return; };
+        u32 ch = tn->first_child;
+        u32 bit = 1;
+        while ch != 0 {
+            ast::AstNode* cn = se.unit->get(ch);
+            if cn == null { break; };
+            if cn->kind == ast::NodeKind::Contract && cn->payload == 1u64 {
+                let check_it = false;
+                if force {
+                    if which == 0 || (which & bit) != 0 { check_it = true; };
+                } else {
+                    if (this.l->inv_mask & bit) == 0 { check_it = true; };
+                };
+                if check_it {
+                    u32 blk = 0;
+                    u32 bc = cn->first_child;
+                    while bc != 0 {
+                        ast::AstNode* bn = se.unit->get(bc);
+                        if bn == null { break; };
+                        if bn->kind == ast::NodeKind::Block && view_eq_cstr(trim_sv(bn->text), "invariant") { blk = bc; break; };
+                        bc = bn->next_sibling;
+                    };
+                    if blk != 0 {
+                        text::TextBuf tb;
+                        tb.init();
+                        tb.str(*this.l->a, "type invariant ");
+                        tb.view_add(*this.l->a, cn->text);
+                        tb.str(*this.l->a, " failed for `");
+                        tb.view_add(*this.l->a, se.name);
+                        tb.str(*this.l->a, "`");
+                        u32 sc = 0;
+                        ast::AstNode* bn = se.unit->get(blk);
+                        if bn != null { sc = bn->first_child; };
+                        while sc != 0 {
+                            ast::AstNode* st = se.unit->get(sc);
+                            if st == null { break; };
+                            u32 nx = st->next_sibling;
+                            u32 cond = sc;
+                            if st->kind == ast::NodeKind::Return {
+                                cond = st->first_child;
+                                if cond == 0 { sc = nx; continue; };
+                            };
+                            bool sv_in = this.l->in_inv_expr;
+                            u32 sv_si = this.l->inv_expr_struct;
+                            ir::IrPlace sv_pl = this.l->inv_expr_place;
+                            u32 sv_dt = this.l->inv_expr_data_ty;
+                            ast::AstUnit* sv_unit = this.l->unit;
+                            this.l->in_inv_expr = true;
+                            this.l->inv_expr_struct = si + 1;
+                            this.l->inv_expr_place = recv_place;
+                            this.l->inv_expr_data_ty = recv_data_ty;
+                            this.l->unit = se.unit;
+                            Val cv = this.l->exprs.lower_condition(cond, st->span);
+                            this.l->in_inv_expr = sv_in;
+                            this.l->inv_expr_struct = sv_si;
+                            this.l->inv_expr_place = sv_pl;
+                            this.l->inv_expr_data_ty = sv_dt;
+                            this.l->unit = sv_unit;
+                            if this.l->failed { return; };
+                            u32 ok_b = this.l->new_block(this.l->cur_fn);
+                            u32 bad_b = this.l->new_block(this.l->cur_fn);
+                            this.l->emit_branch(cv.op, ok_b, bad_b, st->span);
+                            this.l->cur_block = bad_b;
+                            this.l->cur_term = false;
+                            this.l->exprs.emit_trap(this.l->cur_block, tb.view(), tb.view(), st->span);
+                            this.l->cur_term = true;
+                            this.l->cur_block = ok_b;
+                            this.l->cur_term = false;
+                            sc = nx;
+                        };
+                    };
+                };
+                bit = bit * 2;
+            };
+            ch = cn->next_sibling;
+        };
+    };
+
+    void emit_inv_check_current(source::Span sp) {
+        using this;
+        if this.l->inv_struct == 0 { return; };
+        i32 thi = this.l->types_places.find_local(libAether::v0::str::from_cstr("this"));
+        if thi < 0 { return; };
+        u32 rty = this.l->locals[usize(thi)].ty;
+        u32 data = rty;
+        if rty < this.l->m->types_len && (this.l->m->types[usize(rty)].kind == ir::TypeKind::TK_Ref || this.l->m->types[usize(rty)].kind == ir::TypeKind::TK_Ptr) { data = this.l->m->types[usize(rty)].data; };
+        ir::IrPlace rp = ir::place_local(this.l->locals[usize(thi)].local);
+        if this.l->types_places.is_ref_ty(rty) || this.l->types_places.is_ptr_ty(rty) { this.l->types_places.place_append_proj(rp, ir::projection_deref()); };
+        this.emit_inv_check(this.l->inv_struct - 1, rp, data, 0, false, sp);
+    };
+
+    void lower_suspend(ast::AstUnit* u, ast::AstNode* n) {
+        using this;
+        u32 si = this.l->inv_struct;
+        if si == 0 {
+            this.l->err_unsup(n->span, libAether::v0::str::from_cstr("suspend outside an invariant type method"));
+            return;
+        };
+        u32 mask = inv_mask_for_list(u, this.l->structs[usize(si - 1)].node, n->text);
+        u32 body = 0;
+        u32 ch = n->first_child;
+        while ch != 0 {
+            ast::AstNode* cn = u->get(ch);
+            if cn == null { break; };
+            if cn->kind == ast::NodeKind::Block { body = ch; break; };
+            ch = cn->next_sibling;
+        };
+        u32 save_mask = this.l->inv_mask;
+        this.l->inv_mask = this.l->inv_mask | mask;
+        if body != 0 { this.lower_block(body); };
+        if this.l->failed { this.l->inv_mask = save_mask; return; };
+        this.l->inv_mask = save_mask;
+        if mask != 0 && !this.l->cur_term {
+            i32 thi = this.l->types_places.find_local(libAether::v0::str::from_cstr("this"));
+            if thi >= 0 {
+                u32 rty = this.l->locals[usize(thi)].ty;
+                u32 data = rty;
+                if rty < this.l->m->types_len && (this.l->m->types[usize(rty)].kind == ir::TypeKind::TK_Ref || this.l->m->types[usize(rty)].kind == ir::TypeKind::TK_Ptr) { data = this.l->m->types[usize(rty)].data; };
+                ir::IrPlace rp = ir::place_local(this.l->locals[usize(thi)].local);
+                if this.l->types_places.is_ref_ty(rty) || this.l->types_places.is_ptr_ty(rty) { this.l->types_places.place_append_proj(rp, ir::projection_deref()); };
+                this.emit_inv_check(si - 1, rp, data, mask, true, n->span);
+            };
+        };
+    };
+
+    void lower_contract_stmt(ast::AstUnit* u, ast::AstNode* n) {
+        using this;
+        u32 ch = n->first_child;
+        while ch != 0 {
+            ast::AstNode* b = u->get(ch);
+            if b == null { break; }
+            u32 nx = b->next_sibling;
+            if b->kind == ast::NodeKind::Block {
+                libAether::TL::String::View lbl = trim_sv(b->text);
+                i32 kind = 0;
+                ir::ClauseKind ck = ir::ClauseKind::CL_Start;
+                ir::CheckKind ck2 = ir::CheckKind::CK_Start;
+                if view_eq_cstr(lbl, "end") { kind = 1; ck = ir::ClauseKind::CL_End; ck2 = ir::CheckKind::CK_End; }
+                else if view_eq_cstr(lbl, "err") { kind = 2; ck = ir::ClauseKind::CL_Err; ck2 = ir::CheckKind::CK_Err; };
+                u32 cid_s = (*this.l->m).str_intern(*this.l->a, n->text);
+                u32 cl = (*this.l->m).fn_add_clause(*this.l->a, this.l->cur_fn, ir::clause_make(cid_s, ck, ir::none(), false, false, this.l->span_id(n->span)));
+                if kind == 0 {
+                    this.lower_contract_exec(ch, cl, ck2, n->text, b->span);
+                } else {
+                    // Record end/err block for the function exit block.
+                    if this.l->exit_checks_len >= this.l->exit_checks_cap {
+                        ExitCheck* np = libAether::v0::vec::grow<ExitCheck>(*this.l->a, this.l->exit_checks, this.l->exit_checks_len, this.l->exit_checks_cap, this.l->exit_checks_len + 1, 8);
+                        if np == null { this.l->err_unsup(n->span, libAether::v0::str::from_cstr("out of memory")); return; };
+                        this.l->exit_checks = np;
+                    };
+                    this.l->exit_checks[this.l->exit_checks_len].block = ch;
+                    this.l->exit_checks[this.l->exit_checks_len].clause = cl;
+                    this.l->exit_checks[this.l->exit_checks_len].kind = kind;
+                    this.l->exit_checks_len = this.l->exit_checks_len + 1;
+                };
+            };
+            ch = nx;
+        };
+    };
+
+    void lower_stmt(u32 id) {
+        using this;
+        ast::AstUnit* u = this.l->unit;
+        ast::AstNode* n = u->get(id);
+        if n == null { return; };
+        if this.l->failed { return; };
+        if n->kind == ast::NodeKind::Block { this.lower_block(id); return; };
+        if n->kind == ast::NodeKind::Discard { this.lower_discard(u, n); return; };
+        if n->kind == ast::NodeKind::Defer { this.lower_defer_stmt(u, n); return; };
+        if n->kind == ast::NodeKind::DeferGroup { this.lower_defer_group(u, n); return; };
+        if n->kind == ast::NodeKind::Let { this.lower_let(u, n); return; };
+        if n->kind == ast::NodeKind::Assign { this.lower_assign(u, n); return; };
+        if n->kind == ast::NodeKind::Return { this.lower_return(u, n); return; };
+        if n->kind == ast::NodeKind::If { this.lower_if(u, n); return; };
+        if n->kind == ast::NodeKind::While { this.lower_while(u, n); return; };
+        if n->kind == ast::NodeKind::For { this.lower_for(u, n, id); return; };
+        if n->kind == ast::NodeKind::Break { this.lower_break_continue(u, n, true); return; };
+        if n->kind == ast::NodeKind::Continue { this.lower_break_continue(u, n, false); return; };
+        if n->kind == ast::NodeKind::Switch { this.lower_switch(u, n); return; };
+        if n->kind == ast::NodeKind::Using { return; };
+        if n->kind == ast::NodeKind::Suspend {
+            this.lower_suspend(u, n);
+            return;
+        };
+        if n->kind == ast::NodeKind::Contract { this.lower_contract_stmt(u, n); return; };
+        if n->kind == ast::NodeKind::Label { this.lower_label(u, n); return; };
+        if n->kind == ast::NodeKind::Goto { this.lower_goto(u, n); return; };
+        // Expression statement.
+        Val v = this.l->exprs.lower_expr(id, ir::none());
+    };
+
+};
+
+};
+

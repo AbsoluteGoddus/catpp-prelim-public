@@ -6,8 +6,8 @@ The 20 required demo sources now live in `demos/` in this repository, with
 expected outputs in `demos/expected/`. rXPP is no longer part of the build or
 tests.
 
-Original source: `C:\Users\absol\RustroverProjects\rXPP` (branch `parser-rewrite`).
-Scanner note: a scan of `E:\Dev` found **no** `demo*.xpp` files. All demos are in the rXPP repo.
+Original source: `rXPP` (branch `parser-rewrite`).
+Scanner note: a scan of the development workspace found **no** `demo*.xpp` files. All demos are in the rXPP repo.
 
 Rule for Catpp v0: v0 must compile every original `demo*.xpp` that rXPP can compile,
 unless the user changed a feature on purpose.
@@ -27,10 +27,10 @@ demo7.xpp   47    demo14.xpp 174    demo21.xpp  76
 ```
 
 There is no `demo1.xpp`; `demo.xpp` is the first file.
-`demo6.xpp` includes `C:\Users\absol\RustroverProjects\rXPP\test_include.xpp`
+`demo6.xpp` includes `rXPP\test_include.xpp`
 (3 lines: `u32 add(u32 a, u32 b) { return a + b; };`).
 
-Copies in `C:\Users\absol\Documents\Codex\rxpp-check\demo6.xpp`, `demo7.xpp` and
+Copies in `rxpp-check\demo6.xpp`, `demo7.xpp` and
 `demo8.xpp` are byte-identical to the repo files (checked with `diff -q`).
 
 ---
@@ -61,7 +61,7 @@ Features:
 - Destructor order at block exit (comment: `h` destroyed first, then `g`).
 - `Point p = Point { .x = 3, .y = 4 };` — designated initializer.
 - `Guard g = Guard(&counter, p.x);` — constructor call form.
-- `using this;` inside a method, `this->counter`.
+- `using this;` inside a method, `this.counter`.
 - `let result = counter;` — type inference.
 
 ## demo3.xpp
@@ -152,7 +152,7 @@ Features:
 Shows: an extension contract with `provide`/`require`/`define` and `extend`.
 
 Features (tab-indented file):
-- `struct CircularQueue { u64 count; u64 capacity_value; u64 size() { return this->count; }; u64 capacity() { ... }; };`
+- `struct CircularQueue { u64 count; u64 capacity_value; u64 size() { return this.count; }; u64 capacity() { ... }; };`
 - `extension Queue { provide: { ... } require: { ... } define: { ... } };`
   — sections without `}` separators between them; method bodies end with `};`
   or `}` before the next section.
@@ -169,7 +169,7 @@ Features:
 - Struct methods `u32 get()`, override of a provided default (`u32 label() { return 100; };`).
 - `extension CounterOps { require: { u32 get(); }; provide: { u32 twice() { using this; ... }; u32 label() { ... }; }; define: { u32 plus(u32 amount) { ... }; }; };`
   — `require`/`provide`/`define` with `; ` after each section block.
-- Extension methods using other extensions: `this->twice()`, `twice() + get()`.
+- Extension methods using other extensions: `this.twice()`, `twice() + get()`.
 - `extend Counter by CounterOps, CounterState, CounterExtras;` — multiple extensions
   in one `extend`.
 - `extend Counter by CounterOps;` again — duplicate application allowed.

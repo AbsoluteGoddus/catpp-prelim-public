@@ -1,12 +1,12 @@
 # 01 — Repository and module layout
 
-Status: `[agreed]` repository is at `E:\Dev\Catpp\`. Layout details below are
+Status: `[agreed]` the repository root is `.`. Layout details below are
 `[proposed]` unless marked.
 
 ## Top-level layout
 
 ```text
-E:\Dev\Catpp\
+Catpp\
   spec\                 design docs (this folder is spec\drafts\v0\)
   include\              libAether modules (the standard library itself)
   code\

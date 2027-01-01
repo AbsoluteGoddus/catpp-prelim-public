@@ -373,3 +373,42 @@ Angle-bracket arguments are covered by `trait_args_module` (the exact
 `my_trait<"Hello, World!"> module foo` form with a string argument that changes
 emitted code), plus error tests for wrong count, wrong type, non-comptime value
 and out-of-range argument reads (`E4020` / `E4033`).
+
+
+## Compiler block traits
+
+`public`, `required`, `provided` and `defined` are compiler block traits
+written without a colon. They work anywhere a body can sit:
+
+```
+public { ... };
+required { ... };
+provided { ... };
+defined { ... };
+```
+
+- `public` marks every declaration inside it `pub`.
+- In an extension, `required { ... };` is the old `require:` section,
+  `provided { ... };` is the old `provide:` section and `defined { ... };` is
+  the old `define:` section. A single method may follow the trait without a
+  brace block: `defined Type name(params) { ... };`.
+- Old colon section labels are rejected with a help line that names the block
+  trait form.
+- `required` methods have no body and state a method that the extended type
+  provides.
+
+## Comptime type functions
+
+A comptime function that returns `type` is named in PascalCase and is written
+without `()` in type positions:
+
+```
+comptime type GetFirstType<Ts: type[]>() { return Ts[0]; };
+struct Pair { GetFirstType<u32, f64> first; };
+```
+
+Zero-argument type functions can also use a bare name in a type position:
+`ptr_t`. Legacy lowercase names and the `()` spelling in type positions stay
+accepted. Inside a `required` block, `comptime type ptr_t();` declares an
+abstract type name. Later signatures in the same block can use it:
+`Result<ptr_t(), AllocatorError> allocate(usize amount);`.

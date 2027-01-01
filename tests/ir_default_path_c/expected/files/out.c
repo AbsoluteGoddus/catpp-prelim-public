@@ -36,6 +36,7 @@ L1:
 
 int main(int argc, char** argv) {
   (void)argc; (void)argv;
-  int32_t r = (int32_t)ir_fn_1();
+  int32_t r = {0};
+  r = (int32_t)ir_fn_1();
   return (int)r;
 }

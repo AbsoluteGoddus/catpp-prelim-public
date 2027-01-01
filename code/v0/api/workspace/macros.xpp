@@ -89,7 +89,7 @@ void macro_param_names(libAether::v0::alloc::Arena& a, libAether::TL::String::Vi
     for (usize i = 0; i <= args.length; i = i + 1) {
         let at_end = i == args.length;
         if !at_end {
-            let c = u8(args.data[i]);
+            let c = u8(args.data[i])!;
             if c == '(' || c == '[' || c == '<' { depth = depth + 1; continue; };
             if c == ')' || c == ']' || c == '>' { if depth > 0 { depth = depth - 1; }; continue; };
             if c != ',' || depth != 0 { continue; };
@@ -106,9 +106,9 @@ libAether::TL::String::View macro_substitute(libAether::v0::alloc::Arena& a, lib
     text::TextBuf tb;
     tb.init();
     let i = usize(0);
-    let quote = u8(0);
+    let quote = u8(0)!;
     while i < tmpl.length {
-        let c = u8(tmpl.data[i]);
+        let c = u8(tmpl.data[i])!;
         if quote != 0 {
             tb.putc(a, c8(c));
             if c == 92 && i + 1 < tmpl.length { i = i + 1; tb.putc(a, tmpl.data[i]); }
@@ -122,7 +122,7 @@ libAether::TL::String::View macro_substitute(libAether::v0::alloc::Arena& a, lib
             let st = i;
             i = i + 1;
             while i < tmpl.length {
-                let d = u8(tmpl.data[i]);
+                let d = u8(tmpl.data[i])!;
                 if (d >= 65 && d <= 90) || (d >= 97 && d <= 122) || (d >= 48 && d <= 57) || d == 95 { i = i + 1; } else { break; };
             };
             let id = libAether::v0::str::slice(tmpl, st, i);
@@ -230,6 +230,63 @@ pub libAether::TL::String::View hover_json(Workspace& s, libAether::v0::alloc::A
     json::JVal posj = json::jget(params, "position");
     u32 off = query::pos_offset(d.text, u32(json::jint(json::jget(posj, "line"), 0)), u32(json::jint(json::jget(posj, "character"), 0)));
     token::Token t = query::token_at(d, off);
+    if t.kind == token::TokenKind::String {
+        usize hti = query::token_lower_bound(d, t.span.start);
+        if token_is_include_string(d, hti) {
+            let hrel = lib_trim_sv(include_string_value(t));
+            let hfound = esv();
+            if resolve_include_path(s, a, d, hrel, hfound) {
+                let huri = uri_for_path(s, a, hfound);
+                text::TextBuf md;
+                md.init();
+                jw.str(a, md, "```xpp\n");
+                md.view_add(a, t.text);
+                jw.str(a, md, "\n```\n\n**include** [");
+                md.view_add(a, hfound);
+                jw.str(a, md, "](");
+                md.view_add(a, huri);
+                jw.str(a, md, ")");
+                text::TextBuf hb;
+                hb.init();
+                jw.str(a, hb, "{\"contents\":{\"kind\":\"markdown\",\"value\":");
+                jw.sv(a, hb, md.view());
+                jw.str(a, hb, "},\"range\":");
+                hb.view_add(a, range_json(a, d, t.span.start, t.span.end));
+                jw.str(a, hb, "}");
+                return hb.view();
+            };
+        };
+        return csv("null");
+    };
+    if t.kind == token::TokenKind::HashIdent {
+        let hkind = esv();
+        let hdesc = esv();
+        if seqc(t.text, "#packed") { hkind = csv("item hint"); hdesc = csv("Packs struct fields without padding. Applies to a struct declaration."); }
+        else if seqc(t.text, "#test") { hkind = csv("item hint"); hdesc = csv("Marks a function as a test. Optional arguments are a test name and a list of precondition test names."); }
+        else if seqc(t.text, "#pure") { hkind = csv("item hint"); hdesc = csv("Declares an `extern(\"C\")` function as pure so tests that call it can use the lazy test cache."); }
+        else if seqc(t.text, "#reads") { hkind = csv("item hint"); hdesc = csv("Lists files a test reads. Their contents become part of the test cache key."); }
+        else if seqc(t.text, "#res") { hkind = csv("compiler name"); hdesc = csv("Contract result value inside a `§... end: { ... }` clause."); }
+        else if seqc(t.text, "#include") { hkind = csv("preprocessor directive"); hdesc = csv("Includes another X++ file at this point."); }
+        else { return csv("null"); };
+        text::TextBuf hm;
+        hm.init();
+        jw.str(a, hm, "```xpp\n");
+        hm.view_add(a, t.text);
+        jw.str(a, hm, "\n```\n\n**");
+        hm.view_add(a, hkind);
+        jw.str(a, hm, "** `");
+        hm.view_add(a, t.text);
+        jw.str(a, hm, "`\n\n");
+        hm.view_add(a, hdesc);
+        text::TextBuf hb;
+        hb.init();
+        jw.str(a, hb, "{\"contents\":{\"kind\":\"markdown\",\"value\":");
+        jw.sv(a, hb, hm.view());
+        jw.str(a, hb, "},\"range\":");
+        hb.view_add(a, range_json(a, d, t.span.start, t.span.end));
+        jw.str(a, hb, "}");
+        return hb.view();
+    };
     if t.kind != token::TokenKind::Ident { return csv("null"); };
     SymRef r = resolve_symbol_at(s, d, t, off, idx);
     text::TextBuf md;
@@ -256,7 +313,17 @@ pub libAether::TL::String::View hover_json(Workspace& s, libAether::v0::alloc::A
         jw.str(a, md, "** `");
         md.view_add(a, sym.qname);
         jw.str(a, md, "`");
-        if sym.flags & query::SF_DEPRECATED {
+        if is_comptime_type_decl(sym) {
+            libAether::TL::String::View rty = esv();
+            if resolve_comptime_type_call(s, a, d, t, sym, rty) {
+                jw.str(a, md, "\n\n**Resolves to:** `");
+                md.view_add(a, rty);
+                jw.str(a, md, "`");
+            } else {
+                jw.str(a, md, "\n\nComptime result is unknown (cannot evaluate this function in the editor).");
+            };
+        };
+        if (sym.flags & query::SF_DEPRECATED) != 0 {
             jw.str(a, md, "\n\n> **Deprecated**");
         };
         if sym.kind == query::SK_NAMESPACE {
@@ -267,13 +334,13 @@ pub libAether::TL::String::View hover_json(Workspace& s, libAether::v0::alloc::A
                 let ctx = esv();
                 let ckind = esv();
                 for (usize ci = 0; ci < sd.sym_count; ci = ci + 1) {
-                    if seq(sd.syms[ci].qname, sym.scope) { ctx = sym.scope; ckind = kind_word(sd.syms[ci].kind); break; };
+                    if seq(sd.syms[ci].qname, sym.scope) { ctx = sym.scope; ckind = kind_code_word(sd.syms[ci].kind); break; };
                 };
                 if ctx.length == 0 {
                     for (usize di = 0; di < s.docs.len && ctx.length == 0; di = di + 1) {
                         query::Doc& od = s.docs.data[di];
                         for (usize ci = 0; ci < od.sym_count; ci = ci + 1) {
-                            if seq(od.syms[ci].qname, sym.scope) { ctx = sym.scope; ckind = kind_word(od.syms[ci].kind); break; };
+                            if seq(od.syms[ci].qname, sym.scope) { ctx = sym.scope; ckind = kind_code_word(od.syms[ci].kind); break; };
                         };
                     };
                 };
@@ -298,9 +365,10 @@ pub libAether::TL::String::View hover_json(Workspace& s, libAether::v0::alloc::A
                 jw.str(a, md, "\n```");
             };
         };
-        if sym.doc.length > 0 {
+        let sdoc = symbol_doc_fallback(s, sd, sym);
+        if sdoc.length > 0 {
             jw.str(a, md, "\n\n");
-            render_doc_comment(a, s, sd, md, sym.doc, r.doc);
+            render_doc_comment(a, s, sd, md, sdoc, r.doc);
         };
     } else if is_keyword_name(t.text) {
         jw.str(a, md, "```xpp\n");
@@ -314,6 +382,14 @@ pub libAether::TL::String::View hover_json(Workspace& s, libAether::v0::alloc::A
         jw.str(a, md, "\n```\n\n**built-in type** `");
         md.view_add(a, t.text);
         jw.str(a, md, "`");
+    } else if seqc(t.text, "trap") {
+        jw.str(a, md, "```xpp\ntrap(\"msg\")\n```\n\n**Aether::Core function** `trap`\n\nAlways traps. A trap at compile time is a compile error and it never returns.");
+    } else if seqc(t.text, "assert") {
+        jw.str(a, md, "```xpp\nassert(cond, \"msg\")\n```\n\n**Aether::Core function** `assert`\n\nTraps if `cond` is false, in release builds too. After it, the prover may treat `cond` as a fact.");
+    } else if seqc(t.text, "todo") {
+        jw.str(a, md, "```xpp\ntodo(\"msg\")\n```\n\n**Aether::Core function** `todo`\n\nAlways traps and warns that it remains. It never returns.");
+    } else if seqc(t.text, "unreachable") {
+        jw.str(a, md, "```xpp\nunreachable(\"msg\")\n```\n\n**Aether::Core function** `unreachable`\n\nTraps unless proven never reached. It never causes undefined behaviour and never returns.");
     } else {
         return csv("null");
     };
@@ -380,8 +456,8 @@ pub bool resolve_under(libAether::v0::alloc::Arena& a, libAether::TL::String::Vi
     b.init();
     if base.length > 0 {
         b.view_add(a, base);
-        let lc = u8(base.data[base.length - 1]);
-        let fc = u8(rel.data[0]);
+        let lc = u8(base.data[base.length - 1])!;
+        let fc = u8(rel.data[0])!;
         if lc != '/' && lc != 92 && fc != '/' && fc != 92 { b.putc(a, '/'); };
     };
     b.view_add(a, rel);
@@ -416,47 +492,11 @@ libAether::TL::String::View include_definition_json(Workspace& s, libAether::v0:
     if t.decoded.length > 0 { rel = t.decoded; }
     else if t.text.length >= 2 && t.text.data[0] == 34 && t.text.data[t.text.length - 1] == 34 { rel = libAether::v0::str::slice(t.text, 1, t.text.length - 1); }
     else if t.text.length >= 2 && t.text.data[0] == 39 && t.text.data[t.text.length - 1] == 39 { rel = libAether::v0::str::slice(t.text, 1, t.text.length - 1); };
-    rel = trim_sv(rel);
+    rel = lib_trim_sv(rel);
     if rel.length == 0 { return csv("[]"); };
-    let dir = esv();
-    let de = usize(0);
-    for (usize k = 0; k < d.path.length; k = k + 1) {
-        let c = u8(d.path.data[k]);
-        if c == '/' || c == 92 { de = k + 1; };
-    };
-    if de > 0 { dir = libAether::v0::str::slice(d.path, 0, de); };
+    if is_library_include(rel) && !token_is_library_include(d, ti) { return csv("[]"); };
     let found = esv();
-    let have = false;
-    let looks_abs = rel.length > 0 && (rel.data[0] == '/' || rel.data[0] == 92 || (rel.length > 2 && rel.data[1] == ':'));
-    if looks_abs {
-        let nv = normalize_path(a, rel);
-        if file_exists(dup_padded(a, nv)) { found = nv; have = true; };
-    } else {
-        if resolve_under(a, dir, rel, found) { have = true; };
-        if !have {
-            for (usize wi = 0; wi < s.ws_paths.len && !have; wi = wi + 1) {
-                if resolve_under(a, s.ws_paths.data[wi], rel, found) { have = true; break; };
-                libAether::TL::String::View incroot = s.ws_paths.data[wi];
-                text::TextBuf ib;
-                ib.init();
-                ib.view_add(a, incroot);
-                ib.str(a, "/include");
-                if resolve_under(a, ib.view(), rel, found) { have = true; break; };
-            };
-        };
-        if !have && s.root_path != null {
-            libAether::TL::String::View rootv = libAether::v0::str::from_cstr(s.root_path);
-            if resolve_under(a, rootv, rel, found) { have = true; };
-            if !have {
-                text::TextBuf ib;
-                ib.init();
-                ib.view_add(a, rootv);
-                ib.str(a, "/include");
-                if resolve_under(a, ib.view(), rel, found) { have = true; };
-            };
-        };
-    };
-    if !have { return csv("[]"); };
+    if !resolve_include_path(s, a, d, rel, found) { return csv("[]"); };
     let fp = dup_padded(a, found);
     let first_line = u32(0);
     libAether::v0::io::FileText ft = libAether::v0::io::read_file(fp);
@@ -484,7 +524,9 @@ pub libAether::TL::String::View definition_json(Workspace& s, libAether::v0::all
     ensure_workspace(s, a);
     libAether::TL::String::View uri = json::jstr(json::jget(json::jget(params, "textDocument"), "uri"));
     doc_at(s, a, uri);
-    query::Doc& d = s.docs.data[usize(find_doc(s, uri))];
+    i64 didx = find_doc(s, uri);
+    query::Doc* dptr = &s.docs.data[usize(didx)];
+    query::Doc& d = *dptr;
     json::JVal posj = json::jget(params, "position");
     u32 off = query::pos_offset(d.text, u32(json::jint(json::jget(posj, "line"), 0)), u32(json::jint(json::jget(posj, "character"), 0)));
     token::Token t = query::token_at(d, off);
@@ -547,13 +589,13 @@ pub libAether::TL::String::View references_json(Workspace& s, libAether::v0::all
 libAether::TL::String::View type_name_of_detail(libAether::TL::String::View s) {
     usize i = 0;
     while i < s.length {
-        let c = u8(s.data[i]);
+        let c = u8(s.data[i])!;
         let is_s = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
         if !is_s { i = i + 1; continue; };
         let st = i;
         let j = i + 1;
         while j < s.length {
-            let d = u8(s.data[j]);
+            let d = u8(s.data[j])!;
             if (d >= 65 && d <= 90) || (d >= 97 && d <= 122) || (d >= 48 && d <= 57) || d == 95 { j = j + 1; }
             else { break; };
         };

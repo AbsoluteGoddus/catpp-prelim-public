@@ -24,7 +24,7 @@ stage 3 C identical.
 - No behavior changes. Keep diagnostics, spans, dump bytes, generated C
   behavior and runtime results the same. Each step must pass the full gate.
 - When a step changes `code/` or `include/`, update the bootstrap binary in
-  `E:/Dev/catpp_binaries` after the Catpp commit, following the current store
+  `the binary store` after the Catpp commit, following the current store
   rule. Never push.
 - Mark the step done in this note in the same commit, or in a small follow-up
   note commit if the step commit must stay code-only. Prefer the same commit.

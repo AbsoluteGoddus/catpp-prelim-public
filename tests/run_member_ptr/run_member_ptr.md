@@ -2,6 +2,6 @@
 
 Runs bound and unbound member function pointers, a null bound pointer check, and an unbound call.
 
-Command: `-g AetherC --run`.
+Command: `run --backend c`.
 
 Expected: `f(5)` is 15, `g->(c, 7)` is 17, `none == null` is true; exit code 0.

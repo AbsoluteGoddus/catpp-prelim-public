@@ -1,0 +1,1 @@
+Checks block values and discard: a used if returns and destroys its local, discard destroys at once, a bare if needs no discard, and return in a nested bare if applies one level out. Both backends must exit 0.

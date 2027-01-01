@@ -61,7 +61,7 @@ def check_features(c, uri, expect_symbols):
 
 
 def test_real_compiler_source():
-    src = ROOT / "code" / "v0" / "generators" / "aetherc" / "overloads.xpp"
+    src = ROOT / "code" / "v0" / "compiler" / "process" / "operators.xpp"
     text = src.read_text(encoding="utf-8")
     assert len(text) > 150000, len(text)
     uri = src.as_uri()

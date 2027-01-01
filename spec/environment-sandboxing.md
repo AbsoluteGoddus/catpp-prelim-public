@@ -8,7 +8,7 @@ Design notes, 2026-12-23. This is language and API design, not a description of 
 
 The current API (`code/v0/api/api.xpp`) sandboxes with flags in `catpp::Options` (`Sandbox { read_files, write_files, host, stdio, exec, root }` and `Limits`), presets `options_safe()` and `options_full()`, and a root path check. Only reads are really enforced (the API's `read_text`/`load`, and `apex_file` in the interpreter); `sb_write`, `sb_host`, `sb_stdio` and `sb_exec` are stored but never read.
 
-AbsoluteGoddus wants that replaced by a capability model, closer to how WASI, Joe-E and Jo do it:
+The project wants that replaced by a capability model, closer to how WASI, Joe-E and Jo do it:
 
 - Lua / LuaJIT: no built-in sandbox. Hosts pass a private `_ENV` table to `load`. `debug` escapes it, binary bytecode is unverified, and the FFI needs its own restrictions (BeamNG bans `ffi.load`, function pointers, `ffi.cast`, pointer arithmetic and pointer writes). No step or memory limits in Lua.
 - WASI / Wasmtime: a module starts with no authority and gets only the imports the host links, one per capability. Files arrive as handles, not paths.
@@ -143,7 +143,7 @@ env.add_symbol<SomeSymbol, [safe]>();
 
 ### Things to enforce for the first version
 
-These were reviewed and answered "yes for now" by AbsoluteGoddus. They can change later.
+These were reviewed and answered "yes for now" by the maintainers. They can change later.
 
 1. Wildcard matching: `_` matches any comptime argument. Matching works on the canonical instantiated form. Define what `_` matches for type parameters too (for example `Foo<_, u32>` covers every `Foo<T, u32>`).
 2. Reachability: a given symbol drags in whatever its own code calls. User code can only reach symbols by calling what it was given, never by naming or reflecting on something not granted. Resolve names inside a library symbol in that symbol's own scope, not against the caller's allowlist.

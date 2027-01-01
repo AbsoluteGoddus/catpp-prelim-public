@@ -213,62 +213,34 @@ although doing so is strongly discouraged for readability.
 
 ---
 
-## 4.1 Match-Path Declarations
+## 4.1 Named Entries
 
-An APEX source may contain **one or more explicitly declared match-paths**.
-
-Each match-path is declared with the following syntax:
+An APEX source may contain **one or more named entries**:
 
 ```text
-{<!num:u64> => <!expr:apex>;}
+<@<!name:ident>>: <!expr:apex>;
 ```
 
 Where:
 
-* `<!num:u64>` is a unique unsigned 64-bit integer identifier for this match-path;
-* `<!expr:apex>` is the APEX pattern expression this path matches.
+* `<!name:ident>` is a unique entry name;
+* `<!expr:apex>` is the APEX pattern expression this entry matches.
 
 For example:
 
 ```text
-<$ws>:   (' ' | '\t' | '\n')+;
+<$ws>:   (' ' | '	' | '
+')+;
 <$ident>: <&is_identifier()>;
 
-{0 => <$ws>;}
-{1 => <$ident>;}
-{2 => <$ws> <$ident>;}
+<@ws>: <$ws>;
+<@ident>: <$ident>;
+<@pair>: <$ws> <$ident>;
 ```
 
-All match-paths share the same type and definition namespace. A type defined once is visible to all match-paths in the same APEX source.
+All entries share the same type and definition namespace. A type defined once is visible to all entries in the same APEX source.
 
-This allows a single APEX source — or file — to describe an entire grammar, with all sub-patterns compiled together into one SAST.
-
-### Path identifiers
-
-Path identifiers must be unique within an APEX source. Duplicate identifiers are an error.
-
-Path identifiers do not need to be contiguous or ordered. The following is valid:
-
-```text
-{0 => 'a';}
-{5 => 'b';}
-{99 => 'c';}
-```
-
-### Selecting a match-path
-
-When matching, the caller specifies which path to evaluate by its identifier:
-
-```cpp
-String result = my_matcher.match(
-    APEX::StaticAbstractSyntaxTree sast,
-    u32 path_id,
-    String input,
-    &bool finished
-);
-```
-
-If no `path_id` is provided, behavior is implementation-defined. Implementations may default to path `0`, require explicit selection, or error.
+Numeric match-path syntax `{N => ...}` is removed and rejected with a parse error. Entries are selected with the public API by name; their internal match-path IDs are assigned sequentially from 0 in declaration order.
 
 ### Legacy single match-path
 

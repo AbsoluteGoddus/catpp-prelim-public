@@ -15,7 +15,7 @@ Done in the main Catpp tree and the binary store:
 - Semantic tokens: legend includes namespace, type, class, struct, enum, enumMember, typeParameter, template, trait, function, method, property, field, parameter, variable, operator, attribute, macro, builtinType, this, keyword, string, number, comment and decorator; modifiers include declaration, definition, readonly, static, deprecated, defaultLibrary, comptime, modification and documentation. Resolution is scope-aware (locals and parameters beat globals, members resolve through the receiver type, same-document and open workspace docs resolve cross-file), and multi-line constructs and doc blocks emit stable line-split tokens. `augmentsSyntaxTokens` is respected by returning the full token stream so the IDE can layer it over its own highlighting.
 - Inlay hints: parameter names at calls plus an inferred return type hint on `let name = function(...)`.
 
-Exact client-side requirement: copy the rebuilt `build/xpp-lsp.exe` over `E:/Dev/catpp_binaries/xpp-lsp.exe` (the store README is updated with commit, message, size and SHA-256), then in RustRover/LSP4IJ **restart the X++ language server** so the running process loads the new binary. No other editor setting is required for hover or semantic highlighting; sticky lines use the existing LSP4IJ breadcrumbs/sticky-lines feature.
+Exact client-side requirement: copy the rebuilt `build/xpp-lsp.exe` over `xpp-lsp.exe` (the store README is updated with commit, message, size and SHA-256), then in RustRover/LSP4IJ **restart the X++ language server** so the running process loads the new binary. No other editor setting is required for hover or semantic highlighting; sticky lines use the existing LSP4IJ breadcrumbs/sticky-lines feature.
 
 ## 1. Doc comments and markdown
 
@@ -65,7 +65,7 @@ Limit from the client: LSP4IJ `file://` links open the file at the line; it does
 - RustRover shows a bar at the top with the current path (namespace, class, section, method), and sticky lines. LSP4IJ builds breadcrumbs and sticky lines from `textDocument/documentSymbol`.
 - Today the server returns a flat list of symbols with `containerName`. Return hierarchical `DocumentSymbol` instead, with children and proper ranges:
   - namespaces and modules, then classes, structs, enums, enum structs;
-  - inside them fields, constants, constructors, methods, operators, `public:` and `private:` sections if useful;
+  - inside them fields, constants, constructors, methods, operators, and `public` block traits if useful (old `public:`/`private:` sections are accepted input);
   - top-level functions and globals;
   - `full` document range and `selectionRange` for each.
 - Check the Structure view too, it uses the same response.
@@ -83,7 +83,7 @@ Limit from the client: LSP4IJ `file://` links open the file at the line; it does
 
 ## 5. Completion
 
-Current behaviour: keywords by prefix, plus every symbol of every open document by prefix, plus members after `.`, `::` and `->` found by name and a rough read of the variable type text in the same file. Kind and detail on items, docs from resolve.
+Current behaviour: keywords by prefix, plus every symbol of every open document by prefix, plus members after `.`, `::` and `->` resolved to the receiver type (including through comptime type aliases such as `PtrT` used without `()`, and members inside `public`, `required`, `defined` and `provided` block traits). Block-trait keywords `public`, `required`, `defined` and `provided` are offered without colons only where a declaration body fits (after `{`, `}` or `;`), not inside expressions or argument lists. Kind and detail on items, docs from resolve. The formatter rewrites old colon labels (`public:`, `require:`, `provide:`, `define:`) to the block-trait form (`public { ... };`, `required { ... };`, `provided { ... };`, `defined { ... };`).
 
 What can be added, in rough priority order:
 
@@ -93,7 +93,7 @@ What can be added, in rough priority order:
 4. Detail and docs: full signature as detail, markdown docs from doxygen comments on the item or on resolve.
 5. Insert text: argument placeholder snippets (`name(${1:arg})`), insert vs replace ranges, `filterText`, `sortText` so scope order beats alphabetical.
 6. Type-position completion: structs, classes, enums, type parameters and qualified names, with generic type arguments.
-7. Context-specific items: field names in designated initializers (`{ .data = ... }`), enum values after `case` and in comparisons, names after `using`, labels after `goto`, attributes after `@` and `@c_include`, `public:`/`private:` and keywords such as `safe` only where they fit.
+7. Context-specific items: field names in designated initializers (`{ .data = ... }`), enum values after `case` and in comparisons, names after `using`, labels after `goto`, attributes after `@` and `@c_include`, block traits `public`/`required`/`defined`/`provided` and keywords such as `safe` only where they fit.
 8. Overloads: either one item per overload or a merged item; make sure `signatureHelp` and completion agree.
 9. Trigger characters: `.`, `:`, `>`, `(`, `@`, `<`, space after a keyword is optional.
 
@@ -103,7 +103,7 @@ What can be added, in rough priority order:
 - Inlay hints already show parameter names; add return type hints for `let` and type hints for literal arguments, and color them via the client.
 - Code actions: "go to documentation", insert missing doc comment template, quick fixes with `file://` links to docs, "convert `///` to doxygen comment" if old Rust-style comments exist.
 - Document links: make `@c_include`, `@static_include` and URLs in comments clickable.
-- Structure view section headers (`public:` / `private:`) and folding ranges aligned with it.
+- Structure view section headers (`public`, `required`, `defined`, `provided`; legacy colon labels are rewritten) and folding ranges aligned with it.
 - Diagnostic messages with markdown and links to the relevant spec page, where LSP4IJ supports markdown diagnostics.
 - CodeLens can be revisited later if the LSP4IJ click bug is fixed.
 - Call hierarchy already exists; check it uses real resolution rather than name matching.

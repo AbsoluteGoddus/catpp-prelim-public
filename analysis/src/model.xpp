@@ -64,6 +64,13 @@ pub struct ExtendRec {
     u32 end;
 };
 
+pub struct ExportRec {
+        public:
+    libAether::TL::String::View scope;
+    libAether::TL::String::View path;
+    libAether::TL::String::View target;
+};
+
 pub struct DocIndex {
         public:
     libAether::TL::String::View path;
@@ -77,6 +84,8 @@ pub struct DocIndex {
     usize include_count;
     ExtendRec* extends;
     usize extend_count;
+    ExportRec* exports;
+    usize export_count;
     util::LineMap lm;
     u32 syntax_errors;
     bool reused;
@@ -117,11 +126,18 @@ pub struct Index {
     u32 n_cap;
     i64* next_same;
     usize unresolved;
+    ExportRec* exports;
+    usize export_count;
 };
 
 pub bool is_type_kind(libAether::TL::String::View k) {
     if util::seqc(k, "struct") || util::seqc(k, "class") || util::seqc(k, "enum") || util::seqc(k, "trait") || util::seqc(k, "extension") { return true; };
     return false;
+};
+pub bool is_comptime_type_decl(Sym* s) {
+    if s == null { return false; };
+    if s->signature.length < 14 { return false; };
+    return util::sv_eq(libAether::v0::str::slice(s->signature, 0, 14), util::csv("comptime type "));
 };
 pub bool is_callable_kind(libAether::TL::String::View k) {
     if util::seqc(k, "function") || util::seqc(k, "method") || util::seqc(k, "macro") || util::seqc(k, "trait") { return true; };
@@ -155,6 +171,8 @@ pub i64 lookup_in_scopes(Index& idx, libAether::TL::String::View scope, libAethe
         else { cand = util::concat3(a, cur, util::csv("::"), name); };
         i64 hit = qname_lookup(idx, cand);
         if hit >= 0 { return hit; };
+        hit = qname_lookup_export(*idx.arena, idx, cand, 0);
+        if hit >= 0 { return hit; };
         if cur.length == 0 { break; };
         cur = scope_parent(cur);
         guard = guard + 1;
@@ -164,7 +182,7 @@ pub i64 lookup_in_scopes(Index& idx, libAether::TL::String::View scope, libAethe
 u64 hash_qname(libAether::TL::String::View s) {
     let h = u64(14695981039346656037);
     for (usize i = 0; i < s.length; i = i + 1) {
-        h = h ^ u64(u8(s.data[i]));
+        h = h ^ u64(u8(s.data[i])!);
         h = h * u64(1099511628211);
     };
     return h;
@@ -250,6 +268,38 @@ pub void table_build(libAether::v0::alloc::Arena& a, Index& idx) {
         q_insert(idx, s->qname, i64(i));
         n_insert(idx, s->name, i64(i));
     };
+    // Flatten export edges and resolve their targets to canonical modules.
+    usize etotal = 0;
+    for (usize di = 0; di < idx.doc_count; di = di + 1) { etotal = etotal + idx.docs[di].export_count; };
+    idx.export_count = etotal;
+    idx.exports = null;
+    if etotal > 0 {
+        idx.exports = libAether::v0::alloc::arena_alloc_type<ExportRec>(a, etotal + 1);
+        if idx.exports != null {
+            usize k = 0;
+            for (usize di = 0; di < idx.doc_count; di = di + 1) {
+                DocIndex& d = idx.docs[di];
+                for (usize ei = 0; ei < d.export_count; ei = ei + 1) {
+                    idx.exports[k] = ExportRec { .scope = d.exports[ei].scope, .path = d.exports[ei].path, .target = util::esv() };
+                    k = k + 1;
+                };
+            };
+            let rounds = etotal + 1;
+            for (usize round = 0; round < rounds; round = round + 1) {
+                let progressed = false;
+                for (usize ei = 0; ei < etotal; ei = ei + 1) {
+                    if idx.exports[ei].target.length > 0 { continue; };
+                    i64 hit = lookup_in_scopes(idx, idx.exports[ei].scope, idx.exports[ei].path);
+                    if hit < 0 { continue; };
+                    Sym* ts = idx.syms[usize(hit)].sym;
+                    if !util::seqc(ts->kind, "module") && !util::seqc(ts->kind, "namespace") { continue; };
+                    idx.exports[ei].target = ts->qname;
+                    progressed = true;
+                };
+                if !progressed { break; };
+            };
+        };
+    };
     // Link same-name symbols after insertion.
     for (usize i = 0; i < total; i = i + 1) {
         Sym* s = idx.syms[i].sym;
@@ -289,6 +339,42 @@ pub i64 unique_name_lookup(Index& idx, libAether::TL::String::View name, u32& co
 
 // Resolves one raw reference from document `doc`. Returns the flat symbol index
 // or -1 when unresolved.
+// Resolves an export alias qname: `scope::alias...` maps to `target...`.
+pub i64 qname_lookup_export(libAether::v0::alloc::Arena& a, Index& idx, libAether::TL::String::View q, usize depth) {
+    i64 direct = qname_lookup(idx, q);
+    if direct >= 0 { return direct; };
+    if depth > 32 || idx.export_count == 0 || idx.exports == null { return -1; };
+    for (usize ei = 0; ei < idx.export_count; ei = ei + 1) {
+        ExportRec rec = idx.exports[ei];
+        if rec.target.length == 0 || rec.scope.length == 0 { continue; };
+        if q.length <= rec.scope.length + 2 { continue; };
+        if !util::sv_eq(libAether::v0::str::slice(q, 0, rec.scope.length), rec.scope) { continue; };
+        if q.data[rec.scope.length] != 58 || q.data[rec.scope.length + 1] != 58 { continue; };
+        libAether::TL::String::View rest = libAether::v0::str::slice(q, rec.scope.length + 2, q.length);
+        libAether::TL::String::View alias = rec.target;
+        let last = i64(-1);
+        for (usize k = 0; k < alias.length; k = k + 1) { if alias.data[k] == 58 { last = i64(k); } };
+        if last >= 0 { alias = libAether::v0::str::slice(alias, usize(last) + 1, alias.length); };
+        if alias.length == 0 || rest.length < alias.length { continue; };
+        if !util::sv_eq(libAether::v0::str::slice(rest, 0, alias.length), alias) { continue; };
+        let sep_ok = true;
+        if rest.length > alias.length {
+            if !(u8(rest.data[alias.length])! == 58 && rest.length > alias.length + 1 && u8(rest.data[alias.length + 1])! == 58) { sep_ok = false; };
+        };
+        if !sep_ok { continue; };
+        libAether::TL::String::View cand = rec.target;
+        if rest.length > alias.length {
+            cand = util::concat2(a, cand, libAether::v0::str::slice(rest, alias.length, rest.length));
+        };
+        i64 hit = qname_lookup_export(a, idx, cand, depth + 1);
+        if hit >= 0 {
+            Sym* s = idx.syms[usize(hit)].sym;
+            if s->is_pub || util::seqc(s->kind, "module") || util::seqc(s->kind, "namespace") { return hit; };
+        };
+    };
+    return -1;
+};
+
 pub i64 resolve_ref(libAether::v0::alloc::Arena& a, Index& idx, u32 doc, RawRef& r) {
     if r.seg_count > 1 {
         // Build the qualified prefix covered by this segment.
@@ -307,8 +393,10 @@ pub i64 resolve_ref(libAether::v0::alloc::Arena& a, Index& idx, u32 doc, RawRef&
             if seen == want { break; };
         };
         libAether::TL::String::View prefix = libAether::v0::str::slice(r.group, 0, last_end);
-        // Exact qualified lookup.
+        // Exact qualified lookup (direct, then through export aliases).
         let direct = qname_lookup(idx, prefix);
+        if direct >= 0 { return direct; };
+        direct = qname_lookup_export(a, idx, prefix, 0);
         if direct >= 0 { return direct; };
         // Inside the lexical scope chain.
         let cur = r.scope;
@@ -318,6 +406,8 @@ pub i64 resolve_ref(libAether::v0::alloc::Arena& a, Index& idx, u32 doc, RawRef&
             if cur.length == 0 { cand = prefix; }
             else { cand = util::concat3(a, cur, util::csv("::"), prefix); };
             i64 hit = qname_lookup(idx, cand);
+            if hit >= 0 { return hit; };
+            hit = qname_lookup_export(a, idx, cand, 0);
             if hit >= 0 { return hit; };
             if cur.length == 0 { break; };
             cur = scope_parent(cur);
@@ -352,10 +442,23 @@ pub i64 resolve_ref(libAether::v0::alloc::Arena& a, Index& idx, u32 doc, RawRef&
         i64 hit = lookup_in_scopes(idx, r.scope, r.name);
         if hit >= 0 { return hit; };
     };
-    // Same-document match by name.
-    DocIndex& d = idx.docs[usize(doc)];
+    // Comptime type functions are valid in type positions without `()`.
     let found = i64(-1);
     let count = u32(0);
+    for (usize si = 0; si < idx.sym_count; si = si + 1) {
+        Sym* s = idx.syms[si].sym;
+        if util::sv_eq(s->name, r.name) && is_comptime_type_decl(s) {
+            if idx.syms[si].doc == doc {
+                found = i64(si);
+                count = count + 1;
+            };
+        };
+    };
+    if count >= 1 { return found; };
+    // Same-document match by name.
+    DocIndex& d = idx.docs[usize(doc)];
+    found = i64(-1);
+    count = 0;
     for (usize si = 0; si < idx.sym_count; si = si + 1) {
         Sym* s = idx.syms[si].sym;
         if util::sv_eq(s->name, r.name) {
@@ -366,6 +469,11 @@ pub i64 resolve_ref(libAether::v0::alloc::Arena& a, Index& idx, u32 doc, RawRef&
         };
     };
     if count >= 1 { return found; };
+    // Comptime type function from another document.
+    for (usize si = 0; si < idx.sym_count; si = si + 1) {
+        Sym* s = idx.syms[si].sym;
+        if util::sv_eq(s->name, r.name) && is_comptime_type_decl(s) { return i64(si); };
+    };
     // Unique name across the whole index.
     let uniq = unique_name_lookup(idx, r.name, count);
     if count == 1 { return uniq; };

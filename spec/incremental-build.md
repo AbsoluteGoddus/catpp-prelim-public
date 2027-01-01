@@ -171,7 +171,7 @@ Approved decisions:
   `enable_cache` so a cold build populates the cache and the next build is warm;
   the old `enable_cache_auto` marker path remains in the API but is no longer
   the CLI default.
-- Split C output becoming the default, with `--emit-single` / `CATPP_EMIT=single`
+- Split C output becoming the default, with `--single` / `CATPP_EMIT=single`
   for the old single-file output, is approved and implemented in section 3.5.
   Single-file output stays byte-identical between cold, warm and `--no-cache`
   runs.
@@ -289,7 +289,7 @@ includes it. This is still much cheaper than a full rebuild.
   output: selfhost expects stage-2 and stage-3 C to be identical, and the
   demo check has been compared byte-for-byte against the previous compiler.
   A multi-file output cannot be byte-identical to the single-file C. Keep the
-  single-file `-g AetherC` output as the default or keep a canonical
+  single-file C output as the default or keep a canonical
   concatenated form for equality checks. Add an explicit comparison of the
   assembled single-file output from the incremental path when that path is
   used. Do not weaken the existing checks silently.
@@ -352,13 +352,13 @@ Implemented in the compiler, CLI and C support helpers:
     `apex_long_output_c` (the Var set in module 0 was invisible to the
     substitute call in another module). The generator scans generated C code
     outside strings/comments and falls back to the combined unit.
-- **Single-file mode.** `--emit-single` and `CATPP_EMIT=single` call the old
+- **Single-file mode.** `--single` and `CATPP_EMIT=single` call the old
   `emit_c` path unchanged; its C is byte-for-byte identical to the level 1
   compiler (checked on the compiler source). `selfhost.sh`, the generated-C
   comparison tests, `tests/demos.sh`, `lsp/build.sh` and `api_selftest.sh`
-  pass `--emit-single` or `CATPP_EMIT=single`. Default `-g AetherC` output
-  without `--run`/`--build` writes `<base>.h` plus `<base>.m0.c`,
-  `<base>.m1.c`, ... next to `-o`; `--run`/`--build` build from the cache.
+  pass `--single` or `CATPP_EMIT=single`. Default `check --emit c` output
+  writes `<base>.h` plus `<base>.m0.c`, `<base>.m1.c`, ... next to `-o`;
+  `run --backend c` and `build` build from the cache.
 - **Object cache.** Objects live in `.catpp/cache/obj/<key>.o` with
   `<key>.meta` (unit index, compiler/format versions, CC name, flags, header
   hash, C hash); generated C/header live in `.catpp/cache/inc/`; link stamps
@@ -401,7 +401,7 @@ Traps settled for the split path:
   is still a single-TU assumption for split output (hashing the header makes
   the cache safe, but does not make its static state shared across TUs); the
   known `csupport.h` Var table falls back as above, and other custom headers
-  with mutable statics should use `--emit-single`.
+  with mutable statics should use `--single`.
 - **Initialisation order.** Globals are defined once in module 0 and
   `__catpp_init_globals` keeps the exact `global_init_order` from the single
   file; the main wrapper calls it before `main` as before.
@@ -525,7 +525,7 @@ dominates the total. The touch-only build stays a cache hit and is close to
 the warm build; a one-body change reparses that one file and rebuilds the same
 C output.
 
-Direct self-compile timer (`./build/catpp.exe code/v0/main.xpp -g AetherC -o
+Direct self-compile timer (`./build/catpp.exe check --emit c code/v0/main.xpp -o
 <out.c>`), same session:
 
 | State | Time |
@@ -560,7 +560,7 @@ build recomputes manifest records/include edges and rewrites the manifest.
 
 Level 1 and level 2 decisions (SHA-256 behind a swappable module, per-module
 granularity, `.catpp/cache/`, `.catpp/` reserved, split C output default with
-`--emit-single`, per-module `.o` cache and cached link stamps) are recorded in
+`--single`, per-module `.o` cache and cached link stamps) are recorded in
 sections 2.5 and 3.5 and are no longer open. The remaining Step 3 (AetherLLVM)
 is still a proposal.
 
@@ -580,7 +580,7 @@ Decisions resolved in this implementation:
 1. SHA-256 content hashes are used behind `cachehash`.
 2. Per-module objects (one `.xpp` file = one module) come first; per-function
    objects remain later work.
-3. Split C output is the default; `--emit-single` / `CATPP_EMIT=single` keeps
+3. Split C output is the default; `--single` / `CATPP_EMIT=single` keeps
    the old single-file output.
 4. Cached objects, generated split C/header and link stamps live under
    `.catpp/cache/` (`obj/`, `inc/`, `link/`).
@@ -598,7 +598,7 @@ compiler was built. Section 6.3 supersedes these numbers with the parallel
 compile and external-include hashing work; this table stays for comparison. The primary table uses the
 same direct self-build path as the level 1 direct timer, but with the default
 split build and the object/link cache:
-`CATPP_BUILD_TIMING=1 ./build/catpp.exe code/v0/main.xpp -g AetherC --build -o
+`CATPP_BUILD_TIMING=1 ./build/catpp.exe build code/v0/main.xpp -o
 build/bench_catpp.exe`. `catpp` is the compiler wall time (including lex,
 parse, analyse, comptime, codegen, hashing and cache I/O), `gcc` is the sum of
 per-module `gcc -c` wall times, `link` is the link wall time, and `total` is
@@ -630,7 +630,7 @@ time is larger than single-file C because this host starts 31 separate `gcc`
 processes (about 0.3-0.5 s per small module); cold total is therefore not a
 win yet, only warm/body builds are.
 
-`bash build.sh` now builds Catpp and the test runner with `--build` split
+`bash build.sh` now builds Catpp and the test runner with `build` split
 objects and reports `timing_ms: catpp=... gcc=... link=... total=...`. A warm
 `bash build.sh --full` run observed after the cache was populated reported
 `catpp=1250 gcc=312 link=609 total=4164` (including both targets; one object
@@ -638,14 +638,14 @@ was recompiled after the measurement source restore); the earlier warm
 `selfhost.sh` bootstrap reported `catpp=1876 gcc=0 link=531 total=4967`.
 `bash build.sh --full` copies the store binary over `build/catpp.exe` before
 building, which changes that target's stamp and forces a relink; a plain
-repeated `--build` to the same executable path, or `bash build.sh` when source
+repeated `build` to the same executable path, or `bash build.sh` when source
 sigs are unchanged, does not relink.
 
 Level 2 verification: `bash selfhost.sh` passed with 579/0 tests and
 stage-2/stage-3 C identical; `tests/demos.sh` 20/20 with single-file C;
 default split builds of all 20 demos also matched expected stdout/exit codes
 20/20; LSP features and LSP stress passed; `api_selftest.sh` passed; full
-stress suite 208/208 passed. Single-file output from `--emit-single` was
+stress suite 208/208 passed. Single-file output from `--single` was
 byte-identical to the level 1 compiler's C for the compiler source (same
 SHA-256 for both outputs).
 
@@ -695,7 +695,7 @@ links only after every object compiles. Object keys, cache paths and fallback
 rules are unchanged.
 
 Measured with `CATPP_BUILD_TIMING=1 ./build/catpp.exe code/v0/main.xpp -g
-AetherC --build -o build/bench_scaling.exe --jobs N`; each cold row cleared
+build -o build/bench_scaling.exe --jobs N`; each cold row cleared
 `.catpp/cache` and each interface row added a new `pub u64 iface_probe()`
 function in `mem.xpp` (new header hash, all 32 modules recompiled):
 

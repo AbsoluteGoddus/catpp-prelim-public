@@ -4,6 +4,6 @@ Checks that the token dump lists every loaded file in load order: the main file 
 
 Input: `include_dump.xpp` includes `helper.xpp`.
 
-Command: `--dToken -o tests/include_dump/out.tokens.txt`.
+Command: `--emit tokens -o tests/include_dump/out.tokens.txt`.
 
 Expected: `out.tokens.txt` has a `# catpp tokens v1 file=...` header for the main file and one for `helper.xpp`.

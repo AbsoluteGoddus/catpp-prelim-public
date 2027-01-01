@@ -49,6 +49,27 @@ pub struct ProcFlags {
     bool is_extern_c;
 };
 
+pub libAether::TL::String::View proc_alias_last(libAether::TL::String::View t) {
+    libAether::TL::String::View s = t;
+    usize i = 0;
+    while i + 1 < s.length {
+        if u8(s.data[i])! == 58 && u8(s.data[i + 1])! == 58 { s = libAether::v0::str::slice(s, i + 2, s.length); i = 0; continue; };
+        i = i + 1;
+    };
+    return s;
+};
+
+pub bool proc_type_is_distinct(Program& prog, libAether::TL::String::View t) {
+    libAether::TL::String::View n = proc_alias_last(t);
+    usize i = 0;
+    while i < prog.len {
+        ProcSym s = prog.syms[i];
+        if s.kind == ProcKind::PKTypeAlias && s.is_distinct && (libAether::v0::str::eq(s.name, n) || libAether::v0::str::eq(s.qname, t)) { return true; };
+        i = i + 1;
+    };
+    return false;
+};
+
 pub ProcFlags proc_flags_empty() {
     return ProcFlags {
         .is_pub = false,
@@ -75,6 +96,9 @@ pub ProcSection proc_section_from_code(u32 code) {
     if code == 3 { return ProcSection::PSDefine; };
     if code == 4 { return ProcSection::PSCtor; };
     if code == 5 { return ProcSection::PSDtor; };
+    if code == 6 { return ProcSection::PSRequire; };
+    if code == 7 { return ProcSection::PSProvide; };
+    if code == 8 { return ProcSection::PSDefine; };
     return ProcSection::PSPlain;
 };
 
@@ -91,6 +115,7 @@ pub struct ProcSym {
     u32 params;   // parameter count for functions and extension methods
     ProcSection section;
     ProcFlags flags;
+    bool is_distinct;
 };
 
 // One `extend Target by Extension;` binding found by analyze (used by the
@@ -101,6 +126,20 @@ pub struct ExtBind {
     u32 ext_sym;
     libAether::TL::String::View target_qname;
     libAether::TL::String::View ext_qname;
+};
+
+// One `export <path>;` edge. `scope` is the exporting module scope, `path`
+// is the written target path, and `target` is the canonical exported module
+// qname filled in by build_exports. `alias` is the last segment of target.
+pub struct ExportRec {
+        public:
+    libAether::TL::String::View scope;
+    libAether::TL::String::View path;
+    libAether::TL::String::View target;
+    libAether::TL::String::View alias;
+    u32 unit;
+    u32 node;
+    bool bad;
 };
 
 // One level of a macro origin chain: the macro definition, the emit scope (or
@@ -119,14 +158,7 @@ pub struct GenFrame {
 };
 
 u64 proc_hash_q(libAether::TL::String::View s) {
-    u64 h = u64(1469598103934665603);
-    usize i = 0;
-    while i < s.length {
-        h = h ^ u64(u8(s.data[i]));
-        h = h * u64(1099511628211);
-        i = i + 1;
-    };
-    return h;
+    return text::fnv_view(s);
 };
 
 pub class Program {
@@ -166,6 +198,12 @@ pub class Program {
     bool sym_key_ready;
     // Release builds loosen overflow checks outside explicit `safe` blocks.
     bool release;
+    bool checked_index;
+    // `export` edges and a scratch arena for alias lookup.
+    ExportRec* exports;
+    usize export_len;
+    usize export_cap;
+    libAether::v0::alloc::Arena* lookup_arena;
 
         public:
     void sym_bucket_rehash(libAether::v0::alloc::Arena& a, usize new_cap) {
@@ -217,25 +255,12 @@ pub class Program {
 
     bool push_ext_bind(libAether::v0::alloc::Arena& a, ExtBind b) {
         using this;
-        ExtBind* p = ext_binds;
-        usize l = ext_len;
-        usize c = ext_cap;
-        if !libAether::v0::vec::append<ExtBind>(a, &p, l, c, b, 16) { return false; };
-        ext_binds = p;
-        ext_len = l;
-        ext_cap = c;
-        return true;
+        return libAether::v0::vec::append<ExtBind>(a, &ext_binds, ext_len, ext_cap, b, 16);
     };
 
     u32 push_gen_frame(libAether::v0::alloc::Arena& a, GenFrame g) {
         using this;
-        GenFrame* p = gen_frames;
-        usize l = gen_frames_len;
-        usize c = gen_frames_cap;
-        if !libAether::v0::vec::append<GenFrame>(a, &p, l, c, g, 8) { return 0; };
-        gen_frames = p;
-        gen_frames_len = l;
-        gen_frames_cap = c;
+        if !libAether::v0::vec::append<GenFrame>(a, &gen_frames, gen_frames_len, gen_frames_cap, g, 8) { return 0; };
         return u32(gen_frames_len);
     };
 
@@ -265,6 +290,11 @@ pub class Program {
         sym_key_len = 0;
         sym_key_ready = false;
         release = false;
+        checked_index = true;
+        exports = null;
+        export_len = 0;
+        export_cap = 0;
+        lookup_arena = null;
         this.type_pattern.init();
     };
 
@@ -519,6 +549,7 @@ pub class Program {
         s.params = 0;
         s.section = ProcSection::PSPlain;
         s.flags = proc_flags_from_node(n->flags);
+        s.is_distinct = false;
     
         switch (n->kind) {
             ast::NodeKind::Module: {
@@ -667,6 +698,7 @@ pub class Program {
             };
             ast::NodeKind::TypeAlias: {
                 s.kind = ProcKind::PKTypeAlias;
+                s.is_distinct = n->payload == 1u64;
                 s.qname = qualify(a, scope, n->text);
                 s.name = n->text;
                 s.type_text = n->text2;
@@ -695,6 +727,38 @@ pub class Program {
                 return;
             };
             ast::NodeKind::Attribute: {
+                if text::sv_eq_cstr(n->text, "print") {
+                    u32 pc = n->first_child;
+                    while pc != 0 {
+                        ast::AstNode* pn = u.get(pc);
+                        if pn == null { break; };
+                        if pn->kind == ast::NodeKind::StringLit {
+                            libAether::v0::io::out_n(pn->text2.data, pn->text2.length);
+                            libAether::v0::io::out_line("");
+                        };
+                        pc = pn->next_sibling;
+                    };
+                };
+                return;
+            };
+            ast::NodeKind::Export: {
+                ExportRec rec = ExportRec {
+                    .scope = scope,
+                    .path = n->text,
+                    .target = sv_empty(),
+                    .alias = sv_empty(),
+                    .unit = uid,
+                    .node = node_id,
+                    .bad = false
+                };
+                ExportRec* ep = this.exports;
+                usize el = this.export_len;
+                usize ec = this.export_cap;
+                if libAether::v0::vec::append<ExportRec>(a, &ep, el, ec, rec, 8) {
+                    this.exports = ep;
+                    this.export_len = el;
+                    this.export_cap = ec;
+                };
                 return;
             };
             ast::NodeKind::Error: {
@@ -734,7 +798,7 @@ pub class Program {
         while c != 0 {
             ast::AstNode* cn = u.get(c);
             if cn == null { break; };
-            if cn->kind == ast::NodeKind::Module && cn->payload == 2 { marked = c; break; };
+            if cn->kind == ast::NodeKind::Module && (cn->payload & 2) != 0 { marked = c; break; };
             c = cn->next_sibling;
         };
         if marked == 0 {
@@ -755,7 +819,7 @@ pub class Program {
         };
     };
 
-    i32 find_exact(libAether::TL::String::View q) {
+    i32 find_exact_direct(libAether::TL::String::View q) {
         if this.sym_buckets_cap > 0 {
             usize bi = usize(proc_hash_q(q) & u64(this.sym_buckets_cap - 1));
             while true {
@@ -771,6 +835,47 @@ pub class Program {
         return 0;
     };
 
+    bool export_is_pub(i32 idx) {
+        if idx == 0 { return false; };
+        ProcSym s = this.syms[usize(idx - 1)];
+        return s.flags.is_pub;
+    };
+
+    // Resolves `q` through export aliases: if a prefix names `scope::alias`
+    // for an `export` edge, the corresponding path under the canonical target
+    // is looked up. Private items never resolve through an export.
+    i32 find_export_alias(libAether::TL::String::View q, usize depth) {
+        if depth > 32 || this.lookup_arena == null || this.export_len == 0 { return 0; };
+        libAether::v0::alloc::Arena& a = *this.lookup_arena;
+        for (usize i = 0; i < this.export_len; i = i + 1) {
+            ExportRec rec = this.exports[i];
+            if rec.target.length == 0 || rec.bad { continue; };
+            if rec.scope.length == 0 { continue; };
+            if q.length <= rec.scope.length + 2 { continue; };
+            if !libAether::v0::str::eq(libAether::v0::str::slice(q, 0, rec.scope.length), rec.scope) { continue; };
+            if u8(q.data[rec.scope.length])! != 58 || u8(q.data[rec.scope.length + 1])! != 58 { continue; };
+            libAether::TL::String::View rest = libAether::v0::str::slice(q, rec.scope.length + 2, q.length);
+            libAether::TL::String::View alias = last_segment(rec.target);
+            if alias.length == 0 || rest.length < alias.length { continue; };
+            if !libAether::v0::str::eq(libAether::v0::str::slice(rest, 0, alias.length), alias) { continue; };
+            if rest.length > alias.length && !(u8(rest.data[alias.length])! == 58 && rest.length > alias.length + 1 && u8(rest.data[alias.length + 1])! == 58) { continue; };
+            libAether::TL::String::View cand = rec.target;
+            if rest.length > alias.length {
+                cand = sv_cat(a, rec.target, libAether::v0::str::slice(rest, alias.length, rest.length));
+            };
+            i32 idx = this.find_exact_direct(cand);
+            if idx == 0 { idx = this.find_export_alias(cand, depth + 1); };
+            if idx != 0 && this.export_is_pub(idx) { return idx; };
+        };
+        return 0;
+    };
+
+    i32 find_exact(libAether::TL::String::View q) {
+        i32 hit = this.find_exact_direct(q);
+        if hit != 0 { return hit; };
+        return this.find_export_alias(q, 0);
+    };
+
     // Exact qname lookup for `scope::name` without building the joined string.
     i32 find_exact_join(libAether::TL::String::View scope, libAether::TL::String::View name) {
         if scope.length == 0 { return this.find_exact(name); };
@@ -779,13 +884,18 @@ pub class Program {
             usize bi = usize(h & u64(this.sym_buckets_cap - 1));
             while true {
                 u32 slot = this.sym_buckets[bi];
-                if slot == 0 { return 0; };
+                if slot == 0 { break; };
                 if qname_eq_join(this.syms[usize(slot - 1)].qname, scope, name) { return i32(slot); };
                 bi = (bi + 1) & (this.sym_buckets_cap - 1);
             };
+        } else {
+            for (usize i = 0; i < this.len; i = i + 1) {
+                if qname_eq_join(this.syms[i].qname, scope, name) { return i32(i + 1); };
+            };
         };
-        for (usize i = 0; i < this.len; i = i + 1) {
-            if qname_eq_join(this.syms[i].qname, scope, name) { return i32(i + 1); };
+        if this.lookup_arena != null && this.export_len > 0 {
+            libAether::TL::String::View q = qualify(*this.lookup_arena, scope, name);
+            return this.find_export_alias(q, 0);
         };
         return 0;
     };
@@ -800,7 +910,13 @@ pub class Program {
             cur = trim_scope(cur);
         };
         if text::sv_eq_cstr(name, "Result") {
-            i32 hit = this.find_exact_join(sv_lit("libAether::v0::alloc"), name);
+            i32 hit = this.find_exact_join(sv_lit("libAether::TL"), name);
+            if hit == 0 { hit = this.find_exact_join(sv_lit("libAether::v0::alloc"), name); };
+            if hit != 0 { return hit; };
+        };
+        if text::sv_eq_cstr(name, "Option") {
+            i32 hit = this.find_exact_join(sv_lit("libAether::TL"), name);
+            if hit == 0 { hit = this.find_exact_join(sv_lit("libAether::v0::alloc"), name); };
             if hit != 0 { return hit; };
         };
         return 0;
@@ -838,7 +954,7 @@ pub class Program {
         if owner_mod.length == 0 { return true; };
         if (libAether::v0::str::eq(use_scope, owner_mod)) { return true; };
         if libAether::v0::str::starts_with(use_scope, owner_mod) {
-            if (use_scope.length > owner_mod.length && u8(use_scope.data[owner_mod.length]) == 58 && u8(use_scope.data[owner_mod.length + 1]) == 58) { return true; };
+            if (use_scope.length > owner_mod.length && u8(use_scope.data[owner_mod.length])! == 58 && u8(use_scope.data[owner_mod.length + 1])! == 58) { return true; };
         };
         // Namespace members need no `pub` in the file that declares the namespace.
         if s.unit == use_unit && this.owner_is_namespace(owner_mod) { return true; };
@@ -857,6 +973,85 @@ pub class Program {
         libAether::TL::String::View msg = sv_cat3(a, sv_lit("`"), s.qname, sv_lit("` is private to its module; mark it `pub`"));
         libAether::TL::String::View help = sv_cat3(a, sv_lit("add `pub` before `"), last_segment(s.qname), sv_lit("` or move the use inside the same module"));
         proc_err(diags, a, 3002, sp, msg, help);
+    };
+
+    // Validates `export` declarations after collection. A target must be a
+    // visible module or namespace marked `pub`; a file with an explicit
+    // `@static_root` module must mark that module with `export` when the file
+    // uses `export`. Targets are resolved to a fixpoint so export chains are
+    // declaration-order independent; cycles stop at the target fixpoint.
+    void build_exports(libAether::v0::alloc::Arena& a, ast::AstUnit* units, usize count, diag::DiagList& diags) {
+        this.lookup_arena = &a;
+        for (usize ui = 0; ui < count; ui = ui + 1) {
+            ast::AstUnit& u = units[ui];
+            let has_export = false;
+            for (usize ni = 0; ni < u.len; ni = ni + 1) {
+                if u.nodes[ni].kind == ast::NodeKind::Export { has_export = true; break; };
+            };
+            if !has_export { continue; };
+            ast::AstNode* root = u.get(u32(1));
+            if root == null { continue; };
+            u32 c = root->first_child;
+            while c != 0 {
+                ast::AstNode* cn = u.get(c);
+                if cn == null { break; };
+                if cn->kind == ast::NodeKind::Module && (cn->payload & 2) != 0 && (cn->payload & 4) == 0 {
+                    proc_err(diags, a, 4046, cn->span, sv_lit("a file that uses `export` must mark its `@static_root` module with `export`"), sv_lit("write `export module myRoot { @static_root: true; ... };`"));
+                    break;
+                };
+                c = cn->next_sibling;
+            };
+        };
+        let rounds = this.export_len + 1;
+        for (usize round = 0; round < rounds; round = round + 1) {
+            let progressed = false;
+            for (usize i = 0; i < this.export_len; i = i + 1) {
+                ExportRec rec = this.exports[i];
+                if rec.target.length > 0 || rec.bad { continue; };
+                i32 idx = this.resolve_name(a, rec.scope, rec.path);
+                if idx == 0 { continue; };
+                ProcSym s = this.syms[usize(idx - 1)];
+                source::Span sp = source::span_make(0, 0, 0);
+                if rec.unit < count {
+                    ast::AstUnit* uu = &units[usize(rec.unit)];
+                    ast::AstNode* en = uu->get(rec.node);
+                    if en != null { sp = en->span; };
+                };
+                if s.kind != ProcKind::PKModule {
+                    libAether::TL::String::View msg = sv_cat3(a, sv_lit("`export` target `"), rec.path, sv_lit("` is not a module or namespace"));
+                    proc_err(diags, a, 4046, sp, msg, sv_lit("export a module or namespace marked `pub`"));
+                    rec.bad = true;
+                    this.exports[i] = rec;
+                    progressed = true;
+                } else if !s.flags.is_pub {
+                    libAether::TL::String::View msg = sv_cat3(a, sv_lit("`export` target `"), rec.path, sv_lit("` is not `pub`"));
+                    proc_err(diags, a, 4046, sp, msg, sv_lit("mark the target module or namespace `pub`, or export a module that is visible and `pub`"));
+                    rec.bad = true;
+                    this.exports[i] = rec;
+                    progressed = true;
+                } else {
+                    rec.target = s.qname;
+                    rec.alias = last_segment(s.qname);
+                    this.exports[i] = rec;
+                    progressed = true;
+                };
+            };
+            if !progressed { break; };
+        };
+        for (usize i = 0; i < this.export_len; i = i + 1) {
+            ExportRec rec = this.exports[i];
+            if rec.target.length > 0 || rec.bad { continue; };
+            source::Span sp = source::span_make(0, 0, 0);
+            if rec.unit < count {
+                ast::AstUnit* uu = &units[usize(rec.unit)];
+                ast::AstNode* en = uu->get(rec.node);
+                if en != null { sp = en->span; };
+            };
+            libAether::TL::String::View msg = sv_cat3(a, sv_lit("`export` target `"), rec.path, sv_lit("` is not a visible module or namespace"));
+            proc_err(diags, a, 4046, sp, msg, sv_lit("write `export path::to::module;` for a visible module or namespace marked `pub`"));
+            rec.bad = true;
+            this.exports[i] = rec;
+        };
     };
 
     u32 find_method_on(u32 owner_idx, libAether::TL::String::View name, u32 params, bool match_params) {
@@ -921,8 +1116,8 @@ libAether::TL::String::View qualify(libAether::v0::alloc::Arena& a, libAether::T
 libAether::TL::String::View module_of(libAether::TL::String::View q) {
     i32 last = -1;
     for (usize i = 0; i < q.length; i = i + 1) {
-        if u8(q.data[i]) == 58 {
-            if i + 1 < q.length && u8(q.data[i + 1]) == 58 { last = i32(i); };
+        if u8(q.data[i])! == 58 {
+            if i + 1 < q.length && u8(q.data[i + 1])! == 58 { last = i32(i); };
         };
     };
     if last < 0 { return sv_empty(); };
@@ -933,7 +1128,7 @@ libAether::TL::String::View module_of(libAether::TL::String::View q) {
 libAether::TL::String::View last_segment(libAether::TL::String::View q) {
     i32 last = -1;
     for (usize i = 0; i < q.length; i = i + 1) {
-        if u8(q.data[i]) == 58 { last = i32(i); };
+        if u8(q.data[i])! == 58 { last = i32(i); };
     };
     if last < 0 { return q; };
     return libAether::v0::str::slice(q, usize(last) + 1, q.length);
@@ -943,7 +1138,7 @@ libAether::TL::String::View last_segment(libAether::TL::String::View q) {
 libAether::TL::String::View outer_scope(libAether::TL::String::View q) {
     i32 last = -1;
     for (usize i = 0; i < q.length; i = i + 1) {
-        if u8(q.data[i]) == 58 { last = i32(i); };
+        if u8(q.data[i])! == 58 { last = i32(i); };
     };
     if last < 0 { return sv_empty(); };
     return libAether::v0::str::slice(q, 0, usize(last));
@@ -953,8 +1148,8 @@ libAether::TL::String::View trim_scope(libAether::TL::String::View scope) {
     // Drop the last `::` segment.
     i32 last = -1;
     for (usize i = 0; i < scope.length; i = i + 1) {
-        if u8(scope.data[i]) == 58 {
-            if i + 1 < scope.length && u8(scope.data[i + 1]) == 58 { last = i32(i); };
+        if u8(scope.data[i])! == 58 {
+            if i + 1 < scope.length && u8(scope.data[i + 1])! == 58 { last = i32(i); };
         };
     };
     if last < 0 { return sv_empty(); };
@@ -972,7 +1167,7 @@ bool is_ident_char(u8 c) {
 bool tf_plain_name(libAether::TL::String::View t) {
     if t.length == 0 { return false; };
     for (usize i = 0; i < t.length; i = i + 1) {
-        u8 c = u8(t.data[i]);
+        u8 c = u8(t.data[i])!;
         if !(is_ident_char(c) || c == 58) { return false; };
     };
     return true;
@@ -982,11 +1177,11 @@ bool tf_plain_name(libAether::TL::String::View t) {
 bool tf_last_char_is(libAether::TL::String::View t, u8 want) {
     usize b = t.length;
     while b > 0 {
-        u8 c = u8(t.data[b - 1]);
+        u8 c = u8(t.data[b - 1])!;
         if c == 32 || c == 9 || c == 10 || c == 13 { b = b - 1; } else { break; };
     };
     if b == 0 { return false; };
-    return u8(t.data[b - 1]) == want;
+    return u8(t.data[b - 1])! == want;
 };
 
 // Base type name of a type text: `const Point*` -> `Point`, `Box<u32>` -> `Box`.
@@ -995,7 +1190,7 @@ bool gen_has(libAether::TL::String::View gen, libAether::TL::String::View name) 
     if gen.length == 0 || name.length == 0 { return false; };
     usize start = 0;
     for (usize i = 0; i <= gen.length; i = i + 1) {
-        if i == gen.length || u8(gen.data[i]) == 59 {
+        if i == gen.length || u8(gen.data[i])! == 59 {
             if libAether::v0::str::eq(libAether::v0::str::slice(gen, start, i), name) { return true; };
             start = i + 1;
         };
@@ -1011,14 +1206,14 @@ libAether::TL::String::View add_gen_names(libAether::v0::alloc::Arena& a, libAet
     // Scan identifier runs followed by `:` inside the angle text.
     usize i = 0;
     while i < generic_text.length {
-        u8 c = u8(generic_text.data[i]);
+        u8 c = u8(generic_text.data[i])!;
         if c == 60 || c == 44 || c == 32 || c == 9 { i = i + 1; continue; };
         if is_ident_char(c) {
             usize s = i;
-            while i < generic_text.length && is_ident_char(u8(generic_text.data[i])) { i = i + 1; };
+            while i < generic_text.length && is_ident_char(u8(generic_text.data[i])!) { i = i + 1; };
             usize j = i;
-            while j < generic_text.length && (u8(generic_text.data[j]) == 32 || u8(generic_text.data[j]) == 9) { j = j + 1; };
-            if j < generic_text.length && u8(generic_text.data[j]) == 58 {
+            while j < generic_text.length && (u8(generic_text.data[j])! == 32 || u8(generic_text.data[j])! == 9) { j = j + 1; };
+            if j < generic_text.length && u8(generic_text.data[j])! == 58 {
                 b.view_add(a, libAether::v0::str::slice(generic_text, s, i));
                 b.putc(a, ';');
             };
@@ -1032,16 +1227,16 @@ libAether::TL::String::View add_gen_names(libAether::v0::alloc::Arena& a, libAet
 bool is_builtin_type(libAether::TL::String::View t) {
     usize n = t.length;
     if n == 0 { return false; };
-    u8 c = u8(t.data[0]);
+    u8 c = u8(t.data[0])!;
     if n == 2 {
-        if c == 117 || c == 105 || c == 99 { return u8(t.data[1]) == 56; };
+        if c == 117 || c == 105 || c == 99 { return u8(t.data[1])! == 56; };
         return false;
     };
     if n == 3 {
         if c == 117 { if text::sv_eq_cstr(t, "u16") || text::sv_eq_cstr(t, "u32") || text::sv_eq_cstr(t, "u64") { return true; } }
         else if c == 105 { if text::sv_eq_cstr(t, "i16") || text::sv_eq_cstr(t, "i32") || text::sv_eq_cstr(t, "i64") { return true; } }
         else if c == 102 { if text::sv_eq_cstr(t, "f32") || text::sv_eq_cstr(t, "f64") { return true; } }
-        else if c == 99 { if text::sv_eq_cstr(t, "c32") { return true; } }
+        else if c == 99 { if text::sv_eq_cstr(t, "c16") || text::sv_eq_cstr(t, "c32") { return true; } }
         else if c == 115 { if text::sv_eq_cstr(t, "str") { return true; } }
         else if c == 86 { return text::sv_eq_cstr(t, "Var"); };
         return false;

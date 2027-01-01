@@ -12,7 +12,7 @@ if [ ! -f build/catpp.exe ]; then
 fi
 
 mkdir -p build/analysis
-./build/catpp.exe analysis/src/main.xpp -g AetherC -o build/analysis/main.c
+./build/catpp.exe check --emit c -o build/analysis/main.c analysis/src/main.xpp
 gcc -std=c11 -fno-asynchronous-unwind-tables -fno-stack-protector -fno-ident -pipe \
     build/analysis/main.c analysis/support.c -o build/xpp-analysis.exe
 echo "built build/xpp-analysis.exe"

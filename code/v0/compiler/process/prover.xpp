@@ -134,13 +134,13 @@ u64 pr_max_bits(u32 width, bool sg) {
 
 i64 pr_to_signed(u64 bits, u32 width) {
     u64 b = bits & pr_mask(width);
-    if width >= 64 { return i64(b); };
+    if width >= 64 { return i64(b)!; };
     u64 sb = pr_sign_bit(width);
     if (b & sb) != 0u64 {
         u64 mod = pr_mask(width) + 1u64;
-        return i64(b - mod);
+        return i64(b - mod)!;
     };
-    return i64(b);
+    return i64(b)!;
 };
 
 i32 pr_cmp_bits(u64 a, u64 b, u32 width, bool sg) {
@@ -181,8 +181,8 @@ i32 pr_sv_cmp(libAether::TL::String::View a, libAether::TL::String::View b) {
     if b.length < n { n = b.length; };
     usize i = 0;
     while i < n {
-        u8 ca = u8(a.data[i]);
-        u8 cb = u8(b.data[i]);
+        u8 ca = u8(a.data[i])!;
+        u8 cb = u8(b.data[i])!;
         if ca < cb { return -1; };
         if ca > cb { return 1; };
         i = i + 1;
@@ -254,7 +254,7 @@ bool pr_type_from_text(libAether::TL::String::View raw, u32& width, bool& sg, bo
     sg = false;
     is_bool = false;
     if pr_sv_eq(t, sv_lit("u8")) || pr_sv_eq(t, sv_lit("c8")) { width = 8; return true; };
-    if pr_sv_eq(t, sv_lit("u16")) { width = 16; return true; };
+    if pr_sv_eq(t, sv_lit("u16")) || pr_sv_eq(t, sv_lit("c16")) { width = 16; return true; };
     if pr_sv_eq(t, sv_lit("u32")) { width = 32; return true; };
     if pr_sv_eq(t, sv_lit("u64")) || pr_sv_eq(t, sv_lit("usize")) { width = 64; return true; };
     if pr_sv_eq(t, sv_lit("i8")) { width = 8; sg = true; return true; };
@@ -559,6 +559,15 @@ i32 pr_eval_truth(PrCtx& c, Prover& env, u32 id, bool checked) {
         ast::AstNode* ln = c.u->get(l);
         if ln == null { return -1; };
         u32 r = ln->next_sibling;
+        if pr_sv_eq(op, sv_lit("?:")) {
+            ast::AstNode* rn = c.u->get(r);
+            u32 e = 0;
+            if rn != null { e = rn->next_sibling; };
+            i32 t = pr_eval_truth(c, env, l, checked);
+            if t == 1 { return pr_eval_truth(c, env, r, checked); };
+            if t == 0 { return pr_eval_truth(c, env, e, checked); };
+            return -1;
+        };
         if pr_sv_eq(op, sv_lit("&&")) {
             i32 a = pr_eval_truth(c, env, l, checked);
             if a == 0 { return 0; };
@@ -822,6 +831,15 @@ PrVal pr_eval_expr(PrCtx& c, Prover& env, u32 id, bool checked) {
         ast::AstNode* ln = c.u->get(l);
         if ln == null { return pr_bad(); };
         u32 r = ln->next_sibling;
+        if pr_sv_eq(op, sv_lit("?:")) {
+            ast::AstNode* rn = c.u->get(r);
+            u32 e = 0;
+            if rn != null { e = rn->next_sibling; };
+            i32 t = pr_eval_truth(c, env, l, checked);
+            if t == 1 { return pr_eval_expr(c, env, r, checked); };
+            if t == 0 { return pr_eval_expr(c, env, e, checked); };
+            return pr_bad();
+        };
         if pr_sv_eq(op, sv_lit("&&")) || pr_sv_eq(op, sv_lit("||")) || pr_sv_eq(op, sv_lit("==")) || pr_sv_eq(op, sv_lit("!=")) || pr_sv_eq(op, sv_lit("<")) || pr_sv_eq(op, sv_lit("<=")) || pr_sv_eq(op, sv_lit(">")) || pr_sv_eq(op, sv_lit(">=")) {
             i32 t = pr_eval_truth(c, env, id, checked);
             if t == 1 { return pr_const(1, false, true, 1u64); };
@@ -919,6 +937,7 @@ bool pr_in_safe(ast::AstUnit* u, u32 id) {
     while cur != 0 && guard < 64 {
         ast::AstNode* n = u->get(cur);
         if n == null { break; };
+        if n->kind == ast::NodeKind::Function && n->flags.is_lax { return false; };
         if n->flags.is_safe { return true; };
         if n->kind == ast::NodeKind::Contract { return true; };
         cur = n->parent;
@@ -932,7 +951,7 @@ bool pr_last_seg_eq(libAether::TL::String::View t, libAether::TL::String::View w
     usize start = 0;
     usize i = 0;
     while i + 1 < x.length {
-        if u8(x.data[i]) == 58u8 && u8(x.data[i + 1]) == 58u8 { start = i + 2; i = i + 2; }
+        if u8(x.data[i])! == 58u8 && u8(x.data[i + 1])! == 58u8 { start = i + 2; i = i + 2; }
         else { i = i + 1; };
     };
     return pr_sv_eq(proc_trim(libAether::v0::str::slice(x, start, x.length)), want);
@@ -1089,7 +1108,7 @@ bool pr_err_paths_proved(PrCtx& c, Prover& env, u32 body, u32 cond_id) {
 };
 
 void pr_emit_warning(PrCtx& c, diag::DiagList& diags, u32 target_id, u32 code, source::Span sp, libAether::TL::String::View msg, libAether::TL::String::View help) {
-    u8 sev = ast::ast_diag_apply(*c.u, target_id, code, u8(2));
+    u8 sev = ast::ast_diag_apply(*c.u, target_id, code, u8(2)!);
     if sev == 0 { return; };
     if sev == 1 { diags.error(*c.a, code, sp, msg, help); }
     else { diags.warn(*c.a, code, sp, msg, help); };
@@ -1245,7 +1264,7 @@ void pr_add_fact(PrCtx& c, Prover& env, u32 cond_id, bool checked) {
 bool pr_lax_reason_empty(libAether::TL::String::View raw) {
     libAether::TL::String::View t = proc_trim(raw);
     if t.length == 0 { return true; };
-    if t.length >= 2 && u8(t.data[0]) == 34u8 && u8(t.data[t.length - 1]) == 34u8 {
+    if t.length >= 2 && u8(t.data[0])! == 34u8 && u8(t.data[t.length - 1])! == 34u8 {
         return t.length <= 2;
     };
     return false;
@@ -1284,6 +1303,844 @@ void pr_warn_redundant(PrCtx& c, diag::DiagList& diags, libAether::TL::String::V
     ast::AstNode* n = c.u->get(cond_id);
     if n != null { sp = n->span; };
     pr_emit_warning(c, diags, cond_id, 9006, sp, mb.view(), sv_lit("remove the `lax proof` wrapper or move the clause outside it"));
+};
+
+struct PrStartName {
+    libAether::TL::String::View name;
+    bool from_param;
+};
+
+struct PrStartNames {
+    PrStartName* items;
+    usize len;
+    usize cap;
+};
+
+struct PrDuty {
+    ast::AstUnit* u;
+    u32 fn_id;
+    u32 contract_id;
+    u32 cond_id;
+    u32 part_id;
+};
+
+struct PrFnStart {
+    ast::AstUnit* u;
+    u32 fn_id;
+    libAether::TL::String::View name;
+    usize duty_start;
+    usize duty_count;
+};
+
+void pr_start_names_init(PrCtx& c, PrStartNames& ns) {
+    ns.items = libAether::v0::alloc::arena_alloc_type<PrStartName>(*c.a, 256);
+    ns.len = 0;
+    ns.cap = 256;
+};
+
+void pr_start_names_add(PrStartNames& ns, libAether::TL::String::View name, bool from_param) {
+    if ns.items == null || name.length == 0 || ns.len >= ns.cap { return; };
+    ns.items[ns.len] = PrStartName { .name = name, .from_param = from_param };
+    ns.len = ns.len + 1;
+};
+
+bool pr_start_names_get(PrStartNames& ns, libAether::TL::String::View name, bool& from_param) {
+    from_param = false;
+    if ns.items == null { return false; };
+    usize i = ns.len;
+    while i > 0 {
+        i = i - 1;
+        if pr_sv_eq(ns.items[i].name, name) {
+            from_param = ns.items[i].from_param;
+            return true;
+        };
+    };
+    return false;
+};
+
+// True when an expression reads only parameters (and start-block copies
+// derived from them), plus literals, casts and arithmetic. General calls and
+// member reads are computed values, not caller-side parameter facts.
+bool pr_expr_is_param(PrCtx& c, u32 id, PrStartNames& ns, bool& uses) {
+    uses = false;
+    if id == 0 { return false; };
+    ast::AstNode* n = c.u->get(id);
+    if n == null { return false; };
+    ast::NodeKind k = n->kind;
+    if k == ast::NodeKind::Ident {
+        bool fp = false;
+        if pr_start_names_get(ns, n->text, fp) {
+            if fp { uses = true; };
+            return true;
+        };
+        return false;
+    };
+    if k == ast::NodeKind::IntLit || k == ast::NodeKind::BoolLit || k == ast::NodeKind::CharLit || k == ast::NodeKind::NullLit { return true; };
+    if k == ast::NodeKind::Cast {
+        let ok = false;
+        let seen = false;
+        bool u = false;
+        u32 ch = n->first_child;
+        while ch != 0 {
+            ast::AstNode* cn = c.u->get(ch);
+            if cn == null { break; };
+            if cn->kind != ast::NodeKind::TypeRef {
+                bool cu = false;
+                let sub = pr_expr_is_param(c, ch, ns, cu);
+                if !seen { ok = sub; seen = true; } else if !sub { ok = false; };
+                if cu { u = true; };
+            };
+            ch = cn->next_sibling;
+        };
+        uses = u;
+        return seen && ok;
+    };
+    if k == ast::NodeKind::Unary {
+        bool u = false;
+        let ok = pr_expr_is_param(c, n->first_child, ns, u);
+        uses = u;
+        return ok;
+    };
+    if k == ast::NodeKind::Binary {
+        if pr_sv_eq(proc_trim(n->text), sv_lit("?:")) { uses = true; return false; };
+        u32 l = n->first_child;
+        if l == 0 { return false; };
+        ast::AstNode* ln = c.u->get(l);
+        if ln == null { return false; };
+        u32 r = ln->next_sibling;
+        bool u1 = false;
+        bool u2 = false;
+        let a = pr_expr_is_param(c, l, ns, u1);
+        let b = pr_expr_is_param(c, r, ns, u2);
+        uses = u1 || u2;
+        return a && b;
+    };
+    if k == ast::NodeKind::Call {
+        u32 callee = n->first_child;
+        ast::AstNode* cal = c.u->get(callee);
+        if cal == null || (cal->kind != ast::NodeKind::Ident && cal->kind != ast::NodeKind::Path) { return false; };
+        u32 tw = 0; bool ts = false; bool tb = false;
+        if !pr_type_from_text(cal->text, tw, ts, tb) { return false; };
+        let ok = true;
+        bool u = false;
+        u32 ach = cal->next_sibling;
+        while ach != 0 {
+            ast::AstNode* an = c.u->get(ach);
+            if an == null { break; };
+            if an->kind != ast::NodeKind::TypeArg {
+                bool au = false;
+                if !pr_expr_is_param(c, ach, ns, au) { ok = false; };
+                if au { u = true; };
+            };
+            ach = an->next_sibling;
+        };
+        uses = u;
+        return ok;
+    };
+    if k == ast::NodeKind::Member {
+        bool u = false;
+        let ok = pr_expr_is_param(c, n->first_child, ns, u);
+        uses = u;
+        return ok;
+    };
+    if k == ast::NodeKind::Index {
+        bool u1 = false;
+        bool u2 = false;
+        let a = pr_expr_is_param(c, n->first_child, ns, u1);
+        ast::AstNode* bn = c.u->get(n->first_child);
+        u32 ix = 0;
+        if bn != null { ix = bn->next_sibling; };
+        let b = pr_expr_is_param(c, ix, ns, u2);
+        uses = u1 || u2;
+        return a && b;
+    };
+    if k == ast::NodeKind::StructInit || k == ast::NodeKind::ArrayInit || k == ast::NodeKind::TupleInit {
+        let ok = true;
+        bool u = false;
+        u32 ch = n->first_child;
+        while ch != 0 {
+            ast::AstNode* cn = c.u->get(ch);
+            if cn == null { break; };
+            if cn->kind != ast::NodeKind::TypeArg {
+                bool cu = false;
+                if !pr_expr_is_param(c, ch, ns, cu) { ok = false; };
+                if cu { u = true; };
+            };
+            ch = cn->next_sibling;
+        };
+        uses = u;
+        return ok;
+    };
+    if k == ast::NodeKind::FieldInit {
+        bool u = false;
+        let ok = pr_expr_is_param(c, n->first_child, ns, u);
+        uses = u;
+        return ok;
+    };
+    return false;
+};
+
+void pr_add_duty(PrDuty* duties, usize& nd, usize dcap, PrFnStart* fns, usize& nf, usize fcap, ast::AstUnit* u, u32 fn_id, libAether::TL::String::View fn_name, u32 contract_id, u32 cond_id, u32 part_id) {
+    if duties == null || fns == null || nd >= dcap { return; };
+    usize fi = 0;
+    let found = false;
+    while fi < nf {
+        if fns[fi].u == u && fns[fi].fn_id == fn_id { found = true; break; };
+        fi = fi + 1;
+    };
+    if !found {
+        if nf >= fcap { return; };
+        fns[nf] = PrFnStart { .u = u, .fn_id = fn_id, .name = fn_name, .duty_start = nd, .duty_count = 0 };
+        fi = nf;
+        nf = nf + 1;
+    };
+    duties[nd] = PrDuty { .u = u, .fn_id = fn_id, .contract_id = contract_id, .cond_id = cond_id, .part_id = part_id };
+    nd = nd + 1;
+    fns[fi].duty_count = fns[fi].duty_count + 1;
+};
+
+void pr_add_param_terms(PrCtx& c, u32 id, PrStartNames& ns, ast::AstUnit* u, u32 fn_id, libAether::TL::String::View fn_name, u32 contract_id, u32 cond_id, PrDuty* duties, usize& nd, usize dcap, PrFnStart* fns, usize& nf, usize fcap) {
+    if id == 0 || nd >= dcap { return; };
+    ast::AstNode* n = c.u->get(id);
+    if n == null { return; };
+    if n->kind == ast::NodeKind::Binary && pr_sv_eq(proc_trim(n->text), sv_lit("&&")) {
+        u32 l = n->first_child;
+        ast::AstNode* ln = c.u->get(l);
+        if ln == null { return; };
+        u32 r = ln->next_sibling;
+        pr_add_param_terms(c, l, ns, u, fn_id, fn_name, contract_id, cond_id, duties, nd, dcap, fns, nf, fcap);
+        pr_add_param_terms(c, r, ns, u, fn_id, fn_name, contract_id, cond_id, duties, nd, dcap, fns, nf, fcap);
+        return;
+    };
+    bool uses = false;
+    if pr_expr_is_param(c, id, ns, uses) && uses {
+        pr_add_duty(duties, nd, dcap, fns, nf, fcap, u, fn_id, fn_name, contract_id, cond_id, id);
+    };
+};
+
+u32 pr_enclosing_proof(ast::AstUnit* u, u32 id) {
+    u32 cur = id;
+    u32 guard = 0;
+    while cur != 0 && guard < 64 {
+        ast::AstNode* n = u->get(cur);
+        if n == null { break; };
+        if n->kind == ast::NodeKind::Block && n->flags.is_proof { return cur; };
+        cur = n->parent;
+        guard = guard + 1;
+    };
+    return 0;
+};
+
+libAether::TL::String::View pr_last_segment(libAether::TL::String::View s) {
+    usize start = 0;
+    usize i = 0;
+    while i < s.length {
+        if u8(s.data[i])! == 58u8 { start = i + 1; };
+        i = i + 1;
+    };
+    if start == 0 { return s; };
+    return libAether::v0::str::slice(s, start, s.length);
+};
+
+void pr_warn_call_unproven(PrCtx& caller, PrCtx& callee, diag::DiagList& diags, u32 call_id, u32 caller_fn_id, u32 callee_fn_id, libAether::TL::String::View callee_fn_name, u32 contract_id, u32 cond_id, u32 expr_id) {
+    source::Span sp = source::span_make(0, 0, 0);
+    ast::AstNode* calln = caller.u->get(call_id);
+    if calln != null { sp = calln->span; };
+    libAether::TL::String::View caller_fn = sv_lit("");
+    ast::AstNode* cfn = caller.u->get(caller_fn_id);
+    if cfn != null { caller_fn = cfn->text; };
+    u32 pb = pr_enclosing_proof(caller.u, call_id);
+    if pb != 0 {
+        ast::AstNode* bn = caller.u->get(pb);
+        if bn != null && !bn->flags.lax_warned {
+            bn->flags.lax_warned = true;
+            text::TextBuf lb;
+            lb.init();
+            lb.str(*caller.a, "lax proof in function `");
+            lb.view_add(*caller.a, caller_fn);
+            lb.str(*caller.a, "` trusts its clauses without a proof: ");
+            lb.view_add(*caller.a, bn->text);
+            lb.str(*caller.a, "; clauses stay checked at runtime in release builds");
+            pr_emit_warning(caller, diags, pb, 9005, bn->span, lb.view(), sv_lit("prove the fact instead; this use is listed in the build report"));
+        };
+        return;
+    };
+    libAether::TL::String::View cid = sv_lit("");
+    ast::AstNode* ctn = callee.u->get(contract_id);
+    if ctn != null { cid = ctn->text; };
+    libAether::TL::String::View et = pr_expr_text(callee, expr_id);
+    text::TextBuf mb;
+    mb.init();
+    mb.str(*callee.a, "clause ");
+    mb.view_add(*callee.a, cid);
+    mb.str(*callee.a, " (start) in function `");
+    mb.view_add(*callee.a, callee_fn_name);
+    mb.str(*callee.a, "` is not proven: `");
+    mb.view_add(*callee.a, et);
+    mb.str(*callee.a, "`; runtime check kept");
+    u8 sc = ast::ast_diag_apply(*caller.u, call_id, 9004, u8(2)!);
+    u8 sf = ast::ast_diag_apply(*callee.u, callee_fn_id, 9004, u8(2)!);
+    u8 sev = 2;
+    if sc == 1u8 || sf == 1u8 { sev = 1; }
+    else if sc == 0u8 || sf == 0u8 { sev = 0; };
+    if sev == 0u8 { return; };
+    if sev == 1u8 { diags.error(*caller.a, 9004, sp, mb.view(), sv_lit("add facts the prover can use, simplify the condition, or use `lax proof(\"reason\")` for a fact the prover cannot derive")); }
+    else { diags.warn(*caller.a, 9004, sp, mb.view(), sv_lit("add facts the prover can use, simplify the condition, or use `lax proof(\"reason\")` for a fact the prover cannot derive")); };
+};
+
+bool pr_call_callee_name(PrCtx& c, u32 call_id, libAether::TL::String::View& out_name) {
+    ast::AstNode* call = c.u->get(call_id);
+    if call == null || call->kind != ast::NodeKind::Call || call->first_child == 0 { return false; };
+    ast::AstNode* cal = c.u->get(call->first_child);
+    if cal == null { return false; };
+    libAether::TL::String::View nm = sv_lit("");
+    if cal->kind == ast::NodeKind::Ident || cal->kind == ast::NodeKind::Path || cal->kind == ast::NodeKind::Member { nm = cal->text; }
+    else if cal->kind == ast::NodeKind::GenericExpr && cal->first_child != 0 {
+        ast::AstNode* gn = c.u->get(cal->first_child);
+        if gn != null { nm = gn->text; };
+    } else { return false; };
+    if nm.length == 0 { return false; };
+    out_name = pr_last_segment(nm);
+    return true;
+};
+
+u32 pr_call_arg_count(PrCtx& c, u32 call_id) {
+    ast::AstNode* call = c.u->get(call_id);
+    if call == null || call->first_child == 0 { return 0; };
+    ast::AstNode* cal = c.u->get(call->first_child);
+    if cal == null { return 0; };
+    u32 n = 0;
+    u32 ach = cal->next_sibling;
+    while ach != 0 {
+        ast::AstNode* an = c.u->get(ach);
+        if an == null { break; };
+        u32 nx = an->next_sibling;
+        if an->kind != ast::NodeKind::TypeArg { n = n + 1; };
+        ach = nx;
+    };
+    return n;
+};
+
+u32 pr_fn_param_count(ast::AstUnit* u, u32 fn_id) {
+    ast::AstNode* fn = u->get(fn_id);
+    if fn == null { return 0; };
+    u32 n = 0;
+    u32 ch = fn->first_child;
+    while ch != 0 {
+        ast::AstNode* cn = u->get(ch);
+        if cn == null { break; };
+        if cn->kind == ast::NodeKind::Param { n = n + 1; };
+        ch = cn->next_sibling;
+    };
+    return n;
+};
+
+void pr_call_start_block(PrCtx& caller, Prover& caller_env, PrCtx& callee, Prover& callenv, diag::DiagList& diags, u32 call_id, u32 caller_fn_id, u32 callee_fn_id, libAether::TL::String::View callee_fn_name, u32 contract_id, u32 block_id, PrDuty* duties, usize d_start, usize d_count) {
+    ast::AstNode* bn = callee.u->get(block_id);
+    if bn == null { return; };
+    u32 ch = bn->first_child;
+    while ch != 0 {
+        ast::AstNode* st = callee.u->get(ch);
+        if st == null { break; };
+        u32 nx = st->next_sibling;
+        if st->kind == ast::NodeKind::Let {
+            u32 init = st->first_child;
+            PrVal v = pr_bad();
+            if init != 0 { v = pr_eval_expr(callee, callenv, init, true); };
+            u32 tw = 0; bool ts = false; bool tb = false;
+            if pr_type_from_text(st->text2, tw, ts, tb) {
+                if v.ok { v = pr_cast_val(callee, v, tw, ts, tb); }
+                else { v = pr_full(tw, ts, tb); v.key = pr_key_var(callee, tw, st->text); v.has_key = true; };
+            };
+            if !v.ok { v = pr_bad(); };
+            callenv.bind(st->text, v);
+        } else {
+            let cid = u32(0);
+            let cok = false;
+            pr_cond_node(callee, ch, cid, cok);
+            if cok {
+                let failed = false;
+                let fail_part = u32(0);
+                if duties != null {
+                    usize k = d_start;
+                    usize kend = d_start + d_count;
+                    while k < kend {
+                        PrDuty d = duties[k];
+                        if d.contract_id == contract_id && d.cond_id == cid {
+                            i32 t = pr_eval_truth(callee, callenv, d.part_id, true);
+                            if t != 1 { failed = true; fail_part = d.part_id; break; };
+                        };
+                        k = k + 1;
+                    };
+                };
+                if failed {
+                    pr_warn_call_unproven(caller, callee, diags, call_id, caller_fn_id, callee_fn_id, callee_fn_name, contract_id, cid, fail_part);
+                };
+                pr_add_fact(callee, callenv, cid, true);
+            };
+        };
+        ch = nx;
+    };
+};
+
+void pr_call_replay_contract(PrCtx& caller, Prover& caller_env, PrCtx& callee, Prover& callenv, diag::DiagList& diags, u32 call_id, u32 caller_fn_id, u32 callee_fn_id, libAether::TL::String::View callee_fn_name, u32 contract_id, PrDuty* duties, usize d_start, usize d_count) {
+    ast::AstNode* cn = callee.u->get(contract_id);
+    if cn == null { return; };
+    u32 b = cn->first_child;
+    while b != 0 {
+        ast::AstNode* bn = callee.u->get(b);
+        if bn == null { break; };
+        u32 nx = bn->next_sibling;
+        if bn->kind == ast::NodeKind::Block && pr_sv_eq(bn->text, sv_lit("start")) {
+            pr_call_start_block(caller, caller_env, callee, callenv, diags, call_id, caller_fn_id, callee_fn_id, callee_fn_name, contract_id, b, duties, d_start, d_count);
+        };
+        b = nx;
+    };
+};
+
+void pr_check_call_fn(PrCtx& c, Prover& env, Prover& callenv, diag::DiagList& diags, u32 call_id, u32 caller_fn_id, PrFnStart fs, PrDuty* duties) {
+    ast::AstUnit* cu = fs.u;
+    if cu == null { return; };
+    ast::AstNode* fn = cu->get(fs.fn_id);
+    if fn == null { return; };
+    PrCtx c2;
+    c2.u = cu;
+    c2.a = c.a;
+    c2.sm = c.sm;
+    callenv.len = 0;
+    callenv.flen = 0;
+    usize fi = 0;
+    while fi < env.flen && fi < callenv.fcap {
+        callenv.facts[fi] = env.facts[fi];
+        fi = fi + 1;
+    };
+    callenv.flen = fi;
+    ast::AstNode* call = c.u->get(call_id);
+    if call == null || call->first_child == 0 { return; };
+    ast::AstNode* cal = c.u->get(call->first_child);
+    if cal == null { return; };
+    u32 ach = cal->next_sibling;
+    u32 pch = fn->first_child;
+    while pch != 0 {
+        ast::AstNode* pn = cu->get(pch);
+        if pn == null { break; };
+        u32 pnx = pn->next_sibling;
+        if pn->kind == ast::NodeKind::Param && pn->text.length > 0 {
+            while ach != 0 {
+                ast::AstNode* an = c.u->get(ach);
+                if an == null { ach = 0; break; };
+                if an->kind != ast::NodeKind::TypeArg { break; };
+                ach = an->next_sibling;
+            };
+            PrVal av = pr_bad();
+            if ach != 0 { let ck = pr_in_safe(c.u, ach); av = pr_eval_expr(c, env, ach, ck); };
+            u32 tw = 0; bool ts = false; bool tb = false;
+            if av.ok && pr_type_from_text(pn->text2, tw, ts, tb) { av = pr_cast_val(c, av, tw, ts, tb); }
+            if !av.ok { av = pr_bad(); };
+            if ach != 0 {
+                ast::AstNode* an = c.u->get(ach);
+                if an == null { ach = 0; } else { ach = an->next_sibling; };
+            };
+            callenv.bind(pn->text, av);
+        };
+        pch = pnx;
+    };
+    u32 body = 0;
+    u32 ch = fn->first_child;
+    while ch != 0 {
+        ast::AstNode* cn = cu->get(ch);
+        if cn == null { break; };
+        if cn->kind == ast::NodeKind::Block && body == 0 { body = ch; };
+        ch = cn->next_sibling;
+    };
+    if body == 0 { return; };
+    ast::AstNode* bb = cu->get(body);
+    if bb == null { return; };
+    u32 bch = bb->first_child;
+    while bch != 0 {
+        ast::AstNode* bcn = cu->get(bch);
+        if bcn == null { break; };
+        u32 bnx = bcn->next_sibling;
+        if bcn->kind == ast::NodeKind::Contract {
+            pr_call_replay_contract(c, env, c2, callenv, diags, call_id, caller_fn_id, fs.fn_id, fs.name, bch, duties, fs.duty_start, fs.duty_count);
+        } else if bcn->kind == ast::NodeKind::Block && bcn->flags.is_proof {
+            u32 pc = bcn->first_child;
+            while pc != 0 {
+                ast::AstNode* pcn = cu->get(pc);
+                if pcn == null { break; };
+                u32 pnx = pcn->next_sibling;
+                if pcn->kind == ast::NodeKind::Contract {
+                    pr_call_replay_contract(c, env, c2, callenv, diags, call_id, caller_fn_id, fs.fn_id, fs.name, pc, duties, fs.duty_start, fs.duty_count);
+                };
+                pc = pnx;
+            };
+        };
+        bch = bnx;
+    };
+};
+
+void pr_check_call_site(PrCtx& c, Prover& env, Prover& callenv, diag::DiagList& diags, u32 call_id, u32 caller_fn_id, PrFnStart* fns, usize nfns, PrDuty* duties, usize nduties) {
+    libAether::TL::String::View name = sv_lit("");
+    if !pr_call_callee_name(c, call_id, name) { return; };
+    u32 argc = pr_call_arg_count(c, call_id);
+    usize i = 0;
+    while i < nfns {
+        PrFnStart fs = fns[i];
+        if pr_sv_eq(fs.name, name) && pr_fn_param_count(fs.u, fs.fn_id) == argc {
+            pr_check_call_fn(c, env, callenv, diags, call_id, caller_fn_id, fs, duties);
+        };
+        i = i + 1;
+    };
+};
+
+void pr_bind_function_params(PrCtx& c, Prover& env, u32 fn_id) {
+    ast::AstNode* fn = c.u->get(fn_id);
+    if fn == null { return; };
+    u32 pch = fn->first_child;
+    while pch != 0 {
+        ast::AstNode* pn = c.u->get(pch);
+        if pn == null { break; };
+        if pn->kind == ast::NodeKind::Param && pn->text.length > 0 {
+            u32 w = 0; bool sg = false; bool bo = false;
+            if pr_type_from_text(pn->text2, w, sg, bo) {
+                PrVal pv = pr_full(w, sg, bo);
+                pv.key = pr_key_var(c, w, pn->text);
+                pv.has_key = true;
+                env.bind(pn->text, pv);
+            } else {
+                env.bind(pn->text, pr_bad());
+            };
+        };
+        pch = pn->next_sibling;
+    };
+};
+
+void pr_apply_start_facts_block(PrCtx& c, Prover& env, u32 block_id) {
+    ast::AstNode* bn = c.u->get(block_id);
+    if bn == null { return; };
+    u32 ch = bn->first_child;
+    while ch != 0 {
+        ast::AstNode* st = c.u->get(ch);
+        if st == null { break; };
+        u32 nx = st->next_sibling;
+        if st->kind == ast::NodeKind::Let {
+            u32 init = st->first_child;
+            PrVal v = pr_bad();
+            if init != 0 { v = pr_eval_expr(c, env, init, true); };
+            u32 tw = 0; bool ts = false; bool tb = false;
+            if pr_type_from_text(st->text2, tw, ts, tb) {
+                if v.ok { v = pr_cast_val(c, v, tw, ts, tb); }
+                else { v = pr_full(tw, ts, tb); v.key = pr_key_var(c, tw, st->text); v.has_key = true; };
+            };
+            if !v.ok { v = pr_bad(); };
+            env.bind(st->text, v);
+        } else {
+            let cid = u32(0);
+            let cok = false;
+            pr_cond_node(c, ch, cid, cok);
+            if cok { pr_add_fact(c, env, cid, true); };
+        };
+        ch = nx;
+    };
+};
+
+void pr_apply_start_facts(PrCtx& c, Prover& env, u32 fn_id) {
+    ast::AstNode* fn = c.u->get(fn_id);
+    if fn == null { return; };
+    u32 body = 0;
+    u32 ch = fn->first_child;
+    while ch != 0 {
+        ast::AstNode* cn = c.u->get(ch);
+        if cn == null { break; };
+        if cn->kind == ast::NodeKind::Block && body == 0 { body = ch; };
+        ch = cn->next_sibling;
+    };
+    if body == 0 { return; };
+    ast::AstNode* bb = c.u->get(body);
+    if bb == null { return; };
+    u32 bch = bb->first_child;
+    while bch != 0 {
+        ast::AstNode* bcn = c.u->get(bch);
+        if bcn == null { break; };
+        u32 bnx = bcn->next_sibling;
+        let apply_contract = false;
+        if bcn->kind == ast::NodeKind::Contract { apply_contract = true; }
+        else if bcn->kind == ast::NodeKind::Block && bcn->flags.is_proof {
+            u32 pc = bcn->first_child;
+            while pc != 0 {
+                ast::AstNode* pcn = c.u->get(pc);
+                if pcn == null { break; };
+                u32 pnx = pcn->next_sibling;
+                if pcn->kind == ast::NodeKind::Contract {
+                    ast::AstNode* ctn = c.u->get(pc);
+                    if ctn != null {
+                        u32 b = ctn->first_child;
+                        while b != 0 {
+                            ast::AstNode* bn = c.u->get(b);
+                            if bn == null { break; };
+                            u32 bnx2 = bn->next_sibling;
+                            if bn->kind == ast::NodeKind::Block && pr_sv_eq(bn->text, sv_lit("start")) { pr_apply_start_facts_block(c, env, b); };
+                            b = bnx2;
+                        };
+                    };
+                };
+                pc = pnx;
+            };
+        };
+        if apply_contract {
+            ast::AstNode* ctn = c.u->get(bch);
+            if ctn != null {
+                u32 b = ctn->first_child;
+                while b != 0 {
+                    ast::AstNode* bn = c.u->get(b);
+                    if bn == null { break; };
+                    u32 bnx2 = bn->next_sibling;
+                    if bn->kind == ast::NodeKind::Block && pr_sv_eq(bn->text, sv_lit("start")) { pr_apply_start_facts_block(c, env, b); };
+                    b = bnx2;
+                };
+            };
+        };
+        bch = bnx;
+    };
+};
+
+void pr_walk_calls(PrCtx& c, Prover& env, Prover& callenv, diag::DiagList& diags, u32 id, u32 caller_fn_id, PrFnStart* fns, usize nfns, PrDuty* duties, usize nduties) {
+    if id == 0 { return; };
+    ast::AstNode* n = c.u->get(id);
+    if n == null { return; };
+    ast::NodeKind k = n->kind;
+    if k == ast::NodeKind::Contract || k == ast::NodeKind::Function || k == ast::NodeKind::Struct || k == ast::NodeKind::EnumStruct || k == ast::NodeKind::EnumDecl { return; };
+    if k == ast::NodeKind::Block {
+        usize sb = env.len;
+        usize sf = env.flen;
+        u32 ch = n->first_child;
+        while ch != 0 {
+            ast::AstNode* cn = c.u->get(ch);
+            if cn == null { break; };
+            u32 nx = cn->next_sibling;
+            pr_walk_calls(c, env, callenv, diags, ch, caller_fn_id, fns, nfns, duties, nduties);
+            ch = nx;
+        };
+        env.len = sb;
+        env.flen = sf;
+        return;
+    };
+    if k == ast::NodeKind::Let {
+        u32 init = n->first_child;
+        if init != 0 { pr_walk_calls(c, env, callenv, diags, init, caller_fn_id, fns, nfns, duties, nduties); };
+        PrVal v = pr_bad();
+        let ck = pr_in_safe(c.u, id);
+        if init != 0 { v = pr_eval_expr(c, env, init, ck); };
+        u32 tw = 0; bool ts = false; bool tb = false;
+        if pr_type_from_text(n->text2, tw, ts, tb) {
+            if v.ok { v = pr_cast_val(c, v, tw, ts, tb); }
+            else { v = pr_full(tw, ts, tb); v.key = pr_key_var(c, tw, n->text); v.has_key = true; };
+        };
+        if !v.ok { v = pr_bad(); };
+        env.bind(n->text, v);
+        return;
+    };
+    if k == ast::NodeKind::Assign {
+        u32 lhs = n->first_child;
+        if lhs != 0 { pr_walk_calls(c, env, callenv, diags, lhs, caller_fn_id, fns, nfns, duties, nduties); };
+        ast::AstNode* ln = c.u->get(lhs);
+        u32 rhs = 0;
+        if ln != null { rhs = ln->next_sibling; };
+        if rhs != 0 { pr_walk_calls(c, env, callenv, diags, rhs, caller_fn_id, fns, nfns, duties, nduties); };
+        if ln != null && (ln->kind == ast::NodeKind::Ident || ln->kind == ast::NodeKind::Path) && rhs != 0 {
+            PrVal old = pr_bad();
+            if env.lookup(ln->text, old) && old.ok && old.width > 0 {
+                let ck = pr_in_safe(c.u, id);
+                PrVal rv = pr_eval_expr(c, env, rhs, ck);
+                if rv.ok {
+                    rv = pr_cast_val(c, rv, old.width, old.is_signed, old.is_bool);
+                    if rv.ok { env.bind(ln->text, rv); };
+                };
+            };
+        };
+        return;
+    };
+    if k == ast::NodeKind::If {
+        u32 cond = n->first_child;
+        if cond != 0 { pr_walk_calls(c, env, callenv, diags, cond, caller_fn_id, fns, nfns, duties, nduties); };
+        ast::AstNode* cn = c.u->get(cond);
+        u32 thenid = 0;
+        u32 elseid = 0;
+        if cn != null {
+            thenid = cn->next_sibling;
+            if thenid != 0 {
+                ast::AstNode* tn = c.u->get(thenid);
+                if tn != null { elseid = tn->next_sibling; };
+            };
+        };
+        if thenid != 0 {
+            usize sb = env.len;
+            usize sf = env.flen;
+            if cond != 0 { pr_add_fact(c, env, cond, true); };
+            pr_walk_calls(c, env, callenv, diags, thenid, caller_fn_id, fns, nfns, duties, nduties);
+            env.len = sb;
+            env.flen = sf;
+        };
+        if elseid != 0 {
+            usize sb2 = env.len;
+            usize sf2 = env.flen;
+            pr_walk_calls(c, env, callenv, diags, elseid, caller_fn_id, fns, nfns, duties, nduties);
+            env.len = sb2;
+            env.flen = sf2;
+        };
+        return;
+    };
+    if k == ast::NodeKind::While {
+        u32 cond = n->first_child;
+        if cond != 0 { pr_walk_calls(c, env, callenv, diags, cond, caller_fn_id, fns, nfns, duties, nduties); };
+        ast::AstNode* cn = c.u->get(cond);
+        u32 body = 0;
+        if cn != null { body = cn->next_sibling; };
+        if body != 0 {
+            usize sb = env.len;
+            usize sf = env.flen;
+            if cond != 0 { pr_add_fact(c, env, cond, true); };
+            pr_walk_calls(c, env, callenv, diags, body, caller_fn_id, fns, nfns, duties, nduties);
+            env.len = sb;
+            env.flen = sf;
+        };
+        return;
+    };
+    if k == ast::NodeKind::For || k == ast::NodeKind::Switch || k == ast::NodeKind::Lambda {
+        usize sb = env.len;
+        usize sf = env.flen;
+        u32 ch = n->first_child;
+        while ch != 0 {
+            ast::AstNode* cn = c.u->get(ch);
+            if cn == null { break; };
+            u32 nx = cn->next_sibling;
+            pr_walk_calls(c, env, callenv, diags, ch, caller_fn_id, fns, nfns, duties, nduties);
+            ch = nx;
+        };
+        env.len = sb;
+        env.flen = sf;
+        return;
+    };
+    if k == ast::NodeKind::Call {
+        pr_check_call_site(c, env, callenv, diags, id, caller_fn_id, fns, nfns, duties, nduties);
+        ast::AstNode* ac = c.u->get(n->first_child);
+        if ac != null && (ac->kind == ast::NodeKind::Ident || ac->kind == ast::NodeKind::Path) {
+            libAether::TL::String::View last = ac->text;
+            for (usize li = 0; li < ac->text.length; li = li + 1) {
+                if u8(ac->text.data[li])! == 58 && li + 1 < ac->text.length && u8(ac->text.data[li + 1])! == 58 { last = libAether::v0::str::slice(ac->text, li + 2, ac->text.length); };
+            };
+            if pr_sv_eq(last, sv_lit("assert")) {
+                u32 cond = ac->next_sibling;
+                while cond != 0 {
+                    ast::AstNode* cn = c.u->get(cond);
+                    if cn != null && cn->kind == ast::NodeKind::TypeArg { cond = cn->next_sibling; } else { break; };
+                };
+                if cond != 0 { pr_add_fact(c, env, cond, true); };
+            };
+        };
+        u32 ch = n->first_child;
+        while ch != 0 {
+            ast::AstNode* cn = c.u->get(ch);
+            if cn == null { break; };
+            u32 nx = cn->next_sibling;
+            pr_walk_calls(c, env, callenv, diags, ch, caller_fn_id, fns, nfns, duties, nduties);
+            ch = nx;
+        };
+        return;
+    };
+    u32 ch = n->first_child;
+    while ch != 0 {
+        ast::AstNode* cn = c.u->get(ch);
+        if cn == null { break; };
+        u32 nx = cn->next_sibling;
+        pr_walk_calls(c, env, callenv, diags, ch, caller_fn_id, fns, nfns, duties, nduties);
+        ch = nx;
+    };
+};
+
+void pr_check_function_calls(PrCtx& c, u32 fn_id, diag::DiagList& diags, PrFnStart* fns, usize nfns, PrDuty* duties, usize nduties) {
+    if nduties == 0 || nfns == 0 || fns == null || duties == null { return; };
+    ast::AstNode* fn = c.u->get(fn_id);
+    if fn == null { return; };
+    u32 body = 0;
+    u32 ch = fn->first_child;
+    while ch != 0 {
+        ast::AstNode* cn = c.u->get(ch);
+        if cn == null { break; };
+        if cn->kind == ast::NodeKind::Block && body == 0 { body = ch; };
+        ch = cn->next_sibling;
+    };
+    if body == 0 { return; };
+    Prover env;
+    env.init(c, 256, 256);
+    if env.binds == null || env.facts == null { return; };
+    pr_bind_function_params(c, env, fn_id);
+    pr_apply_start_facts(c, env, fn_id);
+    Prover callenv;
+    callenv.init(c, 256, 256);
+    if callenv.binds == null || callenv.facts == null { return; };
+    pr_walk_calls(c, env, callenv, diags, body, fn_id, fns, nfns, duties, nduties);
+};
+
+void pr_process_start_block(PrCtx& c, Prover& env, diag::DiagList& diags, u32 fn_id, libAether::TL::String::View fn_name, u32 contract_id, u32 block_id, bool lax, bool skip_proof, PrStartNames& names, PrDuty* duties, usize& nduties, usize dcap, PrFnStart* fns, usize& nfns, usize fcap) {
+    ast::AstNode* cn = c.u->get(contract_id);
+    if cn == null { return; };
+    ast::AstNode* bn = c.u->get(block_id);
+    if bn == null { return; };
+    u32 ch = bn->first_child;
+    while ch != 0 {
+        ast::AstNode* st = c.u->get(ch);
+        if st == null { break; };
+        u32 nx = st->next_sibling;
+        if st->kind == ast::NodeKind::Let {
+            u32 init = st->first_child;
+            PrVal v = pr_bad();
+            if init != 0 { v = pr_eval_expr(c, env, init, true); };
+            u32 tw = 0; bool ts = false; bool tb = false;
+            if pr_type_from_text(st->text2, tw, ts, tb) {
+                if v.ok { v = pr_cast_val(c, v, tw, ts, tb); }
+                else { v = pr_full(tw, ts, tb); v.key = pr_key_var(c, tw, st->text); v.has_key = true; };
+            };
+            if !v.ok { v = pr_bad(); };
+            env.bind(st->text, v);
+            if init != 0 {
+                bool up = false;
+                if pr_expr_is_param(c, init, names, up) { pr_start_names_add(names, st->text, up); };
+            };
+        } else {
+            let cid = u32(0);
+            let cok = false;
+            pr_cond_node(c, ch, cid, cok);
+            if cok {
+                if !skip_proof {
+                    let t = i32(-1);
+                    bool whole_uses = false;
+                    let whole_param = pr_expr_is_param(c, ch, names, whole_uses);
+                    t = pr_eval_truth(c, env, cid, true);
+                    if lax {
+                        if t == 1 { pr_warn_redundant(c, diags, fn_name, cn->text, 0, cid); };
+                    } else if whole_param && whole_uses {
+                        if t == 1 {
+                            ast::AstNode* bound = c.u->get(cid);
+                            if bound != null { bound->flags.contract_proven = true; }
+                        } else {
+                            pr_add_duty(duties, nduties, dcap, fns, nfns, fcap, c.u, fn_id, fn_name, contract_id, cid, cid);
+                        };
+                    } else {
+                        if t == 1 {
+                            ast::AstNode* bound = c.u->get(cid);
+                            if bound != null { bound->flags.contract_proven = true; }
+                        } else {
+                            pr_warn_unproven(c, diags, fn_name, cn->text, 0, cid);
+                            pr_add_param_terms(c, ch, names, c.u, fn_id, fn_name, contract_id, cid, duties, nduties, dcap, fns, nfns, fcap);
+                        };
+                    };
+                };
+                pr_add_fact(c, env, cid, true);
+            };
+        };
+        ch = nx;
+    };
 };
 
 void pr_process_clause_block(PrCtx& c, Prover& env, diag::DiagList& diags, libAether::TL::String::View fn, u32 contract_id, u32 block_id, i32 timing, bool lax, bool skip_proof, u32 fn_body) {
@@ -1337,7 +2194,7 @@ void pr_process_clause_block(PrCtx& c, Prover& env, diag::DiagList& diags, libAe
     };
 };
 
-void pr_prove_function(PrCtx& c, u32 fn_id, diag::DiagList& diags) {
+void pr_prove_function(PrCtx& c, u32 fn_id, diag::DiagList& diags, PrDuty* duties, usize& nduties, usize dcap, PrFnStart* fns, usize& nfns, usize fcap) {
     ast::AstNode* fn = c.u->get(fn_id);
     if fn == null { return; };
     u32 body = 0;
@@ -1405,6 +2262,8 @@ void pr_prove_function(PrCtx& c, u32 fn_id, diag::DiagList& diags) {
     Prover env;
     env.init(c, 256, 256);
     if env.binds == null || env.facts == null { return; };
+    PrStartNames snames;
+    pr_start_names_init(c, snames);
     u32 pch = fn->first_child;
     while pch != 0 {
         ast::AstNode* pn = c.u->get(pch);
@@ -1419,10 +2278,12 @@ void pr_prove_function(PrCtx& c, u32 fn_id, diag::DiagList& diags) {
             } else {
                 env.bind(pn->text, pr_bad());
             };
+            pr_start_names_add(snames, pn->text, true);
         };
         pch = pn->next_sibling;
     };
-    // Start blocks, in source order, add facts and local copies.
+    // Start blocks, in source order, add facts and local copies. Parameter-only
+    // start conditions are caller duties and warning at call sites instead.
     usize ci = 0;
     while ci < ncls {
         PrClause cl = cls[ci];
@@ -1433,7 +2294,7 @@ void pr_prove_function(PrCtx& c, u32 fn_id, diag::DiagList& diags) {
                 ast::AstNode* bn = c.u->get(b);
                 if bn == null { break; };
                 if bn->kind == ast::NodeKind::Block && pr_sv_eq(bn->text, sv_lit("start")) {
-                    pr_process_clause_block(c, env, diags, fn->text, cl.id, b, 0, cl.lax, cn->flags.contract_checked, 0);
+                    pr_process_start_block(c, env, diags, fn_id, fn->text, cl.id, b, cl.lax, cn->flags.contract_checked, snames, duties, nduties, dcap, fns, nfns, fcap);
                 };
                 b = bn->next_sibling;
             };
@@ -1645,10 +2506,28 @@ pub void prove_contracts(ast::AstUnit* units, usize count, source::SourceManager
     let has_error = false;
     usize dei = 0;
     while dei < diags.len {
-        if diags.items[dei].severity == u8(1) { has_error = true; break; };
+        if diags.items[dei].severity == u8(1)! { has_error = true; break; };
         dei = dei + 1;
     };
     if has_error { return; };
+    usize total_nodes = 0;
+    usize fn_cap = 0;
+    for (usize ui = 0; ui < count; ui = ui + 1) {
+        total_nodes = total_nodes + units[ui].len;
+        usize ni = 1;
+        while ni <= usize(units[ui].len) {
+            ast::AstUnit* _ta = &units[ui];
+            ast::AstNode* fn = _ta->get(u32(ni));
+            if fn != null && fn->kind == ast::NodeKind::Function { fn_cap = fn_cap + 1; };
+            ni = ni + 1;
+        };
+    };
+    PrDuty* duties = null;
+    if total_nodes > 0 { duties = libAether::v0::alloc::arena_alloc_type<PrDuty>(a, total_nodes); };
+    PrFnStart* fns = null;
+    if fn_cap > 0 { fns = libAether::v0::alloc::arena_alloc_type<PrFnStart>(a, fn_cap); };
+    usize nduties = 0;
+    usize nfns = 0;
     for (usize ui = 0; ui < count; ui = ui + 1) {
         PrCtx c;
         c.u = &units[ui];
@@ -1687,10 +2566,148 @@ pub void prove_contracts(ast::AstUnit* units, usize count, source::SourceManager
                     };
                     fch = fcn->next_sibling;
                 };
-                if has_clause { pr_prove_function(c, u32(nid), diags); }
+                if has_clause { pr_prove_function(c, u32(nid), diags, duties, nduties, total_nodes, fns, nfns, fn_cap); }
             };
             nid = nid + 1;
         };
+    };
+    // Call-site duties: check every visible call against the callee's
+    // parameter-only start clauses in the caller's current environment.
+    if nduties > 0 && duties != null && fns != null {
+        for (usize ui = 0; ui < count; ui = ui + 1) {
+            PrCtx c;
+            c.u = &units[ui];
+            c.a = &a;
+            c.sm = &sm;
+            usize nid = 1;
+            while nid <= usize(units[ui].len) {
+                ast::AstUnit* _tb = &units[ui];
+                ast::AstNode* n = _tb->get(u32(nid));
+                if n != null && n->kind == ast::NodeKind::Function {
+                    pr_check_function_calls(c, u32(nid), diags, fns, nfns, duties, nduties);
+                };
+                nid = nid + 1;
+            };
+        };
+    };
+};
+
+struct PrIdxFact {
+    libAether::TL::String::View base;
+    libAether::TL::String::View idx;
+};
+
+bool pr_idx_same_idx(ast::AstUnit* u, ast::AstNode* n, PrIdxFact& out) {
+    if n == null { return false; }
+    if n->kind == ast::NodeKind::Index {
+        ast::AstNode* b = u->get(n->first_child);
+        if b == null || b->kind != ast::NodeKind::Ident { return false; }
+        ast::AstNode* ix = u->get(b->next_sibling);
+        if ix == null || ix->kind != ast::NodeKind::Ident { return false; }
+        out.base = b->text;
+        out.idx = ix->text;
+        return true;
+    };
+    if n->kind == ast::NodeKind::Call {
+        ast::AstNode* c = u->get(n->first_child);
+        if c == null || c->kind != ast::NodeKind::Member || c->payload != 0 { return false; }
+        if !libAether::v0::str::eq(c->text, sv_lit("at")) && !libAether::v0::str::eq(c->text, sv_lit("set")) { return false; }
+        ast::AstNode* b = u->get(c->first_child);
+        if b == null || b->kind != ast::NodeKind::Ident { return false; }
+        ast::AstNode* ix = u->get(c->next_sibling);
+        while ix != null && ix->kind == ast::NodeKind::TypeArg { ix = u->get(ix->next_sibling); }
+        if ix == null || ix->kind != ast::NodeKind::Ident { return false; }
+        out.base = b->text;
+        out.idx = ix->text;
+        return true;
+    };
+    return false;
+};
+
+bool pr_idx_cond_fact(ast::AstUnit* u, u32 cond, PrIdxFact& out) {
+    ast::AstNode* n = u->get(cond);
+    if n == null || n->kind != ast::NodeKind::Binary { return false; }
+    libAether::TL::String::View op = proc_trim(n->text);
+    ast::AstNode* l = u->get(n->first_child);
+    if l == null { return false; }
+    ast::AstNode* r = u->get(l->next_sibling);
+    if r == null { return false; }
+    ast::AstNode* ix = null;
+    ast::AstNode* mem = null;
+    if pr_sv_eq(op, sv_lit("<")) { ix = l; mem = r; }
+    else if pr_sv_eq(op, sv_lit(">")) { ix = r; mem = l; }
+    else { return false; };
+    if ix->kind != ast::NodeKind::Ident { return false; }
+    if mem->kind != ast::NodeKind::Member || mem->payload != 0 || !pr_sv_eq(mem->text, sv_lit("length")) { return false; }
+    ast::AstNode* b = u->get(mem->first_child);
+    if b == null || b->kind != ast::NodeKind::Ident { return false; }
+    out.base = b->text;
+    out.idx = ix->text;
+    return true;
+};
+
+bool pr_idx_fact_holds(PrIdxFact* facts, usize n, PrIdxFact f) {
+    usize i = 0;
+    while i < n {
+        if pr_sv_eq(facts[i].base, f.base) && pr_sv_eq(facts[i].idx, f.idx) { return true; }
+        i = i + 1;
+    };
+    return false;
+};
+
+void pr_idx_walk(ast::AstUnit* u, u32 id, PrIdxFact* facts, usize nfacts, usize fcap) {
+    ast::AstNode* n = u->get(id);
+    if n == null { return; }
+    if n->kind == ast::NodeKind::Unary && pr_sv_eq(proc_trim(n->text), sv_lit("?")) && n->payload == 1 {
+        ast::AstNode* c = u->get(n->first_child);
+        PrIdxFact f;
+        if pr_idx_same_idx(u, c, f) && pr_idx_fact_holds(facts, nfacts, f) {
+            n->flags.checked_index_proven = true;
+        };
+    };
+    if n->kind == ast::NodeKind::If {
+        u32 ch = n->first_child;
+        ast::AstNode* cond = u->get(ch);
+        if cond != null { pr_idx_walk(u, ch, facts, nfacts, fcap); };
+        PrIdxFact f;
+        bool add = cond != null && pr_idx_cond_fact(u, ch, f);
+        u32 body = 0;
+        if cond != null { body = cond->next_sibling; }
+        let nf = nfacts;
+        if add && nfacts < fcap { facts[nfacts] = f; nf = nfacts + 1; };
+        if body != 0 { pr_idx_walk(u, body, facts, nf, fcap); };
+        ast::AstNode* bn = u->get(body);
+        if bn != null && bn->next_sibling != 0 { pr_idx_walk(u, bn->next_sibling, facts, nfacts, fcap); };
+        return;
+    };
+    u32 ch = n->first_child;
+    while ch != 0 {
+        ast::AstNode* c = u->get(ch);
+        if c == null { break; }
+        u32 nx = c->next_sibling;
+        pr_idx_walk(u, ch, facts, nfacts, fcap);
+        ch = nx;
+    };
+};
+
+// Marks `xs[i]?!` / `xs.at(i)?!` nodes when a visible length check dominates
+// them on the same control-flow path. A failed proof stays unmarked and the
+// operator checker reports E4031.
+pub void prove_checked_index(ast::AstUnit* units, usize count, source::SourceManager& sm, libAether::v0::alloc::Arena& a, diag::DiagList& diags) {
+    PrIdxFact* facts = libAether::v0::alloc::arena_alloc_type<PrIdxFact>(a, 256);
+    if facts == null { return; };
+    usize ui = 0;
+    while ui < count {
+        ast::AstUnit* u = &units[ui];
+        usize nid = 1;
+        while nid <= usize(u->len) {
+            ast::AstNode* n = u->get(u32(nid));
+            if n != null && n->kind == ast::NodeKind::Function {
+                pr_idx_walk(u, u32(nid), facts, 0, 256);
+            };
+            nid = nid + 1;
+        };
+        ui = ui + 1;
     };
 };
 

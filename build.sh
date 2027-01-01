@@ -6,14 +6,16 @@
 set -e
 cd "$(dirname "$0")"
 
-STORE="${CATPP_BINARIES:-../catpp_binaries}"
+STORE="${CATPP_BINARIES:-.}"
 SRC_DIRS=(code include)
 TESTER_SRC=tests/tester.xpp
 
 FULL=0
+TRACE_FLAGS=()
 for arg in "$@"; do
     case "$arg" in
         --full) FULL=1 ;;
+        --progress|--progress=json|--profile|--profile=json) TRACE_FLAGS+=("$arg") ;;
         *) echo "build.sh: unknown option: $arg" >&2; exit 2 ;;
     esac
 done
@@ -48,17 +50,33 @@ ensure_store_binary() {
     fi
 }
 
+supports_new_cli() {
+    "$1" help 2>/dev/null | grep -q "^commands:" ;
+}
+
 NEED_CATPP=0
 NEED_TESTER=0
 if [ "$FULL" = "1" ]; then
-    ensure_store_binary
-    cp "$STORE/catpp.exe" build/catpp.exe
-    echo "build.sh: rebuilding Catpp by Catpp from $STORE/catpp.exe"
+    if [ -f build/catpp.exe ] && supports_new_cli build/catpp.exe; then
+        echo "build.sh: rebuilding Catpp by Catpp from build/catpp.exe"
+    else
+        ensure_store_binary
+        cp "$STORE/catpp.exe" build/catpp.exe
+        if ! supports_new_cli build/catpp.exe; then
+            echo "build.sh: stored bootstrap binary predates this CLI; bootstrap once from it" >&2
+            exit 2
+        fi
+        echo "build.sh: rebuilding Catpp by Catpp from $STORE/catpp.exe"
+    fi
     NEED_CATPP=1
     NEED_TESTER=1
 elif [ ! -f build/catpp.exe ]; then
     ensure_store_binary
     cp "$STORE/catpp.exe" build/catpp.exe
+    if ! supports_new_cli build/catpp.exe; then
+        echo "build.sh: stored bootstrap binary predates this CLI; bootstrap once from it" >&2
+        exit 2
+    fi
     echo "build.sh: bootstrapped build/catpp.exe from $STORE/catpp.exe"
     NEED_CATPP=1
     NEED_TESTER=1
@@ -95,11 +113,13 @@ run_split_build() {
     local extra="${4:-}"
     local ef="build/.catpp_build.err"
     local rc line cms gms lms
+    local trace="${TRACE_FLAGS[*]}"
+    if [ "${5:-}" = "notrace" ]; then trace=""; fi
     set +e
     if [ -n "$extra" ]; then
-        CATPP_CC_LEVEL="${CATPP_CC_LEVEL_OPT:--Og}" CATPP_BUILD_TIMING=1 "$tool" "$src" -g AetherC --build --opt -o "$exe" 2>"$ef"
+        CATPP_CC_LEVEL="${CATPP_CC_LEVEL_OPT:--Og}" CATPP_BUILD_TIMING=1 "$tool" build --release $trace -o "$exe" "$src" 2>"$ef"
     else
-        CATPP_BUILD_TIMING=1 "$tool" "$src" -g AetherC --build -o "$exe" 2>"$ef"
+        CATPP_BUILD_TIMING=1 "$tool" build $trace -o "$exe" "$src" 2>"$ef"
     fi
     rc=$?
     set -e
@@ -107,6 +127,7 @@ run_split_build() {
         cat "$ef" >&2
         exit "$rc"
     fi
+    if [ ${#TRACE_FLAGS[@]} -gt 0 ]; then cat "$ef" >&2; fi
     line=""
     while IFS= read -r l; do
         case "$l" in catpp_timing_ms:*) line="$l" ;; esac
@@ -127,8 +148,17 @@ run_split_build() {
 
 if [ "$NEED_CATPP" = "1" ]; then
     cp -f build/catpp.exe build/catpp_tool.exe
-    run_split_build ./build/catpp_tool.exe code/v0/main.xpp build/catpp.exe --opt
+    run_split_build ./build/catpp_tool.exe code/v0/main.xpp build/catpp.exe --release notrace
     rm -f build/catpp_tool.exe
+    case "$(uname -s)" in
+        MINGW*|MSYS*|CYGWIN*)
+            # The freshly built compiler embeds the Windows stack-size link
+            # flag; relink once with it so normal builds keep enough stack.
+            cp -f build/catpp.exe build/catpp_tool.exe
+            run_split_build ./build/catpp_tool.exe code/v0/main.xpp build/catpp.exe --release
+            rm -f build/catpp_tool.exe
+            ;;
+    esac
     NEED_TESTER=1
 fi
 

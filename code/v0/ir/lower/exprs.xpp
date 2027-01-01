@@ -1,0 +1,232 @@
+// Catpp v0 flow IR lowering: expressions.
+// Part of module irlower (spec/ir.md version 3).
+
+pub module irlower {
+    @static_root: true;
+
+
+// ---------------------------------------------------------------- expressions
+
+f64 parse_float_text(libAether::TL::String::View s) {
+    libAether::TL::String::View t = trim_sv(s);
+    usize i = 0;
+    bool neg = false;
+    if t.length > 0 && u8(t.data[0])! == 45 { neg = true; i = 1; };
+    f64 whole = 0.0;
+    while i < t.length {
+        u8 c = u8(t.data[i])!;
+        if c >= 48 && c <= 57 { whole = whole * 10.0 + f64(c - 48); i = i + 1; } else { break; };
+    };
+    f64 frac = 0.0;
+    f64 scale = 1.0;
+    if i < t.length && u8(t.data[i])! == 46 {
+        i = i + 1;
+        while i < t.length {
+            u8 c = u8(t.data[i])!;
+            if c >= 48 && c <= 57 { frac = frac * 10.0 + f64(c - 48); scale = scale * 10.0; i = i + 1; } else { break; };
+        };
+    };
+    f64 r = whole + frac / scale;
+    if neg { return 0.0 - r; };
+    return r;
+};
+
+
+
+
+bool qname_ends_with_name(libAether::TL::String::View qn, libAether::TL::String::View nm) {
+    if nm.length == 0 || nm.length > qn.length { return false; };
+    let off = qn.length - nm.length;
+    if off > 0 && (off < 2 || u8(qn.data[off - 1])! != 58 || u8(qn.data[off - 2])! != 58) { return false; };
+    usize k = 0;
+    while k < nm.length {
+        if u8(qn.data[off + k])! != u8(nm.data[k])! { return false; };
+        k = k + 1;
+    };
+    return true;
+};
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ir::TypeKind int_kind_for(u32 width, bool signed_k) {
+    if width <= 8 { if signed_k { return ir::TypeKind::TK_I8; } return ir::TypeKind::TK_U8; };
+    if width <= 16 { if signed_k { return ir::TypeKind::TK_I16; } return ir::TypeKind::TK_U16; };
+    if width <= 32 { if signed_k { return ir::TypeKind::TK_I32; } return ir::TypeKind::TK_U32; };
+    if signed_k { return ir::TypeKind::TK_I64; } return ir::TypeKind::TK_U64;
+};
+
+bool kind_int_info(ir::TypeKind k, u32& width, bool& signed_k) {
+    width = 0; signed_k = false;
+    if k == ir::TypeKind::TK_Bool || k == ir::TypeKind::TK_C8 || k == ir::TypeKind::TK_I8 { width = 8; signed_k = k == ir::TypeKind::TK_I8; return true; };
+    if k == ir::TypeKind::TK_U8 { width = 8; signed_k = false; return true; };
+    if k == ir::TypeKind::TK_I16 { width = 16; signed_k = true; return true; };
+    if k == ir::TypeKind::TK_U16 || k == ir::TypeKind::TK_C16 { width = 16; signed_k = false; return true; };
+    if k == ir::TypeKind::TK_I32 { width = 32; signed_k = true; return true; };
+    if k == ir::TypeKind::TK_U32 || k == ir::TypeKind::TK_C32 { width = 32; signed_k = false; return true; };
+    if k == ir::TypeKind::TK_I64 { width = 64; signed_k = true; return true; };
+    if k == ir::TypeKind::TK_U64 { width = 64; signed_k = false; return true; };
+    return false;
+};
+
+
+
+
+
+
+Val nil_val() {
+    Val v;
+    v.ty = ir::none();
+    v.op = ir::operand_const(0);
+    return v;
+};
+
+
+
+
+
+bool is_prim_method_name(libAether::TL::String::View m) {
+    if view_eq_cstr(m, "add") || view_eq_cstr(m, "sub") { return true; }
+    if view_eq_cstr(m, "wrapping_add") || view_eq_cstr(m, "wrapping_sub") { return true; }
+    if view_eq_cstr(m, "saturating_add") || view_eq_cstr(m, "saturating_sub") { return true; }
+    return false;
+};
+
+
+
+
+
+
+bool sv_has_typearg_after(ast::AstUnit* u, ast::AstNode* bn) {
+    if bn == null { return false; }
+    u32 c = bn->next_sibling;
+    while c != 0 {
+        ast::AstNode* an = u->get(c);
+        if an == null { break; }
+        if an->kind == ast::NodeKind::TypeArg { return true; }
+        c = an->next_sibling;
+    };
+    return false;
+};
+
+
+
+
+
+
+
+
+
+
+u64 layout_up(u64 x, u64 a) { if a <= 1 { return x; }; let r = x % a; if r == 0 { return x; }; return x + (a - r); };
+
+
+bool targ_contains(libAether::TL::String::View s, u8 ch) {
+    usize i = 0;
+    while i < s.length { if u8(s.data[i])! == ch { return true; }; i = i + 1; };
+    return false;
+};
+
+bool constraint_is_value_targ(libAether::TL::String::View cons) {
+    libAether::TL::String::View c = trim_sv(cons);
+    if c.length == 0 { return false; };
+    if view_eq_cstr(c, "type") { return false; };
+    if targ_contains(c, '[') { return false; };
+    if view_eq_cstr(c, "u8") || view_eq_cstr(c, "u16") || view_eq_cstr(c, "u32") || view_eq_cstr(c, "u64") { return true; };
+    if view_eq_cstr(c, "i8") || view_eq_cstr(c, "i16") || view_eq_cstr(c, "i32") || view_eq_cstr(c, "i64") { return true; };
+    if view_eq_cstr(c, "f32") || view_eq_cstr(c, "f64") || view_eq_cstr(c, "bool") { return true; };
+    if view_eq_cstr(c, "c8") || view_eq_cstr(c, "c16") || view_eq_cstr(c, "c32") || view_eq_cstr(c, "str") || view_eq_cstr(c, "usize") || view_eq_cstr(c, "isize") { return true; };
+    return false;
+};
+
+
+
+
+
+
+
+
+
+// Parse the last `::` split of a path into prefix and last segment.
+bool split_last_path(libAether::TL::String::View t, libAether::TL::String::View& prefix, libAether::TL::String::View& last) {
+    libAether::TL::String::View s = trim_sv(t);
+    let pos = i32(-1);
+    usize i = 0;
+    while i + 1 < s.length {
+        if u8(s.data[i])! == 58 && u8(s.data[i + 1])! == 58 { pos = i32(i); }
+        i = i + 1;
+    };
+    if pos < 0 { return false; }
+    prefix = trim_sv(libAether::v0::str::slice(s, 0, usize(pos)));
+    last = trim_sv(libAether::v0::str::slice(s, usize(pos) + 2, s.length));
+    return true;
+};
+
+// Fill a field list from FieldInit children in source order; returns false on an error.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+u32 lambda_find_ret_expr(ast::AstUnit* u, u32 id) {
+    ast::AstNode* n = u->get(id);
+    if n == null { return 0; };
+    if n->kind == ast::NodeKind::Lambda || n->kind == ast::NodeKind::Function { return 0; };
+    if n->kind == ast::NodeKind::Return {
+        if n->first_child != 0 { return n->first_child; };
+        return 0;
+    };
+    u32 ch = n->first_child;
+    while ch != 0 {
+        ast::AstNode* c = u->get(ch);
+        if c == null { break; };
+        u32 r = lambda_find_ret_expr(u, ch);
+        if r != 0 { return r; };
+        ch = c->next_sibling;
+    };
+    return 0;
+};
+
+bool lambda_has_return(ast::AstUnit* u, u32 id) {
+    ast::AstNode* n = u->get(id);
+    if n == null { return false; };
+    if n->kind == ast::NodeKind::Lambda || n->kind == ast::NodeKind::Function { return false; };
+    if n->kind == ast::NodeKind::Return { return true; };
+    u32 ch = n->first_child;
+    while ch != 0 {
+        if lambda_has_return(u, ch) { return true; };
+        ast::AstNode* c = u->get(ch);
+        if c == null { break; }
+        ch = c->next_sibling;
+    };
+    return false;
+};
+
+};

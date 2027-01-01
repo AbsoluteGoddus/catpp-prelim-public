@@ -25,7 +25,7 @@ mkdir -p "$TMPROOT"
 # Build the restricted-environment driver once and cache it under build/.
 if [ ! -x "$DRIVER_X" ] || [ "$DRIVER_SRC" -nt "$DRIVER_X" ]; then
     cp "$DRIVER_SRC" "$DRIVER_CPP"
-    "$CATPP" "$DRIVER_CPP" -g AetherC --run -- /none /none >"$TMPROOT/driver_build.log" 2>&1
+    "$CATPP" run --backend c "$DRIVER_CPP" -- /none /none >"$TMPROOT/driver_build.log" 2>&1
     if [ ! -x "$DRIVER_X" ]; then
         echo "stress: could not build sandbox driver" >&2
         cat "$TMPROOT/driver_build.log" >&2
@@ -61,20 +61,25 @@ for CASE in stress/cases/*; do
 
     case_timeout="$TIMEOUT"
     if [ -f "$CASE/timeout.txt" ]; then
-        case_timeout="$(tr -d '
+        case_timeout="$(tr -d '
 ' <"$CASE/timeout.txt")"
     fi
     if [ -f "$CASE/sandbox.conf" ]; then
         timeout "$case_timeout" "$DRIVER_X" "$src" "$CASE/sandbox.conf" >"$out" 2>"$err"
         rc=$?
     else
-        cmdline="--interp"
+        cmdline="run"
         if [ -f "$CASE/cmd" ]; then
             cmdline="$(head -n 1 "$CASE/cmd")"
         fi
         cmdline="${cmdline//@TMP@/$ctmp}"
+        if [[ "$cmdline" == *"{file}"* ]]; then
+            cmdline="${cmdline//\{file\}/$src}"
+        else
+            cmdline="$cmdline $src"
+        fi
         read -r -a ARGS <<< "$cmdline"
-        timeout "$case_timeout" "$CATPP" "$src" "${ARGS[@]}" >"$out" 2>"$err"
+        timeout "$case_timeout" "$CATPP" "${ARGS[@]}" >"$out" 2>"$err"
         rc=$?
         # Clean generated C/exe files next to the case source.
         rm -f "$CASE/$name.c" "$CASE/$name.exe"

@@ -336,8 +336,8 @@ def validate_mutant(mid, keep=False):
     (case_dir / "mutant.xpp").write_text(mut, encoding="utf-8", newline="\n")
     rel_src = str((case_dir / "mutant.xpp").as_posix())
 
-    irc, iout, ierr, itimeout = run_backend([CATPP, rel_src, "--interp", "--dFormat=agent"])
-    crc, cout, cerr, ctimeout = run_backend([CATPP, rel_src, "-g", "AetherC", "--run", "--dFormat=agent"])
+    irc, iout, ierr, itimeout = run_backend([CATPP, "run", "--format", "agent", rel_src])
+    crc, cout, cerr, ctimeout = run_backend([CATPP, "run", "--backend", "c", "--format", "agent", rel_src])
 
     def cleanup():
         for pat in ("*.c", "*.exe", "*.tokens.txt", "*.ast.txt"):

@@ -171,22 +171,120 @@ pub void write_diag_obj(libAether::v0::alloc::Arena& a, text::TextBuf& b, query:
     jw.str(a, b, "}");
 };
 
-void write_diag_items(libAether::v0::alloc::Arena& a, text::TextBuf& b, query::Doc& d) {
+usize export_global_index(Workspace& s, usize di, usize ei) {
+    usize n = 0;
+    for (usize d = 0; d < s.docs.len; d = d + 1) {
+        if d < di { n = n + s.docs.data[d].export_count; continue; };
+        if d == di { n = n + ei; break; };
+    };
+    return n;
+};
+
+bool export_cycle_next(Workspace& s, libAether::TL::String::View cur, usize& out_di, usize& out_ei, libAether::TL::String::View& out_next) {
+    if lookup_pub_qname(s, cur, 0).ok { return false; };
+    for (usize di = 0; di < s.docs.len; di = di + 1) {
+        query::Doc& od = s.docs.data[di];
+        for (usize ei = 0; ei < od.export_count; ei = ei + 1) {
+            query::ExportEdge& e = od.exports[ei];
+            libAether::TL::String::View alias = last_qname_seg(e.path);
+            libAether::TL::String::View rest = esv();
+            if !export_prefix_match(cur, e.scope, alias, rest) { continue; };
+            libAether::TL::String::View target = resolve_export_target(s, s.meta, e.scope, e.path, 0);
+            if target.length == 0 { target = e.path; };
+            libAether::TL::String::View cand = target;
+            if rest.length > 2 { cand = query::join_qname(s.meta, target, libAether::v0::str::slice(rest, 2, rest.length)); };
+            out_di = di;
+            out_ei = ei;
+            out_next = cand;
+            return true;
+        };
+    };
+    return false;
+};
+
+void write_export_cycle_diags(Workspace& s, libAether::v0::alloc::Arena& a, text::TextBuf& b, query::Doc& d, bool& first) {
+    let total = export_edge_total(s);
+    if total == 0 || total > usize(4096) { return; };
+    libAether::TL::String::View* seen = libAether::v0::alloc::arena_alloc_type<libAether::TL::String::View>(a, total + 2);
+    usize* edi = libAether::v0::alloc::arena_alloc_type<usize>(a, total + 2);
+    usize* eei = libAether::v0::alloc::arena_alloc_type<usize>(a, total + 2);
+    if seen == null || edi == null || eei == null { return; };
+    let start_g = usize(0);
+    for (usize sdi = 0; sdi < s.docs.len; sdi = sdi + 1) {
+        query::Doc& sod = s.docs.data[sdi];
+        for (usize sei = 0; sei < sod.export_count; sei = sei + 1) {
+            query::ExportEdge& se = sod.exports[sei];
+            libAether::TL::String::View alias = last_qname_seg(se.path);
+            if alias.length > 0 {
+                libAether::TL::String::View src = alias;
+                if se.scope.length > 0 { src = query::join_qname(s.meta, se.scope, alias); };
+                seen[0] = src;
+                let nseen = usize(1);
+                let cur = src;
+                let tcount = usize(0);
+                let cycle = false;
+                let cycle_pos = usize(0);
+                while tcount < total {
+                    let ndi = usize(0);
+                    let nei = usize(0);
+                    let nxt = esv();
+                    if !export_cycle_next(s, cur, ndi, nei, nxt) { break; };
+                    edi[tcount] = ndi;
+                    eei[tcount] = nei;
+                    tcount = tcount + 1;
+                    cur = nxt;
+                    let found = i64(-1);
+                    for (usize p = 0; p < nseen; p = p + 1) {
+                        if seq(seen[p], cur) { found = i64(p); break; };
+                    };
+                    if found >= 0 { cycle = true; cycle_pos = usize(found); break; };
+                    seen[nseen] = cur;
+                    nseen = nseen + 1;
+                };
+                if cycle && tcount > 0 {
+                    let min_g = usize(4294967295);
+                    for (usize k = cycle_pos; k < tcount; k = k + 1) {
+                        let g = export_global_index(s, edi[k], eei[k]);
+                        if g < min_g { min_g = g; };
+                    };
+                    if min_g == start_g {
+                        let cdi = edi[tcount - 1];
+                        let cei = eei[tcount - 1];
+                        query::Doc& cd = s.docs.data[cdi];
+                        if cei < cd.export_count && seq(cd.uri, d.uri) {
+                            query::ExportEdge& ce = cd.exports[cei];
+                            if !first { b.putc(a, ','); };
+                            first = false;
+                            jw.str(a, b, "{\"range\":");
+                            b.view_add(a, range_json(a, d, ce.start, ce.end));
+                            jw.str(a, b, ",\"severity\":1,\"code\":\"E2006\",\"source\":\"X++\",\"message\":\"cyclic export chain\"}");
+                        };
+                    };
+                };
+            };
+            start_g = start_g + 1;
+        };
+    };
+};
+
+void write_diag_items(Workspace& s, libAether::v0::alloc::Arena& a, text::TextBuf& b, query::Doc& d) {
     let first = true;
     for (usize i = 0; i < d.diags.len; i = i + 1) {
         if !first { b.putc(a, ','); };
         first = false;
         write_diag_obj(a, b, d, d.diags.items[i]);
     };
+    write_export_cycle_diags(s, a, b, d, first);
+    if !d.full_check { write_library_diags(s, a, b, d, first); };
 };
 
-pub libAether::TL::String::View diagnostics_json(libAether::v0::alloc::Arena& a, query::Doc& d) {
+pub libAether::TL::String::View diagnostics_json(Workspace& s, libAether::v0::alloc::Arena& a, query::Doc& d) {
     text::TextBuf b;
     b.init();
     jw.str(a, b, "{\"uri\":");
     jw.sv(a, b, d.uri);
     jw.str(a, b, ",\"diagnostics\":[");
-    write_diag_items(a, b, d);
+    write_diag_items(s, a, b, d);
     jw.str(a, b, "]}");
     return b.view();
 };
@@ -198,7 +296,7 @@ pub libAether::TL::String::View diagnostic_report_json(Workspace& s, libAether::
     text::TextBuf b;
     b.init();
     jw.str(a, b, "{\"kind\":\"full\",\"items\":[");
-    write_diag_items(a, b, d);
+    write_diag_items(s, a, b, d);
     jw.str(a, b, "]}");
     return b.view();
 };
@@ -211,13 +309,13 @@ pub libAether::TL::String::View workspace_diagnostic_json(Workspace& s, libAethe
     let first = true;
     for (usize i = 0; i < s.docs.len; i = i + 1) {
         query::Doc& d = s.docs.data[i];
-        if d.diags.len == 0 { continue; };
+        if d.diags.len == 0 && !doc_needs_library_diags(d) { continue; };
         if !first { b.putc(a, ','); };
         first = false;
         jw.str(a, b, "{\"uri\":");
         jw.sv(a, b, d.uri);
         jw.str(a, b, ",\"kind\":\"full\",\"items\":[");
-        write_diag_items(a, b, d);
+        write_diag_items(s, a, b, d);
         jw.str(a, b, "]}");
     };
     jw.str(a, b, "]}");
@@ -230,13 +328,13 @@ void append_ident_chars(libAether::v0::alloc::Arena& a, text::TextBuf& b, libAet
     libAether::TL::String::View found = esv();
     usize i = 0;
     while i < s.length {
-        let c = u8(s.data[i]);
+        let c = u8(s.data[i])!;
         let is_s = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
         if is_s {
             let st = i;
             let j = i + 1;
             while j < s.length {
-                let d = u8(s.data[j]);
+                let d = u8(s.data[j])!;
                 if (d >= 65 && d <= 90) || (d >= 97 && d <= 122) || (d >= 48 && d <= 57) || d == 95 { j = j + 1; }
                 else { break; };
             };

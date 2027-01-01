@@ -1,1 +1,1 @@
-An implicit `bool` conversion in a condition inside `safe` reports E4021.
+An implicit `bool` conversion in a condition inside `safe` is accepted without chaining.
